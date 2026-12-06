@@ -16,36 +16,49 @@ let dirtyForm = false;
 let lastEditableState: boolean | null = null;
 
 function isEditableNode(el: EventTarget | null): { editable: boolean; tag: string } {
-  if (!(el instanceof HTMLElement)) {
+  const htmlEl = el as HTMLElement | null;
+  if (!htmlEl || typeof htmlEl.tagName !== "string") {
     return { editable: false, tag: "" };
   }
-  const tag = el.tagName.toLowerCase();
-  if (el.isContentEditable) {
+  const tag = htmlEl.tagName.toLowerCase();
+  if (htmlEl.isContentEditable) {
     return { editable: true, tag };
   }
   if (tag === "textarea" || tag === "select") {
     return { editable: true, tag };
   }
   if (tag === "input") {
-    const inputType = ((el as HTMLInputElement).type || "text").toLowerCase();
+    const inputType = ((htmlEl as HTMLInputElement).type || "text").toLowerCase();
     const nonText = new Set(["button", "checkbox", "radio", "submit", "reset", "file", "image"]);
     return { editable: !nonText.has(inputType), tag };
   }
-  if (el.getAttribute("role") === "textbox") {
+  if (htmlEl.getAttribute?.("role") === "textbox") {
     return { editable: true, tag };
   }
   return { editable: false, tag };
 }
 
-function reportEditableFromPath(ev: Event): void {
-  const path = ev.composedPath?.() ?? [];
+function deepActiveElement(root: Document | ShadowRoot): Element | null {
+  let active = root.activeElement;
+  while (active && (active as HTMLElement).shadowRoot?.activeElement) {
+    active = (active as HTMLElement).shadowRoot!.activeElement;
+  }
+  return active;
+}
+
+function syncEditableState(ev?: Event): void {
   let state = { editable: false, tag: "" };
+  const path = ev?.composedPath?.() ?? [];
   for (const node of path) {
     const check = isEditableNode(node);
     if (check.editable) {
       state = check;
       break;
     }
+  }
+  if (!state.editable) {
+    const active = deepActiveElement(document);
+    state = isEditableNode(active);
   }
   if (lastEditableState !== state.editable) {
     lastEditableState = state.editable;
@@ -56,24 +69,11 @@ function reportEditableFromPath(ev: Event): void {
   }
 }
 
-window.addEventListener("focusin", reportEditableFromPath, true);
-window.addEventListener(
-  "focusout",
-  () => {
-    setTimeout(() => {
-      const active = document.activeElement;
-      const check = isEditableNode(active);
-      if (lastEditableState !== check.editable) {
-        lastEditableState = check.editable;
-        ipcRenderer.send("sunami:editable-focus", {
-          isEditable: check.editable,
-          tag: check.tag,
-        });
-      }
-    }, 0);
-  },
-  true
-);
+window.addEventListener("focusin", (ev) => syncEditableState(ev), true);
+window.addEventListener("focusout", () => setTimeout(() => syncEditableState(), 0), true);
+window.addEventListener("mousedown", () => setTimeout(() => syncEditableState(), 0), true);
+window.addEventListener("mouseup", () => setTimeout(() => syncEditableState(), 0), true);
+window.addEventListener("keydown", () => setTimeout(() => syncEditableState(), 0), true);
 
 window.addEventListener(
   "input",

@@ -128,6 +128,7 @@ export class CdpBridge {
 
     await this.send("Page.enable", {}, sessionId);
     await this.send("DOM.enable", {}, sessionId);
+    await this.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
     await this.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
   }
 

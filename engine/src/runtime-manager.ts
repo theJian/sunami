@@ -25,6 +25,7 @@ interface RuntimeSlot {
   minIntervalMs: number;
   cssCounter: number;
   cssKeys: Map<string, string>;
+  hintRects: Map<number, { x: number; y: number; width: number; height: number }>;
 }
 
 export class RuntimeManager {
@@ -174,6 +175,7 @@ export class RuntimeManager {
         if (slot) {
           slot.painting = req.enabled;
           if (req.enabled) {
+            slot.win.webContents.focus();
             slot.win.webContents.startPainting();
             slot.win.webContents.invalidate();
           } else {
@@ -199,9 +201,18 @@ export class RuntimeManager {
             this.replyOk(req.req_id, { hints: [] });
             return;
           }
-          const payload = await this.invokePreload(slot, "sunami:query-hints", {
+          const payload = (await this.invokePreload(slot, "sunami:query-hints", {
             chars: req.chars,
-          });
+          })) as {
+            hints?: Array<{
+              hint_id: number;
+              rect: { x: number; y: number; width: number; height: number };
+            }>;
+          };
+          slot.hintRects.clear();
+          for (const h of payload?.hints ?? []) {
+            slot.hintRects.set(h.hint_id, h.rect);
+          }
           this.replyOk(req.req_id, payload);
         } catch (err) {
           this.replyErr(req.req_id, err);
@@ -219,16 +230,42 @@ export class RuntimeManager {
       }
       case "clear_hints": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
-        if (slot) slot.win.webContents.send("sunami:clear-hints");
+        if (slot) {
+          slot.hintRects.clear();
+          slot.win.webContents.send("sunami:clear-hints");
+        }
         break;
       }
       case "click_hint": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
         if (slot) {
-          slot.win.webContents.send("sunami:click-hint", {
-            hintId: req.hint_id,
-            newTab: req.new_tab,
-          });
+          const rect = slot.hintRects.get(req.hint_id);
+          slot.hintRects.clear();
+          if (!req.new_tab && rect && rect.width > 0 && rect.height > 0) {
+            slot.win.webContents.send("sunami:clear-hints");
+            slot.win.webContents.focus();
+            const x = Math.round(rect.x + rect.width / 2);
+            const y = Math.round(rect.y + rect.height / 2);
+            slot.win.webContents.sendInputEvent({
+              type: "mouseDown",
+              x,
+              y,
+              button: "left",
+              clickCount: 1,
+            });
+            slot.win.webContents.sendInputEvent({
+              type: "mouseUp",
+              x,
+              y,
+              button: "left",
+              clickCount: 1,
+            });
+          } else {
+            slot.win.webContents.send("sunami:click-hint", {
+              hintId: req.hint_id,
+              newTab: req.new_tab,
+            });
+          }
         }
         break;
       }
@@ -383,10 +420,12 @@ export class RuntimeManager {
               title: t.title,
               url: t.url,
               web_socket_debugger_url: t.webSocketDebuggerUrl ?? null,
-              devtools_frontend_url: t.devtoolsFrontendUrl
-                ? `http://127.0.0.1:${this.debugPort}${t.devtoolsFrontendUrl}`
-                : t.webSocketDebuggerUrl
-                  ? `http://127.0.0.1:${this.debugPort}/devtools/inspector.html?ws=${t.webSocketDebuggerUrl.replace(/^wss?:\/\//, "")}`
+              devtools_frontend_url: t.webSocketDebuggerUrl
+                ? `devtools://devtools/bundled/inspector.html?ws=${t.webSocketDebuggerUrl.replace(/^wss?:\/\//, "")}`
+                : t.devtoolsFrontendUrl
+                  ? t.devtoolsFrontendUrl.startsWith("/")
+                    ? `http://127.0.0.1:${this.debugPort}${t.devtoolsFrontendUrl}`
+                    : t.devtoolsFrontendUrl
                   : null,
             })),
           });
@@ -555,6 +594,7 @@ export class RuntimeManager {
       minIntervalMs: req.max_fps > 0 ? Math.floor(1000 / req.max_fps) : 16,
       cssCounter: 0,
       cssKeys: new Map(),
+      hintRects: new Map(),
     };
 
     this.runtimes.set(req.buffer_id, slot);
@@ -703,6 +743,7 @@ export class RuntimeManager {
     });
 
     await win.loadURL(req.url || "about:blank");
+    win.webContents.focus();
     await this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.getURL()).catch((err) => {
       process.stderr.write(`[sunami-engine] CDP attach warning: ${String(err)}\n`);
     });
