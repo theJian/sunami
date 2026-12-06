@@ -22,10 +22,20 @@ function allocateLoopbackPort(): Promise<number> {
   });
 }
 
+function readArgDebugPort(): number | null {
+  const arg = process.argv.find((a) => a.startsWith("--remote-debugging-port="));
+  if (!arg) return null;
+  const n = Number(arg.split("=")[1]);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
 async function bootstrap(): Promise<void> {
-  const debugPort = await allocateLoopbackPort();
-  app.commandLine.appendSwitch("remote-debugging-port", String(debugPort));
-  app.commandLine.appendSwitch("remote-debugging-address", "127.0.0.1");
+  const prePort = readArgDebugPort();
+  const debugPort = prePort ?? (await allocateLoopbackPort());
+  if (!prePort) {
+    app.commandLine.appendSwitch("remote-debugging-port", String(debugPort));
+    app.commandLine.appendSwitch("remote-debugging-address", "127.0.0.1");
+  }
 
   if (process.platform === "darwin" && app.dock) {
     app.dock.hide();

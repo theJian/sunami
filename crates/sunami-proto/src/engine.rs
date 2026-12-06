@@ -155,6 +155,7 @@ pub enum EngineRequest {
         css: String,
     },
     RemoveCss {
+        req_id: u64,
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
         css_key: String,
