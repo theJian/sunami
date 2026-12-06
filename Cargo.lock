@@ -1197,6 +1197,7 @@ dependencies = [
  "anyhow",
  "base64",
  "clap",
+ "flate2",
  "libc",
  "serde",
  "serde_json",

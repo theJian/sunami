@@ -7,13 +7,13 @@ use sunami_proto::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::kitty_gfx::{
-    PlacementRect, encode_delete_placement, encode_replace_crop, encode_shm_transmit_and_place,
-};
+use crate::kitty_gfx::{KittyTransmitter, PlacementRect, unlink_shm_best_effort};
+use crate::terminal::TerminalCapabilities;
 
 #[derive(Debug, Clone)]
 pub struct CachedBufferFrame {
     pub shm_name: String,
+    pub byte_len: usize,
     pub width_px: u32,
     pub height_px: u32,
     pub seq: u64,
@@ -27,72 +27,242 @@ struct PlacedPaneState {
 }
 
 /// Synchronized-output minimalist single-bar compositor for Kitty TUI + Web viewports.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TuiRenderer {
+    transmitter: KittyTransmitter,
     frames: HashMap<BufferId, CachedBufferFrame>,
+    uploaded_seq: HashMap<BufferId, u64>,
     placed_panes: HashMap<PaneId, PlacedPaneState>,
+    last_term_size: Option<(u16, u16)>,
+    prev_prompt_rows: Option<(u16, u16)>,
+    prev_border_coords: HashSet<(u16, u16)>,
     last_snapshot: Option<WindowRenderSnapshot>,
+    acked_frames: Vec<(BufferId, u64, String)>,
+}
+
+impl Default for TuiRenderer {
+    fn default() -> Self {
+        Self::new(TerminalCapabilities::default())
+    }
 }
 
 impl TuiRenderer {
-    pub fn on_frame_ready(&mut self, buffer_id: BufferId, shm_name: String, width_px: u32, height_px: u32, seq: u64) {
-        self.frames.insert(
+    pub fn new(caps: TerminalCapabilities) -> Self {
+        Self {
+            transmitter: KittyTransmitter::new(caps),
+            frames: HashMap::new(),
+            uploaded_seq: HashMap::new(),
+            placed_panes: HashMap::new(),
+            last_term_size: None,
+            prev_prompt_rows: None,
+            prev_border_coords: HashSet::new(),
+            last_snapshot: None,
+            acked_frames: Vec::new(),
+        }
+    }
+
+    pub fn on_frame_ready(
+        &mut self,
+        buffer_id: BufferId,
+        shm_name: String,
+        byte_len: usize,
+        width_px: u32,
+        height_px: u32,
+        seq: u64,
+    ) {
+        if let Some(old) = self.frames.insert(
             buffer_id,
             CachedBufferFrame {
                 shm_name,
+                byte_len,
                 width_px,
                 height_px,
                 seq,
             },
-        );
+        ) {
+            let was_uploaded = self.uploaded_seq.get(&buffer_id).copied() == Some(old.seq);
+            if !was_uploaded {
+                unlink_shm_best_effort(&old.shm_name);
+                self.acked_frames.push((buffer_id, old.seq, old.shm_name));
+            }
+        }
+    }
+
+    pub fn take_acked_frames(&mut self) -> Vec<(BufferId, u64, String)> {
+        std::mem::take(&mut self.acked_frames)
     }
 
     pub fn last_snapshot(&self) -> Option<&WindowRenderSnapshot> {
         self.last_snapshot.as_ref()
     }
 
-    /// Renders a full window update wrapped in Synchronized Output (`CSI ? 2026 h/l`).
+    /// Fast path for steady-state video/scroll frames: emits ONLY synchronized Kitty graphics
+    /// updates for visible pane(s) displaying `buffer_id`, with zero `\x1b[2K` or chrome redraw.
+    pub fn render_frame_update(&mut self, buffer_id: BufferId) -> Option<String> {
+        let panes = self.last_snapshot.as_ref()?.panes.clone();
+        let target_panes: Vec<PaneRenderSnapshot> = panes
+            .into_iter()
+            .filter(|p| {
+                matches!(
+                    &p.content,
+                    PaneContentSnapshot::Web {
+                        buffer_id: bid,
+                        lifecycle,
+                        ..
+                    } if *bid == buffer_id
+                        && !matches!(lifecycle, BufferLifecycle::Crashed { .. })
+                        && p.visible_rows > 0
+                        && p.crop_height_px > 0
+                )
+            })
+            .collect();
+        if target_panes.is_empty() {
+            return None;
+        }
+        self.frames.get(&buffer_id)?;
+
+        let mut out = String::with_capacity(1024);
+        out.push_str("\x1b[?2026h");
+        let body_start = out.len();
+        for pane in &target_panes {
+            self.render_web_pane_frame(pane, buffer_id, &mut out);
+        }
+        if out.len() == body_start {
+            return None;
+        }
+        out.push_str("\x1b[?2026l");
+        Some(out)
+    }
+
+    /// Renders a full window state update wrapped in Synchronized Output (`CSI ? 2026 h/l`).
     pub fn render(&mut self, snap: &WindowRenderSnapshot) -> String {
         self.last_snapshot = Some(snap.clone());
         let mut out = String::with_capacity(8192);
         out.push_str("\x1b[?2026h");
 
-        // 1. Delete placements for panes that disappeared, switched to internal, or have 0 visible rows.
-        let mut live_web_panes = HashSet::new();
+        // 0. If terminal grid resized, clear whole screen cleanly and drop old GPU image state.
+        let term_size = (snap.cols, snap.rows);
+        if self.last_term_size.is_some_and(|prev| prev != term_size) {
+            let old_ids: Vec<BufferId> = self.uploaded_seq.drain().collect::<Vec<_>>()
+                .into_iter()
+                .map(|(bid, seq)| {
+                    if self.frames.get(&bid).is_some_and(|f| f.seq == seq) {
+                        self.frames.remove(&bid);
+                    }
+                    bid
+                })
+                .collect();
+            for bid in old_ids {
+                out.push_str(&self.transmitter.delete_image(bid.0 as u32));
+            }
+            self.placed_panes.clear();
+            self.prev_border_coords.clear();
+            self.prev_prompt_rows = None;
+            out.push_str("\x1b[2J");
+        }
+        self.last_term_size = Some(term_size);
+
+        // 1. Delete placements for panes that disappeared, switched buffers, switched to internal,
+        // or now have 0 visible rows; free GPU images (`d=I`) once no pane displays that buffer.
+        let mut live_web_targets: HashMap<PaneId, BufferId> = HashMap::new();
         for p in &snap.panes {
-            if let PaneContentSnapshot::Web { .. } = p.content
+            if let PaneContentSnapshot::Web {
+                buffer_id,
+                lifecycle,
+                ..
+            } = &p.content
+                && !matches!(lifecycle, BufferLifecycle::Crashed { .. })
                 && p.visible_rows > 0
                 && p.crop_height_px > 0
+                && self.frames.contains_key(buffer_id)
             {
-                live_web_panes.insert(p.pane_id);
+                live_web_targets.insert(p.pane_id, *buffer_id);
             }
         }
+
         let stale_panes: Vec<PaneId> = self
             .placed_panes
+            .iter()
+            .filter_map(|(&pid, st)| {
+                let matches_live = live_web_targets.get(&pid).copied() == Some(st.buffer_id);
+                (!matches_live).then_some(pid)
+            })
+            .collect();
+        let mut cleared_rects: Vec<PlacementRect> = Vec::new();
+        for pid in stale_panes {
+            if let Some(prev) = self.placed_panes.remove(&pid) {
+                out.push_str(
+                    &self
+                        .transmitter
+                        .delete_placement(prev.buffer_id.0 as u32, pid.0 as u32),
+                );
+                cleared_rects.push(prev.rect);
+            }
+        }
+
+        let live_bufs: HashSet<BufferId> = self
+            .placed_panes
+            .values()
+            .map(|st| st.buffer_id)
+            .chain(live_web_targets.values().copied())
+            .collect();
+        let unused_bufs: Vec<BufferId> = self
+            .uploaded_seq
             .keys()
             .copied()
-            .filter(|pid| !live_web_panes.contains(pid))
+            .filter(|bid| !live_bufs.contains(bid))
             .collect();
-        for pid in stale_panes {
-            self.placed_panes.remove(&pid);
-            let id = pid.0 as u32;
-            out.push_str(&encode_delete_placement(id, id));
+        for bid in unused_bufs {
+            if let Some(seq) = self.uploaded_seq.remove(&bid) {
+                out.push_str(&self.transmitter.delete_image(bid.0 as u32));
+                if self.frames.get(&bid).is_some_and(|f| f.seq == seq) {
+                    self.frames.remove(&bid);
+                }
+            }
         }
 
-        // 2. Clear text grid cells (keeping graphics placements cleanly managed).
-        for row in 0..snap.rows {
-            let _ = write!(out, "\x1b[{};1H\x1b[2K", row + 1);
+        // 2. Clear vacated prompt rows & removed border cells WITHOUT wiping live Web pane cells.
+        let cur_prompt_rows = snap
+            .prompt
+            .as_ref()
+            .map(|p| prompt_row_range(snap.rows, p));
+        if let Some((old_top, old_end)) = self.prev_prompt_rows {
+            for r in old_top..old_end {
+                let covered_by_new_prompt =
+                    cur_prompt_rows.is_some_and(|(nt, ne)| r >= nt && r < ne);
+                if !covered_by_new_prompt {
+                    let _ = write!(out, "\x1b[{};1H\x1b[2K", r + 1);
+                }
+            }
+        }
+        self.prev_prompt_rows = cur_prompt_rows;
+
+        let new_border_coords: HashSet<(u16, u16)> =
+            snap.borders.iter().map(|b| (b.col, b.row)).collect();
+        for &(col, row) in &self.prev_border_coords {
+            if !new_border_coords.contains(&(col, row)) {
+                let _ = write!(out, "\x1b[{};{}H ", row + 1, col + 1);
+            }
+        }
+        self.prev_border_coords = new_border_coords;
+
+        // If a pane shrunk or moved horizontally before another pane expanded over old cells,
+        // clear newly exposed geometry cleanly for panes that disappeared.
+        for rect in cleared_rects {
+            if !snap.panes.iter().any(|p| p.pane_id.0 as u32 == rect.placement_id) {
+                clear_cell_rect(rect.col, rect.row, rect.cols, rect.rows, &mut out);
+            }
         }
 
-        // 3. Draw 1-cell split borders (focused border highlighted in cyan).
+        // 3. Render each pane (Kitty placement or space-padded pure-Rust internal/loading cells).
+        for p in &snap.panes {
+            self.render_pane(p, &mut out);
+        }
+
+        // 4. Draw 1-cell split borders (focused border highlighted in cyan).
         for b in &snap.borders {
             let color = if b.focused { "\x1b[38;5;45m" } else { "\x1b[38;5;240m" };
             let _ = write!(out, "\x1b[{};{}H{}{}\x1b[0m", b.row + 1, b.col + 1, color, b.ch);
-        }
-
-        // 4. Render each pane (Kitty placement or pure-Rust internal/crash cells).
-        for p in &snap.panes {
-            self.render_pane(p, &mut out);
         }
 
         // 5. Render bottom-docked Prompt Buffer above the 1-row global status bar.
@@ -129,52 +299,15 @@ impl TuiRenderer {
                     return;
                 }
 
-                let Some(frame) = self.frames.get(buffer_id) else {
+                if self.frames.contains_key(buffer_id) {
+                    self.render_web_pane_frame(pane, *buffer_id, out);
+                } else {
                     let msg = match lifecycle {
                         BufferLifecycle::Loading | BufferLifecycle::Unloaded => "Loading page...",
                         BufferLifecycle::Suspended => "Buffer suspended (waking...)",
                         _ => "Waiting for frame...",
                     };
                     render_centered_text(pane, &[msg.to_string()], "\x1b[38;5;245m", out);
-                    return;
-                };
-
-                let id = pane.pane_id.0 as u32;
-                let rect = PlacementRect {
-                    col: pane.cell_rect.col,
-                    row: pane.cell_rect.row,
-                    cols: pane.cell_rect.cols,
-                    rows: pane.visible_rows,
-                    img_w: frame.width_px.max(1),
-                    img_h: frame.height_px.max(1),
-                    crop_h: pane.crop_height_px.max(1),
-                    img_id: id,
-                    placement_id: id,
-                };
-
-                let need_upload = match self.placed_panes.get(&pane.pane_id) {
-                    Some(prev) => prev.buffer_id != *buffer_id || prev.seq != frame.seq,
-                    None => true,
-                };
-                if need_upload {
-                    out.push_str(&encode_shm_transmit_and_place(&frame.shm_name, rect));
-                    self.placed_panes.insert(
-                        pane.pane_id,
-                        PlacedPaneState {
-                            buffer_id: *buffer_id,
-                            seq: frame.seq,
-                            rect,
-                        },
-                    );
-                } else if self
-                    .placed_panes
-                    .get(&pane.pane_id)
-                    .is_some_and(|prev| prev.rect != rect)
-                {
-                    out.push_str(&encode_replace_crop(rect));
-                    if let Some(st) = self.placed_panes.get_mut(&pane.pane_id) {
-                        st.rect = rect;
-                    }
                 }
             }
             PaneContentSnapshot::Internal(internal) => {
@@ -205,16 +338,131 @@ impl TuiRenderer {
                                 w = width
                             );
                         } else {
-                            let _ = write!(out, "{clipped}");
+                            let _ = write!(out, "{:<w$}", clipped, w = width);
                         }
+                    } else {
+                        let _ = write!(out, "{:<w$}", "", w = width);
                     }
                 }
             }
         }
     }
+
+    fn render_web_pane_frame(
+        &mut self,
+        pane: &PaneRenderSnapshot,
+        buffer_id: BufferId,
+        out: &mut String,
+    ) {
+        if pane.visible_rows == 0 || pane.cell_rect.cols == 0 || pane.crop_height_px == 0 {
+            return;
+        }
+        let Some(frame) = self.frames.get(&buffer_id).cloned() else {
+            return;
+        };
+
+        let crop_h = if pane.full_pixel_rect.height > 0
+            && pane.crop_height_px < pane.full_pixel_rect.height
+        {
+            ((u64::from(frame.height_px) * u64::from(pane.crop_height_px))
+                / u64::from(pane.full_pixel_rect.height))
+            .clamp(1, u64::from(frame.height_px.max(1))) as u32
+        } else {
+            frame.height_px.max(1)
+        };
+
+        let rect = PlacementRect {
+            col: pane.cell_rect.col,
+            row: pane.cell_rect.row,
+            cols: pane.cell_rect.cols,
+            rows: pane.visible_rows,
+            img_w: frame.width_px.max(1),
+            img_h: frame.height_px.max(1),
+            crop_h,
+            pane_w_px: pane.full_pixel_rect.width,
+            pane_vis_h_px: pane.crop_height_px,
+            img_id: buffer_id.0 as u32,
+            placement_id: pane.pane_id.0 as u32,
+        };
+
+        let prev_state = self.placed_panes.get(&pane.pane_id).cloned();
+        let geometry_changed = prev_state.as_ref().is_some_and(|prev| {
+            prev.rect.col != rect.col
+                || prev.rect.row != rect.row
+                || prev.rect.cols != rect.cols
+        });
+        if prev_state.is_none() || geometry_changed {
+            // Erase prior Loading/Internal text or old border glyphs inside this pane before placing image.
+            clear_cell_rect(
+                pane.cell_rect.col,
+                pane.cell_rect.row,
+                pane.cell_rect.cols,
+                pane.visible_rows,
+                out,
+            );
+        }
+
+        let uploaded_here = self.uploaded_seq.get(&buffer_id).copied() == Some(frame.seq);
+        if !uploaded_here {
+            let replacing = prev_state.is_some();
+            let seq = self.transmitter.transmit_and_place(
+                &frame.shm_name,
+                frame.byte_len,
+                rect,
+                replacing,
+            );
+            if !seq.is_empty() {
+                out.push_str(&seq);
+                self.uploaded_seq.insert(buffer_id, frame.seq);
+                self.acked_frames
+                    .push((buffer_id, frame.seq, frame.shm_name));
+                self.placed_panes.insert(
+                    pane.pane_id,
+                    PlacedPaneState {
+                        buffer_id,
+                        seq: frame.seq,
+                        rect,
+                    },
+                );
+            }
+        } else {
+            let needs_place = prev_state
+                .as_ref()
+                .is_none_or(|prev| prev.buffer_id != buffer_id || prev.seq != frame.seq || prev.rect != rect);
+            if needs_place {
+                let replacing = prev_state.is_some();
+                out.push_str(&self.transmitter.place_only(rect, replacing));
+                self.placed_panes.insert(
+                    pane.pane_id,
+                    PlacedPaneState {
+                        buffer_id,
+                        seq: frame.seq,
+                        rect,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn clear_cell_rect(col: u16, row: u16, cols: u16, rows: u16, out: &mut String) {
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    let blank = " ".repeat(usize::from(cols));
+    for r in row..row.saturating_add(rows) {
+        let _ = write!(out, "\x1b[{};{}H{blank}", r + 1, col + 1);
+    }
 }
 
 fn render_centered_text(pane: &PaneRenderSnapshot, lines: &[String], color: &str, out: &mut String) {
+    clear_cell_rect(
+        pane.cell_rect.col,
+        pane.cell_rect.row,
+        pane.cell_rect.cols,
+        pane.visible_rows,
+        out,
+    );
     let mid_row = pane.cell_rect.row + pane.visible_rows / 2;
     let start_row = mid_row.saturating_sub((lines.len() / 2) as u16);
     for (i, line) in lines.iter().enumerate() {
@@ -239,15 +487,24 @@ fn render_centered_text(pane: &PaneRenderSnapshot, lines: &[String], color: &str
     }
 }
 
-fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, out: &mut String) {
+fn prompt_row_range(term_rows: u16, prompt: &PromptRenderSnapshot) -> (u16, u16) {
     let status_row = term_rows.saturating_sub(1);
     let cand_rows = prompt.candidates.len().max(1) as u16;
     let total_rows = 1 + cand_rows;
     let top_row = status_row.saturating_sub(total_rows);
+    (top_row, status_row)
+}
+
+fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, out: &mut String) {
+    let (top_row, status_row) = prompt_row_range(term_rows, prompt);
+    let cand_rows = status_row.saturating_sub(top_row + 1);
     let width = usize::from(term_cols);
 
     // Input header row.
-    let header_left = format!(" {} ({}/{}) > {}", prompt.prompt_label, prompt.filtered_candidates, prompt.total_candidates, prompt.input);
+    let header_left = format!(
+        " {} ({}/{}) > {}",
+        prompt.prompt_label, prompt.filtered_candidates, prompt.total_candidates, prompt.input
+    );
     let header_right = "[Tab:mark M-o:action Esc:cancel]";
     let right_w = display_width(header_right);
     let left_budget = width.saturating_sub(right_w + 1);
@@ -279,7 +536,7 @@ fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, 
                 let _ = write!(out, "\x1b[48;5;234m{:<w$}\x1b[0m", clipped, w = width);
             }
         } else {
-            let empty_msg = if prompt.candidates.is_empty() {
+            let empty_msg = if prompt.candidates.is_empty() && i == 0 {
                 "  (no matches - Enter submits raw input)"
             } else {
                 ""

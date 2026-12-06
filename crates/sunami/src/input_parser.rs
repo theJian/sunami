@@ -7,20 +7,61 @@ pub enum ParsedTerminalInput {
     Mouse(MouseEvent),
     Focus(bool),
     Paste(String),
+    Resize {
+        cols: u16,
+        rows: u16,
+        width_px: u16,
+        height_px: u16,
+    },
+    CellSize {
+        cell_w: u16,
+        cell_h: u16,
+    },
 }
 
-/// Streaming parser for Kitty keyboard protocol (`CSI u`), `SGR-Pixels` mouse (`1016`),
-/// bracketed paste (`2004`), focus events (`1004`), legacy fallback sequences, and UTF-8 IME text.
-#[derive(Debug, Default)]
+/// Streaming parser for Kitty keyboard protocol (`CSI u`), `SGR-Pixels` / `SGR-Cells` mouse,
+/// in-band resize (`CSI 48t` / `CSI 6t`), bracketed paste (`2004`), focus events (`1004`),
+/// legacy fallback sequences, and UTF-8 IME text.
+#[derive(Debug)]
 pub struct InputParser {
     buf: Vec<u8>,
     in_paste: bool,
     paste_buf: Vec<u8>,
+    mouse_pixels: bool,
+    cell_size: (u16, u16),
+}
+
+impl Default for InputParser {
+    fn default() -> Self {
+        Self {
+            buf: Vec::new(),
+            in_paste: false,
+            paste_buf: Vec::new(),
+            mouse_pixels: true,
+            cell_size: (10, 20),
+        }
+    }
 }
 
 impl InputParser {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_capabilities(mouse_pixels: bool, cell_size: (u16, u16)) -> Self {
+        Self {
+            mouse_pixels,
+            cell_size: (cell_size.0.max(1), cell_size.1.max(1)),
+            ..Self::default()
+        }
+    }
+
+    pub fn set_mouse_pixels(&mut self, enabled: bool) {
+        self.mouse_pixels = enabled;
+    }
+
+    pub fn set_cell_size(&mut self, cell_w: u16, cell_h: u16) {
+        self.cell_size = (cell_w.max(1), cell_h.max(1));
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<ParsedTerminalInput> {
@@ -33,7 +74,7 @@ impl InputParser {
                     self.paste_buf.extend_from_slice(&self.buf[..end_idx]);
                     self.buf.drain(..end_idx + 6);
                     self.in_paste = false;
-                    let text = String::from_utf8_lossy(&self.paste_buf).to_string();
+                    let text = normalize_newlines(String::from_utf8_lossy(&self.paste_buf).into_owned());
                     self.paste_buf.clear();
                     if !text.is_empty() {
                         events.push(ParsedTerminalInput::Paste(text));
@@ -70,6 +111,13 @@ impl InputParser {
                         }
                         break; // Incomplete CSI sequence; wait for more bytes.
                     }
+                    b'_' | b']' | b'P' | b'X' | b'^' => {
+                        if let Some(consumed) = consume_string_sequence(&self.buf) {
+                            self.buf.drain(..consumed);
+                            continue;
+                        }
+                        break; // Incomplete string sequence; wait for terminator.
+                    }
                     b'O' => {
                         if self.buf.len() < 3 {
                             break;
@@ -98,8 +146,15 @@ impl InputParser {
                         }
                         continue;
                     }
+                    b if b < 0x80 => {
+                        self.buf.drain(..2);
+                        if let Some(mut ev) = parse_alt_ascii_byte(b) {
+                            ev.modifiers.alt = true;
+                            events.push(ParsedTerminalInput::Key(ev));
+                        }
+                        continue;
+                    }
                     _ => {
-                        // Alt+<char> legacy fallback (`\x1b` followed by UTF-8 char).
                         if let Some((ch, width)) = decode_first_utf8(&self.buf[1..]) {
                             self.buf.drain(..1 + width);
                             events.push(ParsedTerminalInput::Key(KeyEvent {
@@ -201,9 +256,34 @@ impl InputParser {
                     return Some((consumed, Some(ParsedTerminalInput::Focus(false))));
                 }
                 if params.starts_with('<') && (final_byte == 'M' || final_byte == 'm') {
-                    let ev = parse_sgr_mouse(&params[1..], final_byte == 'm')
-                        .map(ParsedTerminalInput::Mouse);
+                    let ev = parse_sgr_mouse(
+                        &params[1..],
+                        final_byte == 'm',
+                        self.mouse_pixels,
+                        self.cell_size,
+                    )
+                    .map(ParsedTerminalInput::Mouse);
                     return Some((consumed, ev));
+                }
+                if params.starts_with('?') && matches!(final_byte, 'u' | 'y' | 'c' | 'n') {
+                    // Late terminal query response (Kitty keyboard, DECRQM, DA1, palette): discard silently.
+                    return Some((consumed, None));
+                }
+                if final_byte == 't' {
+                    if let Some(resize) = parse_in_band_resize(&params) {
+                        return Some((consumed, Some(resize)));
+                    }
+                    if let Some(cell) = parse_cell_size_report(&params) {
+                        self.set_cell_size(cell.0, cell.1);
+                        return Some((
+                            consumed,
+                            Some(ParsedTerminalInput::CellSize {
+                                cell_w: cell.0,
+                                cell_h: cell.1,
+                            }),
+                        ));
+                    }
+                    return Some((consumed, None));
                 }
                 if final_byte == 'u' {
                     let ev = parse_kitty_u(&params).map(ParsedTerminalInput::Key);
@@ -212,10 +292,39 @@ impl InputParser {
                 let ev = parse_legacy_csi(&params, final_byte).map(ParsedTerminalInput::Key);
                 return Some((consumed, ev));
             }
+            if i - 2 > 1024 {
+                return Some((i + 1, None));
+            }
             i += 1;
         }
         None
     }
+}
+
+fn consume_string_sequence(buf: &[u8]) -> Option<usize> {
+    let mut i = 2usize;
+    let is_osc = buf[1] == b']';
+    while i < buf.len() {
+        match buf[i] {
+            0x07 if is_osc => return Some(i + 1),
+            0x1b => {
+                if i + 1 >= buf.len() {
+                    return None;
+                }
+                if buf[i + 1] == b'\\' {
+                    return Some(i + 2);
+                }
+                i += 1;
+            }
+            _ if i > 16384 => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn normalize_newlines(text: String) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn parse_control_byte(b: u8) -> Option<KeyEvent> {
@@ -237,6 +346,65 @@ fn parse_control_byte(b: u8) -> Option<KeyEvent> {
     })
 }
 
+fn parse_alt_ascii_byte(b: u8) -> Option<KeyEvent> {
+    if let Some(ev) = parse_control_byte(b) {
+        return Some(ev);
+    }
+    if (0x20..=0x7e).contains(&b) {
+        let ch = b as char;
+        return Some(KeyEvent {
+            code: if ch == ' ' {
+                KeyCode::Space
+            } else {
+                KeyCode::Char(ch)
+            },
+            modifiers: Modifiers {
+                shift: ch.is_ascii_uppercase(),
+                ..Modifiers::none()
+            },
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+    }
+    None
+}
+
+fn parse_in_band_resize(params: &str) -> Option<ParsedTerminalInput> {
+    let mut fields = params.split(';').map(|f| {
+        let digits: String = f.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u16>().ok()
+    });
+    if fields.next()?? != 48 {
+        return None;
+    }
+    let rows = fields.next()??;
+    let cols = fields.next()??;
+    let height_px = fields.next().flatten().unwrap_or(0);
+    let width_px = fields.next().flatten().unwrap_or(0);
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some(ParsedTerminalInput::Resize {
+        cols,
+        rows,
+        width_px,
+        height_px,
+    })
+}
+
+fn parse_cell_size_report(params: &str) -> Option<(u16, u16)> {
+    let mut fields = params.split(';').map(|f| {
+        let digits: String = f.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u16>().ok()
+    });
+    if fields.next()?? != 6 {
+        return None;
+    }
+    let h = fields.next()??;
+    let w = fields.next()??;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
 fn parse_kitty_u(params: &str) -> Option<KeyEvent> {
     let mut parts = params.split(';');
     let key_part = parts.next()?;
@@ -248,7 +416,7 @@ fn parse_kitty_u(params: &str) -> Option<KeyEvent> {
     let shifted_num: Option<u32> = key_sub.next().and_then(|s| s.parse().ok());
 
     let mut mod_sub = mod_part.split(':');
-    let raw_mods: u32 = mod_sub.next()?.parse().ok()?;
+    let raw_mods: u32 = mod_sub.next().and_then(|s| s.parse().ok()).unwrap_or(1);
     let event_type_num: u32 = mod_sub.next().and_then(|s| s.parse().ok()).unwrap_or(1);
 
     let mask = raw_mods.saturating_sub(1);
@@ -276,6 +444,7 @@ fn parse_kitty_u(params: &str) -> Option<KeyEvent> {
         for cp_str in tp.split(':') {
             if let Ok(cp) = cp_str.parse::<u32>()
                 && let Some(ch) = char::from_u32(cp)
+                && !ch.is_control()
             {
                 s.push(ch);
             }
@@ -293,27 +462,32 @@ fn parse_kitty_u(params: &str) -> Option<KeyEvent> {
 
 fn kitty_codepoint_to_keycode(cp: u32) -> Option<KeyCode> {
     match cp {
+        0 => None,
         9 => Some(KeyCode::Tab),
-        13 => Some(KeyCode::Enter),
+        13 | 57414 => Some(KeyCode::Enter),
         27 => Some(KeyCode::Escape),
         32 => Some(KeyCode::Space),
-        127 | 8 => Some(KeyCode::Backspace),
-        // Kitty functional key PUA range (57344..57455).
-        57358 => Some(KeyCode::Escape),
-        57359 => Some(KeyCode::Enter),
-        57360 => Some(KeyCode::Tab),
-        57361 => Some(KeyCode::Backspace),
-        57362 => Some(KeyCode::Insert),
-        57363 => Some(KeyCode::Delete),
-        57364 => Some(KeyCode::Left),
-        57365 => Some(KeyCode::Right),
-        57366 => Some(KeyCode::Up),
-        57367 => Some(KeyCode::Down),
-        57368 => Some(KeyCode::PageUp),
-        57369 => Some(KeyCode::PageDown),
-        57370 => Some(KeyCode::Home),
-        57371 => Some(KeyCode::End),
-        57376..=57399 => Some(KeyCode::F((cp - 57376 + 1) as u8)),
+        8 | 127 => Some(KeyCode::Backspace),
+        // Official Kitty PUA functional & keypad key ranges (ignores bare modifiers).
+        57364..=57398 => Some(KeyCode::F((cp - 57363) as u8)),
+        57399..=57408 => char::from_digit(cp - 57399, 10).map(KeyCode::Char),
+        57409 => Some(KeyCode::Char('.')),
+        57410 => Some(KeyCode::Char('/')),
+        57411 => Some(KeyCode::Char('*')),
+        57412 => Some(KeyCode::Char('-')),
+        57413 => Some(KeyCode::Char('+')),
+        57415 => Some(KeyCode::Char('=')),
+        57417 => Some(KeyCode::Left),
+        57418 => Some(KeyCode::Right),
+        57419 => Some(KeyCode::Up),
+        57420 => Some(KeyCode::Down),
+        57421 => Some(KeyCode::PageUp),
+        57422 => Some(KeyCode::PageDown),
+        57423 => Some(KeyCode::Home),
+        57424 => Some(KeyCode::End),
+        57425 => Some(KeyCode::Insert),
+        57426 => Some(KeyCode::Delete),
+        57344..=63743 => None,
         other => char::from_u32(other).map(KeyCode::Char),
     }
 }
@@ -330,6 +504,18 @@ fn parse_legacy_csi(params: &str, final_byte: char) -> Option<KeyEvent> {
         ctrl: (mask & 4) != 0,
         meta: (mask & 8) != 0,
     };
+
+    if final_byte == '~' && first == "27" {
+        // xterm modifyOtherKeys: `CSI 27 ; mods ; codepoint ~`.
+        let cp: u32 = parts.next()?.parse().ok()?;
+        let code = kitty_codepoint_to_keycode(cp)?;
+        return Some(KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+    }
 
     let code = match final_byte {
         'A' => KeyCode::Up,
@@ -350,6 +536,10 @@ fn parse_legacy_csi(params: &str, final_byte: char) -> Option<KeyEvent> {
             "4" | "8" => KeyCode::End,
             "5" => KeyCode::PageUp,
             "6" => KeyCode::PageDown,
+            "11" => KeyCode::F(1),
+            "12" => KeyCode::F(2),
+            "13" => KeyCode::F(3),
+            "14" => KeyCode::F(4),
             "15" => KeyCode::F(5),
             "17" => KeyCode::F(6),
             "18" => KeyCode::F(7),
@@ -371,11 +561,26 @@ fn parse_legacy_csi(params: &str, final_byte: char) -> Option<KeyEvent> {
     })
 }
 
-fn parse_sgr_mouse(params: &str, is_release: bool) -> Option<MouseEvent> {
+fn parse_sgr_mouse(
+    params: &str,
+    is_release: bool,
+    mouse_pixels: bool,
+    cell_size: (u16, u16),
+) -> Option<MouseEvent> {
     let mut parts = params.split(';');
     let b: u32 = parts.next()?.parse().ok()?;
-    let x_px: u32 = parts.next()?.parse().ok()?;
-    let y_px: u32 = parts.next()?.parse().ok()?;
+    let raw_x: i32 = parts.next()?.parse().ok()?;
+    let raw_y: i32 = parts.next()?.parse().ok()?;
+
+    let (x_px, y_px) = if mouse_pixels {
+        ((raw_x - 1).max(0) as u32, (raw_y - 1).max(0) as u32)
+    } else {
+        let col = (raw_x - 1).max(0) as u32;
+        let row = (raw_y - 1).max(0) as u32;
+        let cw = u32::from(cell_size.0.max(1));
+        let ch = u32::from(cell_size.1.max(1));
+        (col * cw + cw / 2, row * ch + ch / 2)
+    };
 
     let modifiers = Modifiers {
         shift: (b & 4) != 0,

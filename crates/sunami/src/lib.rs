@@ -6,16 +6,26 @@ pub mod terminal;
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use flate2::read::ZlibDecoder;
     use sunami_proto::{
-        BufferId, BufferLifecycle, InputMode, KeyCode, KeyEventKind, MouseButton, MouseEventKind,
-        PaneContentSnapshot, PaneId, PaneRenderSnapshot, PixelRect, CellRect,
+        BufferId, BufferLifecycle, CellRect, InputMode, KeyCode, KeyEventKind, MouseButton,
+        MouseEventKind, PaneContentSnapshot, PaneId, PaneRenderSnapshot, PixelRect,
         PromptCandidateSnapshot, PromptRenderSnapshot, StatusBarSnapshot, WindowId,
         WindowRenderSnapshot,
     };
 
     use crate::input_parser::{InputParser, ParsedTerminalInput};
-    use crate::kitty_gfx::{PlacementRect, encode_shm_transmit_and_place};
+    use crate::kitty_gfx::{
+        KittyTransmitter, PlacementRect, encode_shm_transmit_and_place,
+    };
     use crate::renderer::TuiRenderer;
+    use crate::terminal::{
+        GraphicsTransport, TerminalCapabilities, TerminalIdentity, Wrapper, contradicts_cell,
+        find_xtversion, parse_kitty_probe_reply,
+    };
 
     #[test]
     fn input_parser_handles_kitty_keys_cjk_paste_and_sgr_pixels_mouse() {
@@ -55,22 +65,111 @@ mod tests {
             vec![ParsedTerminalInput::Paste("hello world".to_string())]
         );
 
-        // SGR-Pixels mouse press (`CSI <0;320;180M`) and wheel down (`CSI <65;320;180M`).
+        // SGR-Pixels mouse press (`CSI <0;320;180M`) converts 1-based -> 0-based (319, 179).
         let mouse_down = parser.feed(b"\x1b[<0;320;180M");
         match &mouse_down[0] {
             ParsedTerminalInput::Mouse(m) => {
                 assert_eq!(m.kind, MouseEventKind::Down);
                 assert_eq!(m.button, MouseButton::Left);
-                assert_eq!(m.x_px, 320);
-                assert_eq!(m.y_px, 180);
+                assert_eq!(m.x_px, 319);
+                assert_eq!(m.y_px, 179);
             }
             other => panic!("unexpected: {other:?}"),
         }
     }
 
     #[test]
-    fn kitty_gfx_encodes_shm_and_prompt_crop() {
-        let seq = encode_shm_transmit_and_place(
+    fn input_parser_handles_pua_keys_apc_swallow_resize_modify_other_keys_and_cell_mouse() {
+        let mut parser = InputParser::with_capabilities(false, (10, 20));
+
+        // Stray APC/OSC/DCS sequences are consumed silently with zero phantom keys.
+        assert!(parser.feed(b"\x1b_Gi=1;OK\x1b\\\x1b]10;rgb:ff/ff/ff\x1b\\\x1bP>|ghostty 1.3.1\x1b\\").is_empty());
+
+        // Official Kitty PUA: F1=57364, F12=57375, keypad Left=57417, bare modifier LeftShift=57441 (ignored).
+        let evs = parser.feed(b"\x1b[57364u\x1b[57375u\x1b[57417u\x1b[57441u");
+        assert_eq!(evs.len(), 3);
+        assert!(matches!(&evs[0], ParsedTerminalInput::Key(k) if k.code == KeyCode::F(1)));
+        assert!(matches!(&evs[1], ParsedTerminalInput::Key(k) if k.code == KeyCode::F(12)));
+        assert!(matches!(&evs[2], ParsedTerminalInput::Key(k) if k.code == KeyCode::Left));
+
+        // xterm modifyOtherKeys (`CSI 27;5;105~` = Ctrl+i) and CSI 48t resize + CSI 6t cell size.
+        let extra = parser.feed(b"\x1b[27;5;105~\x1b[48;40;120;800;1200t\x1b[6;34;16t");
+        assert_eq!(extra.len(), 3);
+        assert!(matches!(
+            &extra[0],
+            ParsedTerminalInput::Key(k) if k.code == KeyCode::Char('i') && k.modifiers.ctrl
+        ));
+        assert_eq!(
+            extra[1],
+            ParsedTerminalInput::Resize {
+                cols: 120,
+                rows: 40,
+                width_px: 1200,
+                height_px: 800,
+            }
+        );
+        assert_eq!(
+            extra[2],
+            ParsedTerminalInput::CellSize {
+                cell_w: 16,
+                cell_h: 34,
+            }
+        );
+
+        // SGR-Cells (1006) maps col=3,row=2 via cell center (16, 34 -> x=2*16+8=40, y=1*34+17=51)
+        // and clamps negative drag coordinates cleanly.
+        let cell_click = parser.feed(b"\x1b[<0;3;2M\x1b[<32;-10;2M");
+        assert_eq!(cell_click.len(), 2);
+        match &cell_click[0] {
+            ParsedTerminalInput::Mouse(m) => {
+                assert_eq!(m.x_px, 40);
+                assert_eq!(m.y_px, 51);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match &cell_click[1] {
+            ParsedTerminalInput::Mouse(m) => {
+                assert_eq!(m.kind, MouseEventKind::Drag);
+                assert_eq!(m.x_px, 8);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn terminal_probe_parsers_and_cell_validation() {
+        let (id, range) = find_xtversion(b"noise\x1bP>|kitty(0.48.1)\x1b\\tail").unwrap();
+        assert_eq!(id, TerminalIdentity::Kitty { version: (0, 48, 1) });
+        assert!(id.transient_images());
+        assert_eq!(range, 5..24);
+
+        let (ghost, _) = find_xtversion(b"\x1bP>|ghostty 1.3.1\x1b\\").unwrap();
+        assert!(ghost.deletes_before_replace());
+        assert!(!ghost.transient_images());
+
+        assert_eq!(
+            parse_kitty_probe_reply(b"ab\x1b_Gi=299;OK\x1b\\cd", b"Gi=299;"),
+            Some((true, 2..15))
+        );
+        let tmux_ok = b"\x1b[27;3;95~Gi=299;OK\x1b[27;3;92~";
+        assert_eq!(
+            parse_kitty_probe_reply(tmux_ok, b"Gi=299;"),
+            Some((true, 0..tmux_ok.len()))
+        );
+        let tmux_err = b"\x1b[95;3uGi=300;ENOENT\x1b[92;3u";
+        assert_eq!(
+            parse_kitty_probe_reply(tmux_err, b"Gi=300;"),
+            Some((false, 0..tmux_err.len()))
+        );
+
+        assert!(contradicts_cell(Some((16, 34)), (8, 17)));
+        assert!(!contradicts_cell(Some((16, 34)), (16, 34)));
+    }
+
+    #[test]
+    fn kitty_gfx_encodes_native_one_to_one_scaled_ghostty_tmux_inline_and_file() {
+        // 1:1 native pixel match omits c=,r=.
+        let native_seq = encode_shm_transmit_and_place(
             "/sn_1a_2",
             PlacementRect {
                 col: 0,
@@ -80,70 +179,118 @@ mod tests {
                 img_w: 800,
                 img_h: 720,
                 crop_h: 480,
+                pane_w_px: 800,
+                pane_vis_h_px: 480,
                 img_id: 1,
                 placement_id: 1,
             },
         );
-        assert!(seq.contains("a=T,f=32,t=s,s=800,v=720,x=0,y=0,w=800,h=480,c=80,r=24,i=1,p=1,C=1,q=2;"));
-        assert!(seq.contains("L3NuXzFhXzI=")); // base64("/sn_1a_2")
+        assert!(native_seq.contains("a=T,f=32,s=800,v=720,t=s,x=0,y=0,w=800,h=480,i=1,p=1,C=1,z=0,q=2;"));
+        assert!(!native_seq.contains(",c="));
+        assert!(native_seq.contains("L3NuXzFhXzI="));
+
+        // Mismatched dimensions include c=,r= clamping to pane cells.
+        let scaled_seq = encode_shm_transmit_and_place(
+            "/sn_1a_2",
+            PlacementRect {
+                col: 0,
+                row: 0,
+                cols: 80,
+                rows: 24,
+                img_w: 640,
+                img_h: 720,
+                crop_h: 480,
+                pane_w_px: 800,
+                pane_vis_h_px: 480,
+                img_id: 1,
+                placement_id: 1,
+            },
+        );
+        assert!(scaled_seq.contains("h=480,c=80,r=24,i=1,p=1"));
+
+        // Ghostty deletes before replace; Kitty 0.48 adds N=1; Tmux wraps DCS.
+        let mut ghost_tx = KittyTransmitter::new(TerminalCapabilities {
+            identity: TerminalIdentity::Ghostty { version: (1, 3, 1) },
+            transport: GraphicsTransport::Shared,
+            wrapper: Wrapper::None,
+            kitty_keyboard: true,
+            mouse_pixels: true,
+        });
+        let g_rect = PlacementRect {
+            col: 0,
+            row: 0,
+            cols: 80,
+            rows: 24,
+            img_w: 800,
+            img_h: 480,
+            crop_h: 480,
+            pane_w_px: 800,
+            pane_vis_h_px: 480,
+            img_id: 2,
+            placement_id: 3,
+        };
+        let replaced = ghost_tx.transmit_and_place("/sn_g", 0, g_rect, true);
+        assert!(replaced.starts_with("\x1b_Ga=d,d=i,i=2,p=3,q=2\x1b\\"));
+
+        // File transport writes valid temp file path with t=f and cleans up on Drop.
+        let file_out = ghost_tx
+            .transmit_file_pixels(&[255, 0, 0, 255], g_rect, false, true)
+            .unwrap();
+        assert!(file_out.contains("t=f,") && file_out.contains(",N=1,q=2;"));
+        drop(ghost_tx);
+
+        // Inline zlib chunked + Tmux DCS round-trip.
+        let inline_tx = KittyTransmitter::new(TerminalCapabilities {
+            identity: TerminalIdentity::Kitty { version: (0, 48, 1) },
+            transport: GraphicsTransport::Inline,
+            wrapper: Wrapper::Tmux,
+            kitty_keyboard: true,
+            mouse_pixels: false,
+        });
+        let mut pixels = Vec::with_capacity(64 * 64 * 4);
+        for i in 0..(64usize * 64 * 4) {
+            pixels.push((i.wrapping_mul(37) ^ (i >> 3)) as u8);
+        }
+        let inline_rect = PlacementRect {
+            img_w: 64,
+            img_h: 64,
+            crop_h: 64,
+            pane_w_px: 64,
+            pane_vis_h_px: 64,
+            ..g_rect
+        };
+        let inline_seq = inline_tx.transmit_inline_pixels(&pixels, inline_rect, false);
+        assert!(inline_seq.contains("\x1bPtmux;\x1b\x1b_Ga=T,f=32,o=z,s=64,v=64,t=d,"));
+        assert!(inline_seq.contains(",N=1,q=2,m="));
+
+        let mut b64_all = String::new();
+        for part in inline_seq.split("\x1bPtmux;").skip(1) {
+            let inner = part.strip_suffix("\x1b\\").unwrap();
+            let (_, payload) = inner.split_once(';').unwrap();
+            let cleaned = payload.strip_suffix("\x1b\x1b\\").unwrap();
+            b64_all.push_str(cleaned);
+        }
+        let compressed = STANDARD.decode(b64_all).unwrap();
+        let mut dec = ZlibDecoder::new(compressed.as_slice());
+        let mut restored = Vec::new();
+        dec.read_to_end(&mut restored).unwrap();
+        assert_eq!(restored, pixels);
     }
 
-    #[test]
-    fn renderer_outputs_sync_update_cropped_placement_prompt_and_status() {
-        let mut renderer = TuiRenderer::default();
-        renderer.on_frame_ready(BufferId(1), "/sn_test_1".to_string(), 800, 800, 1);
-
-        let snap = WindowRenderSnapshot {
+    fn base_snap(
+        panes: Vec<PaneRenderSnapshot>,
+        prompt: Option<PromptRenderSnapshot>,
+    ) -> WindowRenderSnapshot {
+        WindowRenderSnapshot {
             window_id: WindowId(1),
             cols: 80,
             rows: 41,
             focused_pane: PaneId(1),
-            panes: vec![PaneRenderSnapshot {
-                pane_id: PaneId(1),
-                focused: true,
-                cell_rect: CellRect {
-                    col: 0,
-                    row: 0,
-                    cols: 80,
-                    rows: 40,
-                },
-                visible_rows: 30,
-                crop_height_px: 600,
-                full_pixel_rect: PixelRect {
-                    x: 0,
-                    y: 0,
-                    width: 800,
-                    height: 800,
-                },
-                content: PaneContentSnapshot::Web {
-                    buffer_id: BufferId(1),
-                    lifecycle: BufferLifecycle::Live,
-                    crash_reason: None,
-                    has_frame: true,
-                },
-            }],
+            panes,
             borders: vec![],
-            prompt: Some(PromptRenderSnapshot {
-                prompt_label: "Open URL".to_string(),
-                input: "nyxt".to_string(),
-                cursor_pos: 4,
-                total_candidates: 10,
-                filtered_candidates: 1,
-                selected_index: 0,
-                scroll_offset: 0,
-                max_rows: 10,
-                alt_actions_active: false,
-                candidates: vec![PromptCandidateSnapshot {
-                    id: "1".to_string(),
-                    primary: "Nyxt Browser".to_string(),
-                    secondary: "https://nyxt.atlas.engineer".to_string(),
-                    source_label: "Bookmark".to_string(),
-                    marked: true,
-                    selected: true,
-                }],
-            }),
+            prompt,
             status_bar: StatusBarSnapshot {
-                input_mode: InputMode::Prompt,
+                input_mode: InputMode::Normal,
                 context_badge: "default".to_string(),
                 loading: false,
                 progress_pct: 100,
@@ -156,14 +303,147 @@ mod tests {
                 buffer_count: 1,
                 echo_message: None,
             },
+        }
+    }
+
+    #[test]
+    fn renderer_outputs_sync_update_cropped_placement_prompt_and_status() {
+        let mut renderer = TuiRenderer::default();
+        renderer.on_frame_ready(
+            BufferId(1),
+            "/sn_test_1".to_string(),
+            800 * 800 * 4,
+            800,
+            800,
+            1,
+        );
+
+        let prompt = PromptRenderSnapshot {
+            prompt_label: "Open URL".to_string(),
+            input: "nyxt".to_string(),
+            cursor_pos: 4,
+            total_candidates: 10,
+            filtered_candidates: 1,
+            selected_index: 0,
+            scroll_offset: 0,
+            max_rows: 10,
+            alt_actions_active: false,
+            candidates: vec![PromptCandidateSnapshot {
+                id: "1".to_string(),
+                primary: "Nyxt Browser".to_string(),
+                secondary: "https://nyxt.atlas.engineer".to_string(),
+                source_label: "Bookmark".to_string(),
+                marked: true,
+                selected: true,
+            }],
         };
 
-        let out = renderer.render(&snap);
+        let cropped_pane = PaneRenderSnapshot {
+            pane_id: PaneId(1),
+            focused: true,
+            cell_rect: CellRect {
+                col: 0,
+                row: 0,
+                cols: 80,
+                rows: 40,
+            },
+            visible_rows: 30,
+            crop_height_px: 600,
+            full_pixel_rect: PixelRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 800,
+            },
+            content: PaneContentSnapshot::Web {
+                buffer_id: BufferId(1),
+                lifecycle: BufferLifecycle::Live,
+                crash_reason: None,
+                has_frame: true,
+            },
+        };
+
+        let out = renderer.render(&base_snap(vec![cropped_pane.clone()], Some(prompt)));
         assert!(out.starts_with("\x1b[?2026h"));
         assert!(out.ends_with("\x1b[?2026l"));
-        assert!(out.contains("h=600,c=80,r=30"));
+        // 1:1 native pixel match during Prompt crop omits c=,r= and uses exact h=600.
+        assert!(out.contains("w=800,h=600,i=1,p=1,C=1,z=0,q=2;"));
         assert!(out.contains("Open URL (1/10) > nyxt"));
         assert!(out.contains("* [Bookmark] Nyxt Browser"));
-        assert!(out.contains("PROMPT"));
+
+        // Closing prompt clears vacated prompt rows and re-places at full 800px via a=p.
+        let expanded_pane = PaneRenderSnapshot {
+            visible_rows: 40,
+            crop_height_px: 800,
+            ..cropped_pane
+        };
+        let after_close = renderer.render(&base_snap(vec![expanded_pane.clone()], None));
+        assert!(after_close.contains("\x1b[39;1H\x1b[2K"));
+        assert!(after_close.contains("a=p,x=0,y=0,w=800,h=800,i=1,p=1,C=1,z=0,q=2"));
+
+        // Steady-state frame update emits ZERO \x1b[2K and no status bar redraw.
+        renderer.on_frame_ready(
+            BufferId(1),
+            "/sn_test_2".to_string(),
+            800 * 800 * 4,
+            800,
+            800,
+            2,
+        );
+        let fast = renderer.render_frame_update(BufferId(1)).unwrap();
+        assert!(!fast.contains("\x1b[2K"));
+        assert!(fast.contains("L3NuX3Rlc3RfMg=="));
+
+        // Multi-pane mirroring same buffer emits a=T once + a=p for second pane.
+        let mirrored_left = PaneRenderSnapshot {
+            cell_rect: CellRect {
+                col: 0,
+                row: 0,
+                cols: 39,
+                rows: 40,
+            },
+            full_pixel_rect: PixelRect {
+                x: 0,
+                y: 0,
+                width: 390,
+                height: 800,
+            },
+            ..expanded_pane
+        };
+        let mirrored_right = PaneRenderSnapshot {
+            pane_id: PaneId(2),
+            focused: false,
+            cell_rect: CellRect {
+                col: 40,
+                row: 0,
+                cols: 40,
+                rows: 40,
+            },
+            visible_rows: 40,
+            crop_height_px: 800,
+            full_pixel_rect: PixelRect {
+                x: 400,
+                y: 0,
+                width: 400,
+                height: 800,
+            },
+            content: PaneContentSnapshot::Web {
+                buffer_id: BufferId(1),
+                lifecycle: BufferLifecycle::Live,
+                crash_reason: None,
+                has_frame: true,
+            },
+        };
+        renderer.on_frame_ready(
+            BufferId(1),
+            "/sn_test_3".to_string(),
+            390 * 800 * 4,
+            390,
+            800,
+            3,
+        );
+        let mirror_out = renderer.render(&base_snap(vec![mirrored_left, mirrored_right], None));
+        assert_eq!(mirror_out.matches("a=T,").count(), 1);
+        assert_eq!(mirror_out.matches("a=p,").count(), 1);
     }
 }

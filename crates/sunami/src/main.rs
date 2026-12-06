@@ -1,6 +1,7 @@
-use std::os::fd::AsRawFd;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -8,7 +9,7 @@ use sunami::daemon_client::{DaemonRpcConn, default_socket_path};
 use sunami::input_parser::{InputParser, ParsedTerminalInput};
 use sunami::kitty_gfx::encode_osc52_copy;
 use sunami::renderer::TuiRenderer;
-use sunami::terminal::{TerminalGuard, spawn_signal_watcher};
+use sunami::terminal::{TerminalGuard, TerminalMetrics, contradicts_cell, spawn_signal_watcher};
 use sunami_proto::{BufferId, ClientRequest, DaemonEvent, StorageContext};
 use tokio::sync::mpsc;
 
@@ -64,7 +65,45 @@ enum DaemonAction {
     Restart,
 }
 
-fn resolve_context(profile: Option<String>, private: bool, ssh_host: Option<&str>) -> StorageContext {
+fn env_dpr() -> f64 {
+    std::env::var("SUNAMI_DPR")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn render_debug_enabled() -> bool {
+    std::env::var("SUNAMI_RENDER_DEBUG")
+        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+}
+
+fn render_debug(msg: &str) {
+    if !render_debug_enabled() {
+        return;
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let log_dir = home.join("Library/Logs/sunami");
+    if std::fs::create_dir_all(&log_dir).is_ok()
+        && let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("render.log"))
+    {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let _ = writeln!(f, "[{ms}] {msg}");
+    }
+}
+
+fn resolve_context(
+    profile: Option<String>,
+    private: bool,
+    ssh_host: Option<&str>,
+) -> StorageContext {
     if private {
         StorageContext::Private {
             id: format!("p_{}", std::process::id()),
@@ -113,7 +152,8 @@ async fn handle_subcommand(
             background,
             urls,
         } => {
-            let mut conn = DaemonRpcConn::connect_or_autostart(socket_path, disable_gpu_osr).await?;
+            let mut conn =
+                DaemonRpcConn::connect_or_autostart(socket_path, disable_gpu_osr).await?;
             let context = resolve_context(profile, private, None);
             conn.send(&ClientRequest::OpenUrls {
                 urls,
@@ -165,7 +205,8 @@ async fn handle_subcommand(
                     let _ = conn.recv().await;
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
-                let _ = DaemonRpcConn::connect_or_autostart(socket_path, disable_gpu_osr).await?;
+                let _ =
+                    DaemonRpcConn::connect_or_autostart(socket_path, disable_gpu_osr).await?;
                 println!("sunamid restarted");
             }
         },
@@ -182,8 +223,11 @@ async fn run_interactive_tui(
 ) -> Result<()> {
     let mut conn = DaemonRpcConn::connect_or_autostart(socket_path, disable_gpu_osr).await?;
 
-    let tty_fd = std::io::stdin().as_raw_fd();
-    let (guard, metrics) = TerminalGuard::enter(tty_fd, false)?;
+    let (guard, mut metrics, caps, initial_pending) = TerminalGuard::enter(false)?;
+    render_debug(&format!(
+        "startup metrics={metrics:?} caps={caps:?} initial_pending_bytes={}",
+        initial_pending.len()
+    ));
 
     let (resize_tx, mut resize_rx) = mpsc::unbounded_channel::<()>();
     let (sig_quit_tx, mut sig_quit_rx) = mpsc::unbounded_channel::<()>();
@@ -194,7 +238,7 @@ async fn run_interactive_tui(
         rows: metrics.rows,
         cell_w: metrics.cell_w,
         cell_h: metrics.cell_h,
-        dpr: 2.0,
+        dpr: env_dpr(),
         initial_urls,
         context,
         ssh_host,
@@ -202,18 +246,26 @@ async fn run_interactive_tui(
     .await?;
 
     // Dedicated blocking TTY input thread so kqueue/PTY quirks never stall keyboard events.
+    let tty_read_fd = guard.read_fd();
     let (tty_tx, mut tty_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         loop {
             let n = unsafe {
                 libc::read(
-                    tty_fd,
+                    tty_read_fd,
                     buf.as_mut_ptr().cast::<libc::c_void>(),
                     buf.len(),
                 )
             };
-            if n <= 0 {
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
                 break;
             }
             if tty_tx.send(buf[..n as usize].to_vec()).is_err() {
@@ -222,9 +274,19 @@ async fn run_interactive_tui(
         }
     });
 
-    let mut parser = InputParser::new();
-    let mut renderer = TuiRenderer::default();
+    let mut parser =
+        InputParser::with_capabilities(caps.mouse_pixels, (metrics.cell_w, metrics.cell_h));
+    let mut renderer = TuiRenderer::new(caps);
     let mut esc_deadline: Option<tokio::time::Instant> = None;
+
+    if !initial_pending.is_empty() {
+        for parsed in parser.feed(&initial_pending) {
+            handle_parsed_input(&mut conn, &mut metrics, &mut parser, parsed).await?;
+        }
+        if parser.has_pending_escape() {
+            esc_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(25));
+        }
+    }
 
     loop {
         let esc_sleep = async {
@@ -241,13 +303,18 @@ async fn run_interactive_tui(
                 break;
             }
             _ = resize_rx.recv() => {
-                if let Ok(m) = guard.metrics() {
+                if let Ok(m) = guard.metrics()
+                    && m != metrics
+                {
+                    metrics = m;
+                    parser.set_cell_size(m.cell_w, m.cell_h);
+                    render_debug(&format!("sigwinch resize metrics={m:?}"));
                     let _ = conn.send(&ClientRequest::ResizeWindow {
                         cols: m.cols,
                         rows: m.rows,
                         cell_w: m.cell_w,
                         cell_h: m.cell_h,
-                        dpr: 2.0,
+                        dpr: env_dpr(),
                     }).await;
                 }
             }
@@ -256,7 +323,7 @@ async fn run_interactive_tui(
                     break;
                 };
                 for parsed in parser.feed(&bytes) {
-                    send_parsed_input(&mut conn, parsed).await?;
+                    handle_parsed_input(&mut conn, &mut metrics, &mut parser, parsed).await?;
                 }
                 esc_deadline = if parser.has_pending_escape() {
                     Some(tokio::time::Instant::now() + Duration::from_millis(25))
@@ -267,7 +334,7 @@ async fn run_interactive_tui(
             _ = esc_sleep => {
                 esc_deadline = None;
                 if let Some(parsed) = parser.flush_pending_escape() {
-                    send_parsed_input(&mut conn, parsed).await?;
+                    handle_parsed_input(&mut conn, &mut metrics, &mut parser, parsed).await?;
                 }
             }
             maybe_ev = conn.recv() => {
@@ -278,25 +345,37 @@ async fn run_interactive_tui(
                     DaemonEvent::WindowAttached { snapshot, .. } | DaemonEvent::RenderState(snapshot) => {
                         let seq = renderer.render(&snapshot);
                         guard.write_frame(seq.as_bytes())?;
+                        ack_consumed_frames(&mut conn, &mut renderer).await?;
                     }
                     DaemonEvent::FrameReady {
                         buffer_id,
                         shm_name,
+                        byte_len,
                         width_px,
                         height_px,
                         seq,
                         ..
                     } => {
-                        renderer.on_frame_ready(buffer_id, shm_name.clone(), width_px, height_px, seq);
-                        if let Some(snap) = renderer.last_snapshot().cloned() {
-                            let out = renderer.render(&snap);
+                        renderer.on_frame_ready(
+                            buffer_id,
+                            shm_name,
+                            byte_len,
+                            width_px,
+                            height_px,
+                            seq,
+                        );
+                        if let Some(out) = renderer.render_frame_update(buffer_id) {
+                            render_debug(&format!(
+                                "frame_update buffer={} size={}x{} seq={seq} out_bytes={}",
+                                buffer_id.0, width_px, height_px, out.len()
+                            ));
                             guard.write_frame(out.as_bytes())?;
                         }
-                        let _ = conn.send(&ClientRequest::AckFrame { buffer_id, seq, shm_name }).await;
+                        ack_consumed_frames(&mut conn, &mut renderer).await?;
                     }
                     DaemonEvent::ClipboardCopy { text, osc52 } => {
                         if osc52 {
-                            let seq = encode_osc52_copy(&text);
+                            let seq = encode_osc52_copy(&text, caps.wrapper);
                             guard.write_frame(seq.as_bytes())?;
                         }
                     }
@@ -314,7 +393,25 @@ async fn run_interactive_tui(
     Ok(())
 }
 
-async fn send_parsed_input(conn: &mut DaemonRpcConn, parsed: ParsedTerminalInput) -> Result<()> {
+async fn ack_consumed_frames(conn: &mut DaemonRpcConn, renderer: &mut TuiRenderer) -> Result<()> {
+    for (buffer_id, seq, shm_name) in renderer.take_acked_frames() {
+        let _ = conn
+            .send(&ClientRequest::AckFrame {
+                buffer_id,
+                seq,
+                shm_name,
+            })
+            .await;
+    }
+    Ok(())
+}
+
+async fn handle_parsed_input(
+    conn: &mut DaemonRpcConn,
+    metrics: &mut TerminalMetrics,
+    parser: &mut InputParser,
+    parsed: ParsedTerminalInput,
+) -> Result<()> {
     match parsed {
         ParsedTerminalInput::Key(k) => conn.send(&ClientRequest::KeyInput(k)).await,
         ParsedTerminalInput::Text(text) | ParsedTerminalInput::Paste(text) => {
@@ -323,6 +420,75 @@ async fn send_parsed_input(conn: &mut DaemonRpcConn, parsed: ParsedTerminalInput
         ParsedTerminalInput::Mouse(m) => conn.send(&ClientRequest::MouseInput(m)).await,
         ParsedTerminalInput::Focus(focused) => {
             conn.send(&ClientRequest::FocusChanged { focused }).await
+        }
+        ParsedTerminalInput::Resize {
+            cols,
+            rows,
+            width_px,
+            height_px,
+        } => {
+            let ws_cell = if width_px > 0 && height_px > 0 {
+                Some(((width_px / cols.max(1)).max(1), (height_px / rows.max(1)).max(1)))
+            } else {
+                None
+            };
+            let (cell_w, cell_h) = match ws_cell {
+                Some(wc) if contradicts_cell(Some(wc), (metrics.cell_w, metrics.cell_h)) => wc,
+                Some(wc) if metrics.cell_w == 0 || metrics.cell_h == 0 => wc,
+                _ => (metrics.cell_w, metrics.cell_h),
+            };
+            let next = TerminalMetrics {
+                cols,
+                rows,
+                xpixel: if width_px > 0 {
+                    width_px
+                } else {
+                    cols.saturating_mul(cell_w)
+                },
+                ypixel: if height_px > 0 {
+                    height_px
+                } else {
+                    rows.saturating_mul(cell_h)
+                },
+                cell_w,
+                cell_h,
+            };
+            if next != *metrics {
+                *metrics = next;
+                parser.set_cell_size(cell_w, cell_h);
+                render_debug(&format!("in-band resize metrics={next:?}"));
+                conn.send(&ClientRequest::ResizeWindow {
+                    cols: next.cols,
+                    rows: next.rows,
+                    cell_w: next.cell_w,
+                    cell_h: next.cell_h,
+                    dpr: env_dpr(),
+                })
+                .await?;
+            }
+            Ok(())
+        }
+        ParsedTerminalInput::CellSize { cell_w, cell_h } => {
+            let existing_ws = (metrics.cell_w, metrics.cell_h);
+            if !contradicts_cell(Some(existing_ws), (cell_w, cell_h))
+                && (cell_w, cell_h) != (metrics.cell_w, metrics.cell_h)
+            {
+                metrics.cell_w = cell_w;
+                metrics.cell_h = cell_h;
+                metrics.xpixel = metrics.cols.saturating_mul(cell_w);
+                metrics.ypixel = metrics.rows.saturating_mul(cell_h);
+                parser.set_cell_size(cell_w, cell_h);
+                render_debug(&format!("cell_size report metrics={metrics:?}"));
+                conn.send(&ClientRequest::ResizeWindow {
+                    cols: metrics.cols,
+                    rows: metrics.rows,
+                    cell_w: metrics.cell_w,
+                    cell_h: metrics.cell_h,
+                    dpr: env_dpr(),
+                })
+                .await?;
+            }
+            Ok(())
         }
     }
 }
