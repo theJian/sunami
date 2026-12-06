@@ -1,0 +1,3328 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Result;
+use chrono::Utc;
+use sunami_proto::{
+    BufferId, BufferLifecycle, Direction, DownloadState, EngineEvent, EngineInputEvent,
+    HistoryNodeId, InputMode, InternalBufferKind, JsDialogKind, KeyEvent, KeyEventKind,
+    MouseButton, MouseEvent, MouseEventKind, PaneContentSnapshot, PaneId,
+    PaneRenderSnapshot, RuntimeGen, SplitAxis, StatusBarSnapshot, StorageContext, ViewportSpec,
+    WindowId, WindowRenderSnapshot,
+};
+
+use crate::buffer::{FrameMeta, WebBuffer};
+use crate::command::CommandRegistry;
+use crate::config::{Config, RestorePolicy, UserScript, UserScriptRunAt, UserStyle};
+use crate::engine::{CreateRuntimeParams, EngineAdapter, FindQuery};
+use crate::history::HistoryTree;
+use crate::internal_buffers::{InternalRowAction, build_internal_buffer_view, render_snapshot};
+use crate::keymap::{KeyStroke, KeymapManager, ResolveResult};
+use crate::modes::{
+    AutoModeMatcher, DEFAULT_DARK_MODE_CSS, HookBus, HookEvent, ModeRegistry,
+};
+use crate::pane::{PaneTarget, PaneTree, ViewportOwnershipMap};
+use crate::prompt::{
+    PromptActionEntry, PromptActionKind, PromptCandidate, PromptKind, PromptOutcome, PromptSession,
+};
+use crate::session::{SavedBuffer, SessionSnapshot, SessionStore};
+use crate::storage::{DownloadRecord, SqliteStore};
+
+#[derive(Debug, Clone)]
+pub struct ClosedBufferRecord {
+    pub context: StorageContext,
+    pub history: HistoryTree,
+    pub modes: Vec<String>,
+    pub is_pinned: bool,
+}
+
+#[derive(Debug)]
+pub struct WindowState {
+    pub id: WindowId,
+    pub pane_tree: PaneTree,
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_w: u16,
+    pub cell_h: u16,
+    pub dpr: f64,
+    pub prompt: Option<PromptSession>,
+    pub pending_chord: Vec<KeyStroke>,
+    pub mouse_enabled: bool,
+    pub echo_message: Option<String>,
+    pub focused: bool,
+    pub default_context: StorageContext,
+    pub ssh_disconnected: bool,
+    pub last_focused_web_buffer: Option<BufferId>,
+}
+
+/// Side effects returned from `BrowserApp` to the daemon server loop.
+#[derive(Debug, Clone)]
+pub enum AppEffect {
+    RenderWindow(WindowId),
+    BroadcastFrame {
+        window_id: WindowId,
+        buffer_id: BufferId,
+        runtime_gen: RuntimeGen,
+        shm_name: String,
+        byte_len: usize,
+        width_px: u32,
+        height_px: u32,
+        seq: u64,
+    },
+    ClipboardCopy {
+        window_id: WindowId,
+        text: String,
+        osc52: bool,
+    },
+    SetMouseCapture {
+        window_id: WindowId,
+        enabled: bool,
+    },
+    ReconnectSsh {
+        window_id: WindowId,
+    },
+    SaveSession,
+    ShutdownDaemon,
+}
+
+/// Central Nyxt-architecture browser coordinator decoupled behind `EngineAdapter`.
+pub struct BrowserApp<E: EngineAdapter> {
+    pub engine: Arc<E>,
+    pub config_dir: PathBuf,
+    pub config: Config,
+    pub user_scripts: Vec<UserScript>,
+    pub user_styles: Vec<UserStyle>,
+    pub sqlite: SqliteStore,
+    pub session_store: SessionStore,
+    pub commands: CommandRegistry,
+    pub modes: ModeRegistry,
+    pub auto_mode: AutoModeMatcher,
+    pub keymaps: KeymapManager,
+    pub hooks: HookBus,
+    pub buffers: BTreeMap<BufferId, WebBuffer>,
+    pub windows: BTreeMap<WindowId, WindowState>,
+    pub viewport_owners: ViewportOwnershipMap,
+    pub closed_stack: Vec<ClosedBufferRecord>,
+    pub downloads: Vec<DownloadRecord>,
+    pub messages: Vec<String>,
+    pub last_find: Option<(BufferId, String)>,
+    next_buffer_id: u64,
+    next_window_id: u64,
+    next_pane_id: u64,
+    pending_permissions: HashMap<u64, (BufferId, RuntimeGen, String, String)>,
+    pending_dialogs: HashMap<u64, (BufferId, RuntimeGen, JsDialogKind, String, Option<String>)>,
+    pending_file_choosers: HashMap<u64, (BufferId, RuntimeGen, bool)>,
+    clipboard_fallback: String,
+}
+
+impl<E: EngineAdapter> BrowserApp<E> {
+    pub fn new(
+        engine: Arc<E>,
+        config_dir: PathBuf,
+        data_dir: PathBuf,
+        sqlite: SqliteStore,
+    ) -> Result<Self> {
+        let bundle = Config::load_bundle(&config_dir)?;
+        let mut keymaps = KeymapManager::new(bundle.config.keymap.scheme);
+        if let Err(e) = keymaps.apply_overrides(
+            &bundle.config.keymap.normal,
+            &bundle.config.keymap.insert,
+            &bundle.config.keymap.emacs,
+        ) {
+            tracing::warn!("keymap override error: {e}");
+        }
+        let session_store = SessionStore::new(&data_dir);
+        let downloads = sqlite.list_downloads().unwrap_or_default();
+
+        let mut app = Self {
+            engine,
+            config_dir,
+            config: bundle.config,
+            user_scripts: bundle.user_scripts,
+            user_styles: bundle.user_styles,
+            sqlite,
+            session_store,
+            commands: CommandRegistry::new(),
+            modes: ModeRegistry::new(),
+            auto_mode: AutoModeMatcher::new(bundle.auto_rules),
+            keymaps,
+            hooks: HookBus::default(),
+            buffers: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            viewport_owners: ViewportOwnershipMap::default(),
+            closed_stack: Vec::new(),
+            downloads,
+            messages: Vec::new(),
+            last_find: None,
+            next_buffer_id: 1,
+            next_window_id: 1,
+            next_pane_id: 1,
+            pending_permissions: HashMap::new(),
+            pending_dialogs: HashMap::new(),
+            pending_file_choosers: HashMap::new(),
+            clipboard_fallback: String::new(),
+        };
+
+        app.restore_session_if_configured();
+        Ok(app)
+    }
+
+    fn restore_session_if_configured(&mut self) {
+        if self.config.general.restore_session == RestorePolicy::None {
+            return;
+        }
+        let (maybe_snap, warnings) = self.session_store.load();
+        for w in warnings {
+            self.push_message(w);
+        }
+        let Some(snap) = maybe_snap else {
+            return;
+        };
+        let now = Utc::now().timestamp();
+        let default_mode = self.default_input_mode();
+        for saved in snap.buffers {
+            if saved.context.is_ephemeral() {
+                continue;
+            }
+            let id = saved.id;
+            self.next_buffer_id = self.next_buffer_id.max(id.0 + 1);
+            let buf = WebBuffer::from_restored(
+                id,
+                saved.context,
+                saved.history,
+                saved.modes,
+                saved.is_pinned,
+                now,
+                default_mode,
+            );
+            self.buffers.insert(id, buf);
+        }
+        if !self.buffers.is_empty() {
+            self.push_message(format!("Restored {} lazy buffer(s).", self.buffers.len()));
+        }
+    }
+
+    pub fn push_message(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.messages.push(msg);
+        if self.messages.len() > 500 {
+            let excess = self.messages.len() - 500;
+            self.messages.drain(..excess);
+        }
+    }
+
+    fn default_input_mode(&self) -> InputMode {
+        InputMode::Normal
+    }
+
+    fn alloc_buffer_id(&mut self) -> BufferId {
+        let id = BufferId(self.next_buffer_id);
+        self.next_buffer_id += 1;
+        id
+    }
+
+    fn alloc_window_id(&mut self) -> WindowId {
+        let id = WindowId(self.next_window_id);
+        self.next_window_id += 1;
+        id
+    }
+
+    fn alloc_pane_id(&mut self) -> PaneId {
+        let id = PaneId(self.next_pane_id);
+        self.next_pane_id += 1;
+        id
+    }
+
+    pub async fn attach_window(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        dpr: f64,
+        initial_urls: Vec<String>,
+        context: StorageContext,
+        _ssh_host: Option<String>,
+    ) -> Result<(WindowId, WindowRenderSnapshot)> {
+        let now = Utc::now().timestamp();
+        if let Some(profile) = context.profile_id() {
+            let _ = self.sqlite.ensure_profile(profile, now);
+        }
+
+        let mut target_buf_id = None;
+        for raw_url in initial_urls {
+            let url = self.config.resolve_url_or_search(&raw_url);
+            let id = self.create_buffer_record(context.clone(), url);
+            if target_buf_id.is_none() {
+                target_buf_id = Some(id);
+            }
+        }
+
+        if target_buf_id.is_none() {
+            if let Some((&existing_id, _)) = self.buffers.iter().next() {
+                target_buf_id = Some(existing_id);
+            } else {
+                let id = self.create_buffer_record(context.clone(), self.config.general.homepage.clone());
+                target_buf_id = Some(id);
+            }
+        }
+
+        let buf_id = target_buf_id.unwrap();
+        let win_id = self.alloc_window_id();
+        let pane_id = self.alloc_pane_id();
+        let mut pane_tree = PaneTree::new(pane_id, PaneTarget::WebBuffer(buf_id));
+        pane_tree.compute_layout(cols, rows, cell_w, cell_h, 0);
+
+        let win = WindowState {
+            id: win_id,
+            pane_tree,
+            cols,
+            rows,
+            cell_w,
+            cell_h,
+            dpr,
+            prompt: None,
+            pending_chord: Vec::new(),
+            mouse_enabled: self.config.mouse.enabled_on_start,
+            echo_message: None,
+            focused: true,
+            default_context: context,
+            ssh_disconnected: false,
+            last_focused_web_buffer: Some(buf_id),
+        };
+        self.windows.insert(win_id, win);
+        self.viewport_owners.set_owner(buf_id, win_id, pane_id);
+
+        self.ensure_pane_buffer_awake(win_id, pane_id).await?;
+        let snap = self.snapshot_for_window(win_id).unwrap();
+        Ok((win_id, snap))
+    }
+
+    pub async fn detach_window(&mut self, window_id: WindowId) -> Result<()> {
+        self.windows.remove(&window_id);
+        self.viewport_owners.remove_window(window_id);
+        self.reconcile_visibility_and_painting().await?;
+        Ok(())
+    }
+
+    pub async fn resize_window(
+        &mut self,
+        window_id: WindowId,
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+        dpr: f64,
+    ) -> Result<Vec<AppEffect>> {
+        let mut to_resize = Vec::new();
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            win.cols = cols;
+            win.rows = rows;
+            win.cell_w = cell_w;
+            win.cell_h = cell_h;
+            win.dpr = dpr;
+            let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
+            win.pane_tree
+                .compute_layout(cols, rows, cell_w, cell_h, prompt_rows);
+            for leaf in win.pane_tree.root.leaves() {
+                if let PaneTarget::WebBuffer(buf_id) = leaf.target
+                    && self.viewport_owners.is_owner(buf_id, window_id, leaf.id)
+                {
+                    to_resize.push((buf_id, leaf.pixel_rect.width, leaf.pixel_rect.height, dpr));
+                }
+            }
+        }
+        for (buf_id, w, h, dpr) in to_resize {
+            if let Some(runtime_gen) = self.buffers.get(&buf_id).and_then(|b| b.active_runtime)
+                && w > 0
+                && h > 0
+            {
+                self.engine
+                    .resize_viewport(
+                        buf_id,
+                        runtime_gen,
+                        ViewportSpec {
+                            width_px: w,
+                            height_px: h,
+                            dpr,
+                        },
+                    )
+                    .await?;
+            }
+        }
+        Ok(vec![AppEffect::RenderWindow(window_id)])
+    }
+
+    pub async fn open_urls(
+        &mut self,
+        urls: Vec<String>,
+        context: StorageContext,
+        background: bool,
+    ) -> Result<(Vec<BufferId>, Vec<AppEffect>)> {
+        let mut created = Vec::new();
+        for raw in urls {
+            let resolved = self.config.resolve_url_or_search(&raw);
+            let id = self.create_buffer_record(context.clone(), resolved);
+            created.push(id);
+        }
+        let mut effects = Vec::new();
+        if !background && let Some(&first_id) = created.first() {
+            let win_ids: Vec<WindowId> = self.windows.keys().copied().collect();
+            if let Some(win_id) = win_ids.first().copied() {
+                self.focus_buffer_in_window(win_id, first_id).await?;
+                effects.push(AppEffect::RenderWindow(win_id));
+            }
+        } else {
+            for wid in self.windows.keys().copied() {
+                effects.push(AppEffect::RenderWindow(wid));
+            }
+        }
+        effects.push(AppEffect::SaveSession);
+        Ok((created, effects))
+    }
+
+    fn create_buffer_record(&mut self, context: StorageContext, url: String) -> BufferId {
+        let id = self.alloc_buffer_id();
+        let now = Utc::now().timestamp();
+        let default_modes = match &context {
+            StorageContext::Profile { name } => self.config.default_modes_for_profile(name),
+            StorageContext::Private { .. } | StorageContext::Ssh { .. } => {
+                self.config.modes.defaults.clone()
+            }
+        };
+        let buf = WebBuffer::new(
+            id,
+            context,
+            url,
+            default_modes,
+            now,
+            self.default_input_mode(),
+        );
+        self.buffers.insert(id, buf);
+        self.hooks.emit(&HookEvent::BufferCreated { buffer_id: id });
+        id
+    }
+
+    async fn ensure_pane_buffer_awake(
+        &mut self,
+        window_id: WindowId,
+        pane_id: PaneId,
+    ) -> Result<()> {
+        let Some((buf_id, pixel_rect, dpr)) = self.windows.get(&window_id).and_then(|w| {
+            let leaf = w.pane_tree.root.find_leaf(pane_id)?;
+            if let PaneTarget::WebBuffer(bid) = leaf.target {
+                Some((bid, leaf.pixel_rect, w.dpr))
+            } else {
+                None
+            }
+        }) else {
+            return Ok(());
+        };
+
+        let is_owner = self.viewport_owners.is_owner(buf_id, window_id, pane_id);
+        let need_create = self
+            .buffers
+            .get(&buf_id)
+            .is_some_and(|b| b.active_runtime.is_none());
+
+        if need_create {
+            let Some(buf) = self.buffers.get_mut(&buf_id) else {
+                return Ok(());
+            };
+            let runtime_gen = buf.begin_load();
+            let partition = buf.context.partition_name();
+            let url = buf.url.clone();
+            let blocker_enabled = buf.has_mode("blocker-mode");
+            let no_script_enabled = buf.has_mode("no-script-mode");
+            let vp = ViewportSpec {
+                width_px: pixel_rect.width.max(320),
+                height_px: pixel_rect.height.max(240),
+                dpr,
+            };
+            self.engine
+                .create_runtime(CreateRuntimeParams {
+                    buffer_id: buf_id,
+                    runtime_gen,
+                    partition,
+                    url,
+                    viewport: vp,
+                    clean_user_agent: self.config.general.clean_user_agent,
+                    gpu_osr: self.config.general.gpu_osr,
+                    max_fps: self.config.general.max_fps,
+                    blocker_enabled,
+                    no_script_enabled,
+                })
+                .await?;
+        } else if is_owner
+            && let Some(runtime_gen) = self.buffers.get(&buf_id).and_then(|b| b.active_runtime)
+            && pixel_rect.width > 0
+            && pixel_rect.height > 0
+        {
+            self.engine
+                .resize_viewport(
+                    buf_id,
+                    runtime_gen,
+                    ViewportSpec {
+                        width_px: pixel_rect.width,
+                        height_px: pixel_rect.height,
+                        dpr,
+                    },
+                )
+                .await?;
+            self.engine.set_painting(buf_id, runtime_gen, true).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn reconcile_visibility_and_painting(&mut self) -> Result<()> {
+        let mut visible: std::collections::HashSet<BufferId> = std::collections::HashSet::new();
+        for win in self.windows.values() {
+            for leaf in win.pane_tree.root.leaves() {
+                if let PaneTarget::WebBuffer(bid) = leaf.target {
+                    visible.insert(bid);
+                }
+            }
+        }
+        let pairs: Vec<(BufferId, RuntimeGen, bool)> = self
+            .buffers
+            .iter()
+            .filter_map(|(&id, b)| b.active_runtime.map(|rg| (id, rg, visible.contains(&id))))
+            .collect();
+        for (id, rg, en) in pairs {
+            let _ = self.engine.set_painting(id, rg, en).await;
+        }
+        Ok(())
+    }
+
+    pub async fn focus_buffer_in_window(
+        &mut self,
+        window_id: WindowId,
+        buffer_id: BufferId,
+    ) -> Result<()> {
+        if !self.buffers.contains_key(&buffer_id) {
+            return Ok(());
+        }
+        let pane_id = if let Some(win) = self.windows.get_mut(&window_id) {
+            let leaf = win.pane_tree.focused_leaf_mut();
+            leaf.target = PaneTarget::WebBuffer(buffer_id);
+            win.last_focused_web_buffer = Some(buffer_id);
+            leaf.id
+        } else {
+            return Ok(());
+        };
+        if let Some(buf) = self.buffers.get_mut(&buffer_id) {
+            buf.last_active_at = Utc::now().timestamp();
+        }
+        self.viewport_owners.set_owner(buffer_id, window_id, pane_id);
+        self.ensure_pane_buffer_awake(window_id, pane_id).await?;
+        self.reconcile_visibility_and_painting().await?;
+        Ok(())
+    }
+
+    pub async fn handle_key_input(
+        &mut self,
+        window_id: WindowId,
+        key: KeyEvent,
+    ) -> Result<Vec<AppEffect>> {
+        // Prompt Buffer owns all keyboard input while open.
+        if self
+            .windows
+            .get(&window_id)
+            .is_some_and(|w| w.prompt.is_some())
+        {
+            return self.handle_prompt_key(window_id, key).await;
+        }
+
+        let Some((target, input_mode)) = self.focused_target_and_mode(window_id) else {
+            return Ok(vec![]);
+        };
+        if key.kind == KeyEventKind::Release {
+            if matches!(input_mode, InputMode::Insert | InputMode::Passthrough)
+                && let PaneTarget::WebBuffer(bid) = target
+                && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+            {
+                self.engine
+                    .send_input(
+                        bid,
+                        rg,
+                        EngineInputEvent::KeyUp {
+                            code: key.code,
+                            modifiers: key.modifiers,
+                        },
+                    )
+                    .await?;
+            }
+            return Ok(vec![]);
+        }
+
+        let is_internal = matches!(target, PaneTarget::InternalBuffer(_));
+        let stroke = KeyStroke::from_event(&key);
+
+        let mut chord = self
+            .windows
+            .get(&window_id)
+            .map(|w| w.pending_chord.clone())
+            .unwrap_or_default();
+        chord.push(stroke);
+
+        match self.keymaps.resolve(input_mode, is_internal, &chord) {
+            ResolveResult::Exact(cmd) => {
+                if let Some(w) = self.windows.get_mut(&window_id) {
+                    w.pending_chord.clear();
+                }
+                if cmd == "vi-normal-mode"
+                    && input_mode == InputMode::Insert
+                    && self.config.keymap.escape_blurs_input
+                    && let PaneTarget::WebBuffer(bid) = target
+                    && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                {
+                    let _ = self
+                        .engine
+                        .execute_script(bid, rg, "document.activeElement?.blur?.();")
+                        .await;
+                }
+                self.execute_command_effects(window_id, None, &cmd, &[])
+                    .await
+            }
+            ResolveResult::Prefix => {
+                if let Some(w) = self.windows.get_mut(&window_id) {
+                    w.pending_chord = chord;
+                }
+                Ok(vec![AppEffect::RenderWindow(window_id)])
+            }
+            ResolveResult::Unbound => {
+                if let Some(w) = self.windows.get_mut(&window_id) {
+                    w.pending_chord.clear();
+                }
+                if matches!(input_mode, InputMode::Insert | InputMode::Passthrough)
+                    && let PaneTarget::WebBuffer(bid) = target
+                    && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                {
+                    if let Some(text) = &key.text
+                        && !key.modifiers.ctrl
+                        && !key.modifiers.alt
+                        && !key.modifiers.meta
+                        && text.chars().any(|c| !c.is_ascii() || c == '\n')
+                    {
+                        self.engine.insert_text(bid, rg, text).await?;
+                    } else {
+                        self.engine
+                            .send_input(
+                                bid,
+                                rg,
+                                EngineInputEvent::KeyDown {
+                                    code: key.code,
+                                    modifiers: key.modifiers,
+                                    repeat: key.kind == KeyEventKind::Repeat,
+                                },
+                            )
+                            .await?;
+                    }
+                }
+                Ok(vec![])
+            }
+        }
+    }
+
+    pub async fn handle_text_input(
+        &mut self,
+        window_id: WindowId,
+        text: String,
+    ) -> Result<Vec<AppEffect>> {
+        if let Some(win) = self.windows.get_mut(&window_id)
+            && let Some(prompt) = &mut win.prompt
+        {
+            let outcome = prompt.insert_text(&text);
+            return self.process_prompt_outcome(window_id, outcome).await;
+        }
+        if let Some((PaneTarget::WebBuffer(bid), mode)) = self.focused_target_and_mode(window_id)
+            && matches!(mode, InputMode::Insert | InputMode::Passthrough)
+            && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+        {
+            self.engine.insert_text(bid, rg, &text).await?;
+        }
+        Ok(vec![])
+    }
+
+    pub async fn handle_mouse_input(
+        &mut self,
+        window_id: WindowId,
+        mouse: MouseEvent,
+    ) -> Result<Vec<AppEffect>> {
+        let Some((clicked_pane_id, target, pane_px, dpr)) = self.windows.get(&window_id).and_then(|w| {
+            let p = w.pane_tree.pane_at_pixel(mouse.x_px, mouse.y_px)?;
+            Some((p.id, p.target.clone(), p.pixel_rect, w.dpr))
+        }) else {
+            return Ok(vec![]);
+        };
+
+        let mut effects = Vec::new();
+        if mouse.kind == MouseEventKind::Down
+            && let Some(win) = self.windows.get_mut(&window_id)
+            && win.pane_tree.focused_pane != clicked_pane_id
+        {
+            win.pane_tree.focused_pane = clicked_pane_id;
+            if let PaneTarget::WebBuffer(bid) = target {
+                win.last_focused_web_buffer = Some(bid);
+                self.viewport_owners
+                    .set_owner(bid, window_id, clicked_pane_id);
+                let _ = self.ensure_pane_buffer_awake(window_id, clicked_pane_id).await;
+            }
+            effects.push(AppEffect::RenderWindow(window_id));
+        }
+
+        match target {
+            PaneTarget::WebBuffer(bid) => {
+                if let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime) {
+                    let scale = if dpr > 0.0 { dpr } else { 1.0 };
+                    let local_x = ((mouse.x_px.saturating_sub(pane_px.x)) as f64 / scale).round() as u32;
+                    let local_y = ((mouse.y_px.saturating_sub(pane_px.y)) as f64 / scale).round() as u32;
+                    let scaled = MouseEvent {
+                        x_px: local_x,
+                        y_px: local_y,
+                        ..mouse
+                    };
+                    self.engine
+                        .send_input(bid, rg, EngineInputEvent::Mouse(scaled))
+                        .await?;
+                }
+            }
+            PaneTarget::InternalBuffer(_) => {
+                if mouse.kind == MouseEventKind::Wheel {
+                    let delta = match mouse.button {
+                        MouseButton::WheelUp => -3isize,
+                        MouseButton::WheelDown => 3isize,
+                        _ => 0,
+                    };
+                    if delta != 0 {
+                        self.move_internal_selection(window_id, delta);
+                        effects.push(AppEffect::RenderWindow(window_id));
+                    }
+                }
+            }
+        }
+        Ok(effects)
+    }
+
+    async fn handle_prompt_key(
+        &mut self,
+        window_id: WindowId,
+        key: KeyEvent,
+    ) -> Result<Vec<AppEffect>> {
+        let outcome = {
+            let Some(win) = self.windows.get_mut(&window_id) else {
+                return Ok(vec![]);
+            };
+            let Some(prompt) = &mut win.prompt else {
+                return Ok(vec![]);
+            };
+            prompt.handle_key(&key)
+        };
+        self.process_prompt_outcome(window_id, outcome).await
+    }
+
+    async fn process_prompt_outcome(
+        &mut self,
+        window_id: WindowId,
+        outcome: PromptOutcome,
+    ) -> Result<Vec<AppEffect>> {
+        match outcome {
+            PromptOutcome::Continue => Ok(vec![AppEffect::RenderWindow(window_id)]),
+            PromptOutcome::LiveInputChanged(_) => {
+                let live_hint_update = self.windows.get(&window_id).and_then(|w| {
+                    let p = w.prompt.as_ref()?;
+                    if let PromptKind::FollowHint { buffer_id, .. } = p.kind {
+                        Some((buffer_id, p.matching_hint_ids()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((bid, ids)) = live_hint_update
+                    && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                {
+                    let _ = self.engine.filter_hints(bid, rg, ids).await;
+                }
+                let live_find_update = self.windows.get(&window_id).and_then(|w| {
+                    let p = w.prompt.as_ref()?;
+                    if let PromptKind::FindInPage { buffer_id, forward } = p.kind {
+                        Some((buffer_id, forward, p.input.clone()))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((bid, forward, text)) = live_find_update
+                    && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                    && !text.is_empty()
+                {
+                    let _ = self
+                        .engine
+                        .find_in_page(
+                            bid,
+                            rg,
+                            FindQuery {
+                                text,
+                                forward,
+                                match_case: false,
+                                find_next: false,
+                                stop: false,
+                            },
+                        )
+                        .await;
+                }
+                self.recompute_window_layout(window_id);
+                Ok(vec![AppEffect::RenderWindow(window_id)])
+            }
+            PromptOutcome::Cancelled => {
+                let kind = self
+                    .windows
+                    .get_mut(&window_id)
+                    .and_then(|w| w.prompt.take())
+                    .map(|p| p.kind);
+                if let Some(PromptKind::FollowHint { buffer_id, .. }) = kind
+                    && let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
+                {
+                    let _ = self.engine.clear_hints(buffer_id, rg).await;
+                } else if let Some(PromptKind::PermissionPrompt { req_id, .. }) = kind {
+                    let _ = self.engine.respond_permission(req_id, false).await;
+                } else if let Some(PromptKind::JsDialogPrompt { req_id, .. }) = kind {
+                    let _ = self.engine.respond_dialog(req_id, false, None).await;
+                } else if let Some(PromptKind::FileChooser { req_id, .. }) = kind {
+                    let _ = self.engine.respond_file_chooser(req_id, vec![]).await;
+                }
+                self.recompute_window_layout(window_id);
+                Ok(vec![AppEffect::RenderWindow(window_id)])
+            }
+            PromptOutcome::Execute {
+                action,
+                input,
+                targets,
+            } => {
+                let session = self.windows.get_mut(&window_id).and_then(|w| w.prompt.take());
+                self.recompute_window_layout(window_id);
+                let Some(session) = session else {
+                    return Ok(vec![]);
+                };
+                self.execute_prompt_action(window_id, session.kind, action, input, targets)
+                    .await
+            }
+        }
+    }
+
+    async fn execute_prompt_action(
+        &mut self,
+        window_id: WindowId,
+        kind: PromptKind,
+        action: PromptActionKind,
+        input: String,
+        targets: Vec<PromptCandidate>,
+    ) -> Result<Vec<AppEffect>> {
+        let mut effects = vec![AppEffect::RenderWindow(window_id)];
+
+        if let PromptKind::FollowHint { buffer_id, .. } = &kind
+            && let Some(rg) = self.buffers.get(buffer_id).and_then(|b| b.active_runtime)
+        {
+            let _ = self.engine.clear_hints(*buffer_id, rg).await;
+        }
+
+        match action {
+            PromptActionKind::NavigateCurrent => {
+                let raw = targets
+                    .first()
+                    .and_then(|t| t.payload.get("url").and_then(|u| u.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or(input);
+                let url = self.config.resolve_url_or_search(&raw);
+                if let Some(bid) = self.focused_web_buffer_id(window_id) {
+                    self.navigate_buffer(bid, &url).await?;
+                    effects.push(AppEffect::SaveSession);
+                }
+            }
+            PromptActionKind::OpenNewBuffer { background } => {
+                let ctx = self.window_context(window_id);
+                let urls: Vec<String> = if targets.is_empty() {
+                    vec![input]
+                } else {
+                    targets
+                        .iter()
+                        .filter_map(|t| t.payload.get("url").and_then(|u| u.as_str()).map(str::to_string))
+                        .collect()
+                };
+                let (_, mut open_eff) = self.open_urls(urls, ctx, background).await?;
+                effects.append(&mut open_eff);
+            }
+            PromptActionKind::OpenNewPrivateBuffer => {
+                let raw = targets
+                    .first()
+                    .and_then(|t| t.payload.get("url").and_then(|u| u.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or(input);
+                let ctx = StorageContext::Private {
+                    id: uuid::Uuid::new_v4().to_string(),
+                };
+                let (_, mut open_eff) = self.open_urls(vec![raw], ctx, false).await?;
+                effects.append(&mut open_eff);
+            }
+            PromptActionKind::OpenInSplit => {
+                let raw = targets
+                    .first()
+                    .and_then(|t| t.payload.get("url").and_then(|u| u.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or(input);
+                let ctx = self.window_context(window_id);
+                let resolved = self.config.resolve_url_or_search(&raw);
+                let bid = self.create_buffer_record(ctx, resolved);
+                self.split_window_with_target(
+                    window_id,
+                    SplitAxis::Horizontal,
+                    PaneTarget::WebBuffer(bid),
+                )
+                .await?;
+            }
+            PromptActionKind::SwitchBuffer => {
+                if let Some(t) = targets.first()
+                    && let Some(bid) = t.payload.get("buffer_id").and_then(|v| v.as_u64())
+                {
+                    self.focus_buffer_in_window(window_id, BufferId(bid)).await?;
+                }
+            }
+            PromptActionKind::SuspendBuffer => {
+                for t in &targets {
+                    if let Some(bid) = t.payload.get("buffer_id").and_then(|v| v.as_u64()) {
+                        self.suspend_buffer(BufferId(bid)).await?;
+                    }
+                }
+            }
+            PromptActionKind::DeleteBuffer => {
+                for t in &targets {
+                    if let Some(bid) = t.payload.get("buffer_id").and_then(|v| v.as_u64()) {
+                        self.delete_buffer(BufferId(bid)).await?;
+                    }
+                }
+                effects.push(AppEffect::SaveSession);
+            }
+            PromptActionKind::RunCommand => {
+                if let Some(t) = targets.first()
+                    && let Some(cmd) = t.payload.get("command").and_then(|v| v.as_str())
+                {
+                    let mut cmd_eff = self.execute_command_effects(window_id, None, cmd, &[]).await?;
+                    effects.append(&mut cmd_eff);
+                }
+            }
+            PromptActionKind::ClickHint { new_tab } => {
+                if let PromptKind::FollowHint { buffer_id, .. } = kind
+                    && let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
+                {
+                    for t in &targets {
+                        if let Some(hid) = t.payload.get("hint_id").and_then(|v| v.as_u64()) {
+                            self.engine
+                                .click_hint(buffer_id, rg, hid as u32, new_tab)
+                                .await?;
+                        }
+                    }
+                }
+            }
+            PromptActionKind::CopyUrl => {
+                let urls: Vec<String> = targets
+                    .iter()
+                    .filter_map(|t| t.payload.get("url").and_then(|u| u.as_str()).map(str::to_string))
+                    .collect();
+                if !urls.is_empty() {
+                    let joined = urls.join("\n");
+                    self.copy_text_effect(window_id, joined, &mut effects);
+                }
+            }
+            PromptActionKind::JumpToHeading => {
+                if let PromptKind::JumpToHeading { buffer_id } = kind
+                    && let Some(t) = targets.first()
+                    && let Some(y_px) = t.payload.get("y_px").and_then(|v| v.as_f64())
+                    && let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
+                {
+                    self.engine.scroll_to_y(buffer_id, rg, y_px).await?;
+                }
+            }
+            PromptActionKind::JumpToHistoryNode => {
+                if let Some(t) = targets.first()
+                    && let (Some(bid), Some(nid)) = (
+                        t.payload.get("buffer_id").and_then(|v| v.as_u64()),
+                        t.payload.get("node_id").and_then(|v| v.as_u64()),
+                    )
+                {
+                    self.jump_to_history_node(BufferId(bid), HistoryNodeId(nid))
+                        .await?;
+                }
+            }
+            PromptActionKind::SaveBookmark => {
+                if let PromptKind::SetBookmark {
+                    buffer_id,
+                    url,
+                    title,
+                } = kind
+                {
+                    let profile = self
+                        .buffers
+                        .get(&buffer_id)
+                        .and_then(|b| b.context.profile_id().map(str::to_string))
+                        .unwrap_or_else(|| self.config.general.default_profile.clone());
+                    let now = Utc::now().timestamp();
+                    self.sqlite
+                        .add_bookmark(&profile, &url, &title, input.trim(), now)?;
+                    self.set_echo(window_id, format!("Bookmarked {url}"));
+                }
+            }
+            PromptActionKind::OpenBookmark => {
+                if let Some(t) = targets.first()
+                    && let Some(url) = t.payload.get("url").and_then(|v| v.as_str())
+                    && let Some(bid) = self.focused_web_buffer_id(window_id)
+                {
+                    self.navigate_buffer(bid, url).await?;
+                }
+            }
+            PromptActionKind::DeleteBookmark => {
+                let profile = self.active_profile_id(window_id);
+                for t in &targets {
+                    if let Some(url) = t.payload.get("url").and_then(|v| v.as_str()) {
+                        let _ = self.sqlite.delete_bookmark(&profile, url);
+                    }
+                }
+                self.set_echo(window_id, format!("Deleted {} bookmark(s)", targets.len()));
+            }
+            PromptActionKind::SubmitFiles => {
+                if let PromptKind::FileChooser { req_id, .. } = kind {
+                    let paths: Vec<PathBuf> = if !targets.is_empty() {
+                        targets
+                            .iter()
+                            .filter_map(|t| t.payload.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
+                            .collect()
+                    } else if !input.trim().is_empty() {
+                        vec![PathBuf::from(input.trim())]
+                    } else {
+                        vec![]
+                    };
+                    self.engine.respond_file_chooser(req_id, paths).await?;
+                }
+            }
+            PromptActionKind::PermissionAllow { persist } => {
+                if let PromptKind::PermissionPrompt {
+                    req_id,
+                    buffer_id,
+                    origin,
+                    permission,
+                } = kind
+                {
+                    if persist
+                        && let Some(ctx) = self.buffers.get(&buffer_id).map(|b| b.context.clone())
+                    {
+                        let _ = self.sqlite.set_permission(
+                            &ctx,
+                            &origin,
+                            &permission,
+                            true,
+                            Utc::now().timestamp(),
+                        );
+                    }
+                    self.engine.respond_permission(req_id, true).await?;
+                }
+            }
+            PromptActionKind::PermissionDeny { persist } => {
+                if let PromptKind::PermissionPrompt {
+                    req_id,
+                    buffer_id,
+                    origin,
+                    permission,
+                } = kind
+                {
+                    if persist
+                        && let Some(ctx) = self.buffers.get(&buffer_id).map(|b| b.context.clone())
+                    {
+                        let _ = self.sqlite.set_permission(
+                            &ctx,
+                            &origin,
+                            &permission,
+                            false,
+                            Utc::now().timestamp(),
+                        );
+                    }
+                    self.engine.respond_permission(req_id, false).await?;
+                }
+            }
+            PromptActionKind::JsDialogAccept => {
+                if let PromptKind::JsDialogPrompt { req_id, kind: dkind, .. } = kind {
+                    let text = if dkind == JsDialogKind::Prompt {
+                        Some(input)
+                    } else {
+                        None
+                    };
+                    self.engine.respond_dialog(req_id, true, text).await?;
+                }
+            }
+            PromptActionKind::JsDialogDismiss => {
+                if let PromptKind::JsDialogPrompt { req_id, .. } = kind {
+                    self.engine.respond_dialog(req_id, false, None).await?;
+                }
+            }
+            PromptActionKind::FindInPage => {
+                if let PromptKind::FindInPage { buffer_id, forward } = kind
+                    && let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
+                {
+                    if input.is_empty() {
+                        let _ = self
+                            .engine
+                            .find_in_page(
+                                buffer_id,
+                                rg,
+                                FindQuery {
+                                    text: String::new(),
+                                    forward,
+                                    match_case: false,
+                                    find_next: false,
+                                    stop: true,
+                                },
+                            )
+                            .await;
+                        self.last_find = None;
+                    } else {
+                        self.last_find = Some((buffer_id, input.clone()));
+                        self.engine
+                            .find_in_page(
+                                buffer_id,
+                                rg,
+                                FindQuery {
+                                    text: input,
+                                    forward,
+                                    match_case: false,
+                                    find_next: true,
+                                    stop: false,
+                                },
+                            )
+                            .await?;
+                    }
+                }
+            }
+        }
+        Ok(effects)
+    }
+
+    pub async fn run_named_command(
+        &mut self,
+        window_id: Option<WindowId>,
+        buffer_override: Option<BufferId>,
+        command: &str,
+        args: &[String],
+    ) -> Result<(bool, String, Option<serde_json::Value>, Vec<AppEffect>)> {
+        let Some(wid) = window_id.or_else(|| self.windows.keys().next().copied()) else {
+            return Ok((false, "no attached window".to_string(), None, vec![]));
+        };
+        if self.commands.get(command).is_none()
+            && !command.starts_with("internal-")
+        {
+            return Ok((
+                false,
+                format!("unknown command '{command}'"),
+                None,
+                vec![],
+            ));
+        }
+        let effects = self
+            .execute_command_effects(wid, buffer_override, command, args)
+            .await?;
+        let msg = self
+            .windows
+            .get(&wid)
+            .and_then(|w| w.echo_message.clone())
+            .unwrap_or_else(|| format!("executed {command}"));
+        Ok((true, msg, None, effects))
+    }
+
+    async fn execute_command_effects(
+        &mut self,
+        window_id: WindowId,
+        buffer_override: Option<BufferId>,
+        command: &str,
+        args: &[String],
+    ) -> Result<Vec<AppEffect>> {
+        let mut effects = vec![AppEffect::RenderWindow(window_id)];
+        let target_buf_id = buffer_override.or_else(|| self.focused_web_buffer_id(window_id));
+
+        match command {
+            "scroll-down" => self.scroll_step(target_buf_id, 0.0, 90.0).await?,
+            "scroll-up" => self.scroll_step(target_buf_id, 0.0, -90.0).await?,
+            "scroll-left" => self.scroll_step(target_buf_id, -80.0, 0.0).await?,
+            "scroll-right" => self.scroll_step(target_buf_id, 80.0, 0.0).await?,
+            "scroll-page-down" => self.scroll_step(target_buf_id, 0.0, 420.0).await?,
+            "scroll-page-up" => self.scroll_step(target_buf_id, 0.0, -420.0).await?,
+            "scroll-to-top" => {
+                if let Some(bid) = target_buf_id
+                    && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                {
+                    self.engine.scroll_to_y(bid, rg, 0.0).await?;
+                }
+            }
+            "scroll-to-bottom" => {
+                if let Some(bid) = target_buf_id
+                    && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                {
+                    let _ = self
+                        .engine
+                        .execute_script(bid, rg, "window.scrollTo(0, document.body.scrollHeight);")
+                        .await;
+                }
+            }
+            "history-backwards" => {
+                if let Some(bid) = target_buf_id {
+                    self.history_backwards(bid).await?;
+                }
+            }
+            "history-forwards" => {
+                if let Some(bid) = target_buf_id {
+                    self.history_forwards(bid).await?;
+                }
+            }
+            "history-forwards-all-query" => {
+                if let Some(bid) = target_buf_id {
+                    self.open_history_query_prompt(window_id, bid, true);
+                }
+            }
+            "history-all-query" => {
+                if let Some(bid) = target_buf_id {
+                    self.open_history_query_prompt(window_id, bid, false);
+                }
+            }
+            "history-tree" => {
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::HistoryTree));
+            }
+            "list-buffers" => {
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Buffers));
+            }
+            "describe-bindings" => {
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Bindings));
+            }
+            "describe-command" | "help" => {
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Help));
+            }
+            "list-downloads" => {
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Downloads));
+            }
+            "messages" => {
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Messages));
+            }
+            "reload-current-buffer" | "reload-no-cache" => {
+                if let Some(bid) = target_buf_id {
+                    let ignore = command == "reload-no-cache";
+                    if let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime) {
+                        self.engine.reload(bid, rg, ignore).await?;
+                    } else if let Some(win) = self.windows.get(&window_id) {
+                        let pid = win.pane_tree.focused_pane;
+                        self.ensure_pane_buffer_awake(window_id, pid).await?;
+                    }
+                }
+            }
+            "set-url" | "set-url-new-buffer" | "set-url-prefill" => {
+                if let Some(arg_url) = args.first() {
+                    let resolved = self.config.resolve_url_or_search(arg_url);
+                    if command == "set-url-new-buffer" {
+                        let ctx = self.window_context(window_id);
+                        let (_, mut eff) = self.open_urls(vec![resolved], ctx, false).await?;
+                        effects.append(&mut eff);
+                    } else if let Some(bid) = target_buf_id {
+                        self.navigate_buffer(bid, &resolved).await?;
+                    }
+                } else {
+                    let prefill = if command == "set-url-prefill" {
+                        target_buf_id
+                            .and_then(|id| self.buffers.get(&id))
+                            .map(|b| b.url.clone())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    self.open_set_url_prompt(
+                        window_id,
+                        command == "set-url-new-buffer",
+                        prefill,
+                    );
+                }
+            }
+            "new-private-buffer" => {
+                let url = args
+                    .first()
+                    .map(|u| self.config.resolve_url_or_search(u))
+                    .unwrap_or_else(|| self.config.general.homepage.clone());
+                let ctx = StorageContext::Private {
+                    id: uuid::Uuid::new_v4().to_string(),
+                };
+                let (_, mut eff) = self.open_urls(vec![url], ctx, false).await?;
+                effects.append(&mut eff);
+            }
+            "follow-hint" | "follow-hint-new-buffer" | "copy-hint-url" => {
+                if let Some(bid) = target_buf_id {
+                    self.start_hint_prompt(
+                        window_id,
+                        bid,
+                        command == "follow-hint-new-buffer",
+                        command == "copy-hint-url",
+                    )
+                    .await?;
+                }
+            }
+            "copy-url" => {
+                if let Some(url) = target_buf_id.and_then(|id| self.buffers.get(&id)).map(|b| b.url.clone()) {
+                    self.copy_text_effect(window_id, url, &mut effects);
+                }
+            }
+            "copy-title" => {
+                if let Some(title) = target_buf_id.and_then(|id| self.buffers.get(&id)).map(|b| b.title.clone()) {
+                    self.copy_text_effect(window_id, title, &mut effects);
+                }
+            }
+            "paste-url" | "paste-url-new-buffer" => {
+                let text = self.read_clipboard();
+                if !text.trim().is_empty() {
+                    let resolved = self.config.resolve_url_or_search(&text);
+                    if command == "paste-url-new-buffer" {
+                        let ctx = self.window_context(window_id);
+                        let (_, mut eff) = self.open_urls(vec![resolved], ctx, false).await?;
+                        effects.append(&mut eff);
+                    } else if let Some(bid) = target_buf_id {
+                        self.navigate_buffer(bid, &resolved).await?;
+                    }
+                }
+            }
+            "find-in-page" | "find-prev" => {
+                if let Some(bid) = target_buf_id {
+                    let forward = command == "find-in-page";
+                    if let Some(q) = args.first()
+                        && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                    {
+                        self.last_find = Some((bid, q.clone()));
+                        self.engine
+                            .find_in_page(
+                                bid,
+                                rg,
+                                FindQuery {
+                                    text: q.clone(),
+                                    forward,
+                                    match_case: false,
+                                    find_next: true,
+                                    stop: false,
+                                },
+                            )
+                            .await?;
+                    } else {
+                        let session = PromptSession::new(
+                            PromptKind::FindInPage {
+                                buffer_id: bid,
+                                forward,
+                            },
+                            if forward { "Find" } else { "Find Backwards" },
+                            "",
+                            vec![],
+                            PromptActionKind::FindInPage,
+                            vec![],
+                        );
+                        self.install_prompt(window_id, session);
+                    }
+                }
+            }
+            "next-match" | "prev-match" => {
+                if let Some((bid, q)) = self.last_find.clone()
+                    && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                {
+                    self.engine
+                        .find_in_page(
+                            bid,
+                            rg,
+                            FindQuery {
+                                text: q,
+                                forward: command == "next-match",
+                                match_case: false,
+                                find_next: true,
+                                stop: false,
+                            },
+                        )
+                        .await?;
+                }
+            }
+            "jump-to-heading" => {
+                if let Some(bid) = target_buf_id
+                    && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                {
+                    let headings = self.engine.query_headings(bid, rg).await?;
+                    let cands = headings
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, h)| PromptCandidate {
+                            id: format!("h_{i}"),
+                            primary: format!("{} {}", "#".repeat(h.level.max(1) as usize), h.text),
+                            secondary: h.id,
+                            source_label: "Heading".to_string(),
+                            hint_code: None,
+                            payload: serde_json::json!({ "y_px": h.y_px }),
+                        })
+                        .collect();
+                    let session = PromptSession::new(
+                        PromptKind::JumpToHeading { buffer_id: bid },
+                        "Jump to Heading",
+                        "",
+                        cands,
+                        PromptActionKind::JumpToHeading,
+                        vec![],
+                    );
+                    self.install_prompt(window_id, session);
+                }
+            }
+            "switch-buffer" => self.open_switch_buffer_prompt(window_id),
+            "execute-command" => self.open_execute_command_prompt(window_id),
+            "delete-current-buffer" => {
+                let target = self
+                    .windows
+                    .get(&window_id)
+                    .map(|w| w.pane_tree.focused_leaf().target.clone());
+                match target {
+                    Some(PaneTarget::InternalBuffer(_)) => {
+                        if let Some(fallback) = self
+                            .windows
+                            .get(&window_id)
+                            .and_then(|w| w.last_focused_web_buffer)
+                            .or_else(|| self.buffers.keys().next().copied())
+                        {
+                            self.focus_buffer_in_window(window_id, fallback).await?;
+                        }
+                    }
+                    Some(PaneTarget::WebBuffer(bid)) => {
+                        self.delete_buffer(bid).await?;
+                        effects.push(AppEffect::SaveSession);
+                    }
+                    None => {}
+                }
+            }
+            "reopen-last-buffer" => {
+                if let Some(rec) = self.closed_stack.pop() {
+                    let id = self.alloc_buffer_id();
+                    let buf = WebBuffer::from_restored(
+                        id,
+                        rec.context,
+                        rec.history,
+                        rec.modes,
+                        rec.is_pinned,
+                        Utc::now().timestamp(),
+                        self.default_input_mode(),
+                    );
+                    self.buffers.insert(id, buf);
+                    self.focus_buffer_in_window(window_id, id).await?;
+                    effects.push(AppEffect::SaveSession);
+                } else {
+                    self.set_echo(window_id, "No recently closed buffer");
+                }
+            }
+            "previous-buffer" | "next-buffer" => {
+                if let Some(bid) = target_buf_id {
+                    let ids: Vec<BufferId> = self.buffers.keys().copied().collect();
+                    if let Some(pos) = ids.iter().position(|x| *x == bid)
+                        && ids.len() > 1
+                    {
+                        let next_pos = if command == "next-buffer" {
+                            (pos + 1) % ids.len()
+                        } else {
+                            pos.checked_sub(1).unwrap_or(ids.len() - 1)
+                        };
+                        self.focus_buffer_in_window(window_id, ids[next_pos]).await?;
+                    }
+                }
+            }
+            "set-bookmark" => {
+                if let Some(bid) = target_buf_id
+                    && let Some(buf) = self.buffers.get(&bid)
+                {
+                    let session = PromptSession::new(
+                        PromptKind::SetBookmark {
+                            buffer_id: bid,
+                            url: buf.url.clone(),
+                            title: buf.title.clone(),
+                        },
+                        "Bookmark Tags",
+                        "",
+                        vec![],
+                        PromptActionKind::SaveBookmark,
+                        vec![],
+                    );
+                    self.install_prompt(window_id, session);
+                }
+            }
+            "open-bookmark" | "delete-bookmark" => {
+                let profile = self.active_profile_id(window_id);
+                let bms = self.sqlite.list_bookmarks(&profile)?;
+                let cands: Vec<PromptCandidate> = bms
+                    .into_iter()
+                    .map(|b| PromptCandidate {
+                        id: format!("bm_{}", b.id),
+                        primary: if b.title.is_empty() {
+                            b.url.clone()
+                        } else {
+                            b.title
+                        },
+                        secondary: format!("{}  [{}]", b.url, b.tags),
+                        source_label: "Bookmark".to_string(),
+                        hint_code: None,
+                        payload: serde_json::json!({ "url": b.url }),
+                    })
+                    .collect();
+                let is_delete = command == "delete-bookmark";
+                let session = PromptSession::new(
+                    if is_delete {
+                        PromptKind::DeleteBookmark
+                    } else {
+                        PromptKind::OpenBookmark
+                    },
+                    if is_delete {
+                        "Delete Bookmark"
+                    } else {
+                        "Open Bookmark"
+                    },
+                    "",
+                    cands,
+                    if is_delete {
+                        PromptActionKind::DeleteBookmark
+                    } else {
+                        PromptActionKind::OpenBookmark
+                    },
+                    vec![
+                        PromptActionEntry {
+                            kind: PromptActionKind::OpenNewBuffer { background: false },
+                            label: "Open in New Buffer".to_string(),
+                        },
+                        PromptActionEntry {
+                            kind: PromptActionKind::CopyUrl,
+                            label: "Copy URL".to_string(),
+                        },
+                    ],
+                );
+                self.install_prompt(window_id, session);
+            }
+            "vi-normal-mode" => {
+                if let Some(bid) = target_buf_id
+                    && let Some(buf) = self.buffers.get_mut(&bid)
+                {
+                    buf.input_mode = InputMode::Normal;
+                }
+            }
+            "vi-insert-mode" => {
+                if let Some(bid) = target_buf_id
+                    && let Some(buf) = self.buffers.get_mut(&bid)
+                {
+                    buf.input_mode = InputMode::Insert;
+                }
+            }
+            "passthrough-mode" => {
+                if let Some(bid) = target_buf_id
+                    && let Some(buf) = self.buffers.get_mut(&bid)
+                {
+                    buf.input_mode = InputMode::Passthrough;
+                }
+            }
+            "zoom-in" | "zoom-out" | "zoom-reset" => {
+                if let Some(bid) = target_buf_id
+                    && let Some(buf) = self.buffers.get_mut(&bid)
+                {
+                    buf.zoom = match command {
+                        "zoom-in" => (buf.zoom + 0.1).min(3.0),
+                        "zoom-out" => (buf.zoom - 0.1).max(0.3),
+                        _ => 1.0,
+                    };
+                    let z = buf.zoom;
+                    if let Some(rg) = buf.active_runtime {
+                        self.engine.set_zoom(bid, rg, z).await?;
+                    }
+                    self.set_echo(window_id, format!("Zoom {:.0}%", z * 100.0));
+                }
+            }
+            "toggle-mouse-mode" => {
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    win.mouse_enabled = !win.mouse_enabled;
+                    let enabled = win.mouse_enabled;
+                    win.echo_message = Some(format!(
+                        "Mouse capture {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    ));
+                    effects.push(AppEffect::SetMouseCapture { window_id, enabled });
+                }
+            }
+            "toggle-devtools" => {
+                if let Some(bid) = target_buf_id
+                    && let Some(buf) = self.buffers.get(&bid)
+                {
+                    let target_url = buf.url.clone();
+                    let targets = self.engine.list_devtools_targets().await?;
+                    if let Some(dev_url) = targets
+                        .iter()
+                        .find(|t| t.url == target_url)
+                        .or_else(|| targets.first())
+                        .and_then(|t| t.devtools_frontend_url.clone())
+                    {
+                        let ctx = self.window_context(window_id);
+                        let dev_bid = self.create_buffer_record(ctx, dev_url);
+                        if let Some(dbuf) = self.buffers.get_mut(&dev_bid) {
+                            dbuf.is_devtools = true;
+                            dbuf.modes.clear();
+                        }
+                        self.split_window_with_target(
+                            window_id,
+                            SplitAxis::Vertical,
+                            PaneTarget::WebBuffer(dev_bid),
+                        )
+                        .await?;
+                    } else {
+                        self.set_echo(window_id, "No DevTools target available");
+                    }
+                }
+            }
+            "split-vertical" | "split-horizontal" => {
+                let axis = if command == "split-vertical" {
+                    SplitAxis::Horizontal
+                } else {
+                    SplitAxis::Vertical
+                };
+                let current_target = self
+                    .windows
+                    .get(&window_id)
+                    .map(|w| w.pane_tree.focused_leaf().target.clone());
+                if let Some(target) = current_target {
+                    self.split_window_with_target(window_id, axis, target).await?;
+                }
+            }
+            "focus-pane-left" | "focus-pane-down" | "focus-pane-up" | "focus-pane-right" => {
+                let dir = match command {
+                    "focus-pane-left" => Direction::Left,
+                    "focus-pane-down" => Direction::Down,
+                    "focus-pane-up" => Direction::Up,
+                    _ => Direction::Right,
+                };
+                let new_focus = self
+                    .windows
+                    .get_mut(&window_id)
+                    .and_then(|w| w.pane_tree.focus_direction(dir));
+                if let Some(pid) = new_focus {
+                    self.recompute_window_layout(window_id);
+                    if let Some(PaneTarget::WebBuffer(bid)) = self
+                        .windows
+                        .get(&window_id)
+                        .and_then(|w| w.pane_tree.root.find_leaf(pid).map(|l| l.target.clone()))
+                    {
+                        if let Some(w) = self.windows.get_mut(&window_id) {
+                            w.last_focused_web_buffer = Some(bid);
+                        }
+                        self.viewport_owners.set_owner(bid, window_id, pid);
+                    }
+                    self.ensure_pane_buffer_awake(window_id, pid).await?;
+                }
+            }
+            "close-pane" => {
+                let closed_pane = self.windows.get(&window_id).map(|w| w.pane_tree.focused_pane);
+                if let Some(pid) = closed_pane
+                    && let Some(w) = self.windows.get_mut(&window_id)
+                    && w.pane_tree.close_focused()
+                {
+                    self.viewport_owners.remove_pane(window_id, pid);
+                    self.recompute_window_layout(window_id);
+                    let next_pid = self.windows[&window_id].pane_tree.focused_pane;
+                    self.ensure_pane_buffer_awake(window_id, next_pid).await?;
+                    self.reconcile_visibility_and_painting().await?;
+                }
+            }
+            "close-other-panes" => {
+                if let Some(w) = self.windows.get_mut(&window_id)
+                    && w.pane_tree.close_other_panes()
+                {
+                    self.recompute_window_layout(window_id);
+                    let pid = self.windows[&window_id].pane_tree.focused_pane;
+                    self.ensure_pane_buffer_awake(window_id, pid).await?;
+                    self.reconcile_visibility_and_painting().await?;
+                }
+            }
+            "balance-panes" => {
+                if let Some(w) = self.windows.get_mut(&window_id) {
+                    w.pane_tree.balance();
+                }
+                self.recompute_window_layout(window_id);
+                let resize_targets: Vec<(PaneId, BufferId)> = self
+                    .windows
+                    .get(&window_id)
+                    .map(|w| {
+                        w.pane_tree
+                            .root
+                            .leaves()
+                            .into_iter()
+                            .filter_map(|l| match l.target {
+                                PaneTarget::WebBuffer(bid) => Some((l.id, bid)),
+                                PaneTarget::InternalBuffer(_) => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for (pid, bid) in resize_targets {
+                    if self.viewport_owners.is_owner(bid, window_id, pid) {
+                        self.ensure_pane_buffer_awake(window_id, pid).await?;
+                    }
+                }
+            }
+            "toggle-mode" => {
+                if let Some(mode_name) = args.first()
+                    && let Some(bid) = target_buf_id
+                {
+                    self.toggle_buffer_mode(window_id, bid, mode_name).await?;
+                }
+            }
+            "toggle-blocker-mode" => {
+                if let Some(bid) = target_buf_id {
+                    self.toggle_buffer_mode(window_id, bid, "blocker-mode").await?;
+                }
+            }
+            "toggle-dark-mode" => {
+                if let Some(bid) = target_buf_id {
+                    self.toggle_buffer_mode(window_id, bid, "dark-mode").await?;
+                }
+            }
+            "toggle-no-script-mode" => {
+                if let Some(bid) = target_buf_id {
+                    self.toggle_buffer_mode(window_id, bid, "no-script-mode").await?;
+                }
+            }
+            "toggle-reader-mode" => {
+                if let Some(bid) = target_buf_id {
+                    self.toggle_buffer_mode(window_id, bid, "reader-mode").await?;
+                }
+            }
+            "reload-config" => {
+                let bundle = Config::load_bundle(&self.config_dir)?;
+                self.config = bundle.config;
+                self.user_scripts = bundle.user_scripts;
+                self.user_styles = bundle.user_styles;
+                self.auto_mode = AutoModeMatcher::new(bundle.auto_rules);
+                let mut km = KeymapManager::new(self.config.keymap.scheme);
+                let _ = km.apply_overrides(
+                    &self.config.keymap.normal,
+                    &self.config.keymap.insert,
+                    &self.config.keymap.emacs,
+                );
+                self.keymaps = km;
+                self.set_echo(window_id, "Reloaded config.toml, scripts, and styles");
+            }
+            "reconnect-ssh" => {
+                effects.push(AppEffect::ReconnectSsh { window_id });
+            }
+            "internal-next-line" => self.move_internal_selection(window_id, 1),
+            "internal-prev-line" => self.move_internal_selection(window_id, -1),
+            "internal-page-down" => self.move_internal_selection(window_id, 12),
+            "internal-page-up" => self.move_internal_selection(window_id, -12),
+            "internal-top" => {
+                if let Some(win) = self.windows.get_mut(&window_id) {
+                    let leaf = win.pane_tree.focused_leaf_mut();
+                    leaf.internal_selected = 0;
+                    leaf.internal_scroll = 0;
+                }
+            }
+            "internal-bottom" => self.move_internal_selection(window_id, 10_000),
+            "internal-activate" => {
+                self.activate_internal_row(window_id, false, &mut effects).await?;
+            }
+            "internal-delete" => {
+                self.activate_internal_row(window_id, true, &mut effects).await?;
+            }
+            "internal-yank" => {
+                self.activate_internal_row(window_id, false, &mut effects).await?;
+            }
+            "quit-client" => {
+                self.detach_window(window_id).await?;
+            }
+            "quit" => {
+                effects.push(AppEffect::SaveSession);
+                effects.push(AppEffect::ShutdownDaemon);
+            }
+            _ => {}
+        }
+
+        Ok(effects)
+    }
+
+    async fn toggle_buffer_mode(
+        &mut self,
+        window_id: WindowId,
+        buffer_id: BufferId,
+        mode_name: &str,
+    ) -> Result<()> {
+        if self.modes.get(mode_name).is_none() {
+            self.set_echo(window_id, format!("Unknown mode: {mode_name}"));
+            return Ok(());
+        }
+        let (enabled, runtime_gen, partition, prev_css_key) = {
+            let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+                return Ok(());
+            };
+            let enabled = if buf.has_mode(mode_name) {
+                buf.disable_mode(mode_name);
+                false
+            } else {
+                buf.enable_mode(mode_name);
+                true
+            };
+            let key = buf.css_keys.remove(mode_name);
+            (enabled, buf.active_runtime, buf.context.partition_name(), key)
+        };
+
+        self.hooks.emit(&HookEvent::ModeToggled {
+            buffer_id,
+            mode: mode_name.to_string(),
+            enabled,
+        });
+
+        match mode_name {
+            "blocker-mode" => {
+                self.engine.set_blocker_enabled(&partition, enabled).await?;
+            }
+            "no-script-mode" => {
+                if let Some(rg) = runtime_gen {
+                    self.engine.set_no_script(buffer_id, rg, enabled).await?;
+                }
+            }
+            "dark-mode" => {
+                if let Some(rg) = runtime_gen {
+                    if enabled {
+                        let key = self
+                            .engine
+                            .insert_css(buffer_id, rg, DEFAULT_DARK_MODE_CSS)
+                            .await?;
+                        if let Some(buf) = self.buffers.get_mut(&buffer_id) {
+                            buf.css_keys.insert(mode_name.to_string(), key);
+                        }
+                    } else if let Some(k) = prev_css_key {
+                        let _ = self.engine.remove_css(buffer_id, rg, &k).await;
+                    }
+                }
+            }
+            "reader-mode" => {
+                if let Some(rg) = runtime_gen {
+                    if enabled {
+                        let content = self.engine.extract_reader(buffer_id, rg).await?;
+                        let reader_html = format!(
+                            "data:text/html;charset=utf-8,{}",
+                            urlencoding_minimal(&format!(
+                                "<html><body style='max-width:72ch;margin:2rem auto;font:18px/1.6 Georgia,serif;padding:0 1rem;background:#161616;color:#e4e4e4'><h1>{}</h1><p><em>{}</em></p>{}</body></html>",
+                                content.title, content.byline, content.html
+                            ))
+                        );
+                        self.engine.navigate(buffer_id, rg, &reader_html).await?;
+                    } else {
+                        let orig = self
+                            .buffers
+                            .get(&buffer_id)
+                            .map(|b| b.history.current().url.clone())
+                            .unwrap_or_default();
+                        if !orig.is_empty() {
+                            self.engine.navigate(buffer_id, rg, &orig).await?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        self.set_echo(
+            window_id,
+            format!(
+                "{mode_name} {}",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+        );
+        Ok(())
+    }
+
+    async fn split_window_with_target(
+        &mut self,
+        window_id: WindowId,
+        axis: SplitAxis,
+        target: PaneTarget,
+    ) -> Result<()> {
+        let new_pane_id = self.alloc_pane_id();
+        let Some(win) = self.windows.get_mut(&window_id) else {
+            return Ok(());
+        };
+        if !win.pane_tree.split(axis, new_pane_id, target.clone()) {
+            return Ok(());
+        }
+        let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
+        win.pane_tree
+            .compute_layout(win.cols, win.rows, win.cell_w, win.cell_h, prompt_rows);
+
+        let resize_pairs: Vec<(PaneId, BufferId, ViewportSpec)> = win
+            .pane_tree
+            .root
+            .leaves()
+            .into_iter()
+            .filter_map(|l| match l.target {
+                PaneTarget::WebBuffer(bid) => Some((
+                    l.id,
+                    bid,
+                    ViewportSpec {
+                        width_px: l.pixel_rect.width,
+                        height_px: l.pixel_rect.height,
+                        dpr: win.dpr,
+                    },
+                )),
+                PaneTarget::InternalBuffer(_) => None,
+            })
+            .collect();
+
+        if let PaneTarget::WebBuffer(bid) = target {
+            if let Some(w) = self.windows.get_mut(&window_id) {
+                w.last_focused_web_buffer = Some(bid);
+            }
+            self.viewport_owners.set_owner(bid, window_id, new_pane_id);
+        }
+
+        self.ensure_pane_buffer_awake(window_id, new_pane_id).await?;
+        for (pid, bid, vp) in resize_pairs {
+            if self.viewport_owners.is_owner(bid, window_id, pid)
+                && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                && vp.width_px > 0
+                && vp.height_px > 0
+            {
+                let _ = self.engine.resize_viewport(bid, rg, vp).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn navigate_buffer(&mut self, buffer_id: BufferId, url: &str) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+            return Ok(());
+        };
+        buf.url = url.to_string();
+        buf.last_active_at = now;
+        if let Some(rg) = buf.active_runtime {
+            self.engine.navigate(buffer_id, rg, url).await?;
+        }
+        Ok(())
+    }
+
+    async fn history_backwards(&mut self, buffer_id: BufferId) -> Result<()> {
+        let (target_url, runtime_gen) = {
+            let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+                return Ok(());
+            };
+            let Some(node) = buf.history.back() else {
+                return Ok(());
+            };
+            let url = node.url.clone();
+            buf.url = url.clone();
+            (url, buf.active_runtime)
+        };
+        if let Some(rg) = runtime_gen {
+            self.engine.navigate(buffer_id, rg, &target_url).await?;
+        }
+        Ok(())
+    }
+
+    async fn history_forwards(&mut self, buffer_id: BufferId) -> Result<()> {
+        let (target_url, runtime_gen) = {
+            let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+                return Ok(());
+            };
+            let Some(node) = buf.history.forward() else {
+                return Ok(());
+            };
+            let url = node.url.clone();
+            buf.url = url.clone();
+            (url, buf.active_runtime)
+        };
+        if let Some(rg) = runtime_gen {
+            self.engine.navigate(buffer_id, rg, &target_url).await?;
+        }
+        Ok(())
+    }
+
+    async fn jump_to_history_node(
+        &mut self,
+        buffer_id: BufferId,
+        node_id: HistoryNodeId,
+    ) -> Result<()> {
+        let (target_url, runtime_gen) = {
+            let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+                return Ok(());
+            };
+            let Some(node) = buf.history.jump_to(node_id) else {
+                return Ok(());
+            };
+            let url = node.url.clone();
+            buf.url = url.clone();
+            (url, buf.active_runtime)
+        };
+        if let Some(rg) = runtime_gen {
+            self.engine.navigate(buffer_id, rg, &target_url).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn delete_buffer(&mut self, buffer_id: BufferId) -> Result<()> {
+        let Some(mut buf) = self.buffers.remove(&buffer_id) else {
+            return Ok(());
+        };
+        let clear_ephemeral = buf.context.is_ephemeral();
+        if !buf.context.is_ephemeral() {
+            self.closed_stack.push(ClosedBufferRecord {
+                context: buf.context.clone(),
+                history: buf.history.clone(),
+                modes: buf.modes.clone(),
+                is_pinned: buf.is_pinned,
+            });
+        }
+        if let Some(rg) = buf.begin_close() {
+            let _ = self
+                .engine
+                .destroy_runtime(buffer_id, rg, clear_ephemeral)
+                .await;
+        }
+        self.viewport_owners.remove_buffer(buffer_id);
+
+        // Reassign any panes that were showing the deleted buffer.
+        let replacement = self.buffers.keys().next().copied();
+        let mut panes_to_wake = Vec::new();
+        for (&wid, win) in &mut self.windows {
+            let leaf_ids: Vec<(PaneId, bool)> = win
+                .pane_tree
+                .root
+                .leaves()
+                .into_iter()
+                .map(|l| (l.id, l.target == PaneTarget::WebBuffer(buffer_id)))
+                .collect();
+            for (pid, matched) in leaf_ids {
+                if !matched {
+                    continue;
+                }
+                if let Some(leaf) = win.pane_tree.root.find_leaf_mut(pid) {
+                    if let Some(next_id) = replacement {
+                        leaf.target = PaneTarget::WebBuffer(next_id);
+                        panes_to_wake.push((wid, pid, next_id));
+                    } else {
+                        leaf.target = PaneTarget::InternalBuffer(InternalBufferKind::Buffers);
+                    }
+                }
+            }
+        }
+        for (wid, pid, bid) in panes_to_wake {
+            self.viewport_owners.set_owner(bid, wid, pid);
+            let _ = self.ensure_pane_buffer_awake(wid, pid).await;
+        }
+        Ok(())
+    }
+
+    pub async fn suspend_buffer(&mut self, buffer_id: BufferId) -> Result<()> {
+        let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+            return Ok(());
+        };
+        let clear = buf.context.is_ephemeral();
+        if let Some(rg) = buf.suspend() {
+            self.engine.destroy_runtime(buffer_id, rg, clear).await?;
+        }
+        Ok(())
+    }
+
+    /// Idle/memory-pressure tab sleeper protecting audible/media/dirty-form tabs.
+    pub async fn run_idle_sleep_sweep(&mut self, now_ts: i64) -> Result<usize> {
+        let sleep_after = self.config.general.sleep_after_seconds as i64;
+        if sleep_after == 0 {
+            return Ok(0);
+        }
+        let mut visible = std::collections::HashSet::new();
+        for win in self.windows.values() {
+            for leaf in win.pane_tree.root.leaves() {
+                if let PaneTarget::WebBuffer(bid) = leaf.target {
+                    visible.insert(bid);
+                }
+            }
+        }
+        let candidates: Vec<(BufferId, RuntimeGen)> = self
+            .buffers
+            .iter()
+            .filter_map(|(&id, b)| {
+                if visible.contains(&id) || b.is_pinned || b.is_devtools {
+                    return None;
+                }
+                let rg = b.active_runtime?;
+                if now_ts - b.last_active_at >= sleep_after {
+                    Some((id, rg))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut slept = 0usize;
+        for (id, rg) in candidates {
+            if let Ok(readiness) = self.engine.query_sleep_readiness(id, rg).await
+                && readiness.safe_to_sleep
+                && !readiness.audible
+                && !readiness.media_capture
+                && !readiness.dirty_form
+            {
+                self.suspend_buffer(id).await?;
+                slept += 1;
+            }
+        }
+        Ok(slept)
+    }
+
+    /// Processes an asynchronous event emitted by `sunami-engine`, enforcing `runtime_gen`.
+    pub async fn handle_engine_event(&mut self, event: EngineEvent) -> Result<Vec<AppEffect>> {
+        let mut effects = Vec::new();
+        match event {
+            EngineEvent::FrameReady {
+                buffer_id,
+                runtime_gen,
+                shm_name,
+                byte_len,
+                width_px,
+                height_px,
+                seq,
+            } => {
+                let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+                    return Ok(effects);
+                };
+                if !buf.accept_event(runtime_gen) {
+                    return Ok(effects);
+                }
+                buf.last_frame = Some(FrameMeta {
+                    runtime_gen,
+                    shm_name: shm_name.clone(),
+                    byte_len,
+                    width_px,
+                    height_px,
+                    seq,
+                });
+                for (&wid, win) in &self.windows {
+                    if win
+                        .pane_tree
+                        .root
+                        .leaves()
+                        .iter()
+                        .any(|l| l.target == PaneTarget::WebBuffer(buffer_id))
+                    {
+                        effects.push(AppEffect::BroadcastFrame {
+                            window_id: wid,
+                            buffer_id,
+                            runtime_gen,
+                            shm_name: shm_name.clone(),
+                            byte_len,
+                            width_px,
+                            height_px,
+                            seq,
+                        });
+                    }
+                }
+            }
+            EngineEvent::NavigationCommitted {
+                buffer_id,
+                runtime_gen,
+                url,
+                is_in_page: _,
+            } => {
+                let now = Utc::now().timestamp();
+                let (context, title, default_modes, parent_node_id, old_modes) = {
+                    let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+                        return Ok(effects);
+                    };
+                    if !buf.accept_event(runtime_gen) {
+                        return Ok(effects);
+                    }
+                    let parent = buf.history.current_id().0 as i64;
+                    buf.url = url.clone();
+                    let cur_title = buf.title.clone();
+                    buf.history.visit(&url, &cur_title, now);
+                    let defaults = match &buf.context {
+                        StorageContext::Profile { name } => {
+                            self.config.default_modes_for_profile(name)
+                        }
+                        _ => self.config.modes.defaults.clone(),
+                    };
+                    (
+                        buf.context.clone(),
+                        cur_title,
+                        defaults,
+                        Some(parent),
+                        buf.modes.clone(),
+                    )
+                };
+
+                let _ = self.sqlite.record_visit(
+                    &context,
+                    &buffer_id.0.to_string(),
+                    parent_node_id,
+                    &url,
+                    &title,
+                    now,
+                );
+                self.hooks.emit(&HookEvent::NavigationCommitted {
+                    buffer_id,
+                    url: url.clone(),
+                });
+
+                // Evaluate auto-mode rules on non-devtools pages.
+                if !self.buffers.get(&buffer_id).is_some_and(|b| b.is_devtools) {
+                    let (desired, _disabled) = self.auto_mode.evaluate(&url, &default_modes);
+                    if desired != old_modes {
+                        self.apply_mode_set(buffer_id, runtime_gen, &context, desired)
+                            .await?;
+                    }
+                }
+
+                // Run matching UserScripts & UserStyles.
+                for script in &self.user_scripts {
+                    if script.run_at == UserScriptRunAt::DocumentStart && script.matches_url(&url) {
+                        let _ = self.engine.execute_script(buffer_id, runtime_gen, &script.code).await;
+                    }
+                }
+                for style in &self.user_styles {
+                    let _ = self.engine.insert_css(buffer_id, runtime_gen, &style.css).await;
+                }
+
+                self.mark_windows_showing_buffer(buffer_id, &mut effects);
+                effects.push(AppEffect::SaveSession);
+            }
+            EngineEvent::LoadStateChanged {
+                buffer_id,
+                runtime_gen,
+                loading,
+                progress,
+                error,
+            } => {
+                let mut loaded_url = None;
+                if let Some(buf) = self.buffers.get_mut(&buffer_id) {
+                    if !buf.accept_event(runtime_gen) {
+                        return Ok(effects);
+                    }
+                    buf.loading = loading;
+                    buf.progress = progress;
+                    if !loading && error.is_none() {
+                        buf.mark_live(runtime_gen);
+                        loaded_url = Some(buf.url.clone());
+                    }
+                }
+                if let Some(url) = loaded_url {
+                    for script in &self.user_scripts {
+                        if script.run_at == UserScriptRunAt::DocumentEnd
+                            && script.matches_url(&url)
+                        {
+                            let _ = self
+                                .engine
+                                .execute_script(buffer_id, runtime_gen, &script.code)
+                                .await;
+                        }
+                    }
+                }
+                if let Some(err) = error {
+                    self.push_message(format!("Load error on buffer #{}: {err}", buffer_id.0));
+                }
+                self.mark_windows_showing_buffer(buffer_id, &mut effects);
+            }
+            EngineEvent::TitleUpdated {
+                buffer_id,
+                runtime_gen,
+                title,
+            } => {
+                let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+                    return Ok(effects);
+                };
+                if !buf.accept_event(runtime_gen) {
+                    return Ok(effects);
+                }
+                buf.title = title.clone();
+                buf.history.update_current_title(&title);
+                let ctx = buf.context.clone();
+                let url = buf.url.clone();
+                let _ = self.sqlite.update_visit_title(&ctx, &url, &title);
+                self.mark_windows_showing_buffer(buffer_id, &mut effects);
+            }
+            EngineEvent::OpenPopupRequested {
+                parent_buffer_id,
+                runtime_gen,
+                url,
+                disposition,
+                partition: _,
+            } => {
+                let Some(parent) = self.buffers.get(&parent_buffer_id) else {
+                    return Ok(effects);
+                };
+                if !parent.accept_event(runtime_gen) {
+                    return Ok(effects);
+                }
+                // Popups strictly inherit parent StorageContext!
+                let ctx = parent.context.clone();
+                let background = self.config.general.open_popup_in_background
+                    && disposition == "background-tab";
+                let (_, mut open_eff) = self.open_urls(vec![url], ctx, background).await?;
+                effects.append(&mut open_eff);
+            }
+            EngineEvent::EditableFocusChanged {
+                buffer_id,
+                runtime_gen,
+                is_editable,
+                tag: _,
+            } => {
+                let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+                    return Ok(effects);
+                };
+                if !buf.accept_event(runtime_gen) {
+                    return Ok(effects);
+                }
+                buf.editable_focused = is_editable;
+                if self.config.keymap.auto_insert_on_editable
+                    && buf.input_mode != InputMode::Passthrough
+                {
+                    buf.input_mode = if is_editable {
+                        InputMode::Insert
+                    } else {
+                        InputMode::Normal
+                    };
+                }
+                self.mark_windows_showing_buffer(buffer_id, &mut effects);
+            }
+            EngineEvent::PermissionRequested {
+                req_id,
+                buffer_id,
+                runtime_gen,
+                origin,
+                permission,
+            } => {
+                let Some(ctx) = self
+                    .buffers
+                    .get(&buffer_id)
+                    .filter(|b| b.accept_event(runtime_gen))
+                    .map(|b| b.context.clone())
+                else {
+                    let _ = self.engine.respond_permission(req_id, false).await;
+                    return Ok(effects);
+                };
+                if let Ok(Some(saved)) = self.sqlite.get_permission(&ctx, &origin, &permission) {
+                    self.engine.respond_permission(req_id, saved).await?;
+                    return Ok(effects);
+                }
+                self.pending_permissions.insert(
+                    req_id,
+                    (buffer_id, runtime_gen, origin.clone(), permission.clone()),
+                );
+                if let Some(wid) = self.window_showing_buffer(buffer_id) {
+                    let cands = vec![
+                        PromptCandidate {
+                            id: "allow_once".to_string(),
+                            primary: "Allow Once".to_string(),
+                            secondary: format!("{permission} on {origin}"),
+                            source_label: "Permission".to_string(),
+                            hint_code: None,
+                            payload: serde_json::json!({}),
+                        },
+                        PromptCandidate {
+                            id: "allow_always".to_string(),
+                            primary: "Allow Always".to_string(),
+                            secondary: origin.clone(),
+                            source_label: "Permission".to_string(),
+                            hint_code: None,
+                            payload: serde_json::json!({}),
+                        },
+                        PromptCandidate {
+                            id: "deny".to_string(),
+                            primary: "Deny".to_string(),
+                            secondary: origin.clone(),
+                            source_label: "Permission".to_string(),
+                            hint_code: None,
+                            payload: serde_json::json!({}),
+                        },
+                    ];
+                    let session = PromptSession::new(
+                        PromptKind::PermissionPrompt {
+                            req_id,
+                            buffer_id,
+                            origin,
+                            permission,
+                        },
+                        "Permission Request",
+                        "",
+                        cands,
+                        PromptActionKind::PermissionAllow { persist: false },
+                        vec![
+                            PromptActionEntry {
+                                kind: PromptActionKind::PermissionAllow { persist: true },
+                                label: "Allow Always".to_string(),
+                            },
+                            PromptActionEntry {
+                                kind: PromptActionKind::PermissionDeny { persist: true },
+                                label: "Deny Always".to_string(),
+                            },
+                        ],
+                    );
+                    self.install_prompt(wid, session);
+                    effects.push(AppEffect::RenderWindow(wid));
+                } else {
+                    self.engine.respond_permission(req_id, false).await?;
+                }
+            }
+            EngineEvent::DialogRequested {
+                req_id,
+                buffer_id,
+                runtime_gen,
+                kind,
+                message,
+                default_text,
+            } => {
+                if !self
+                    .buffers
+                    .get(&buffer_id)
+                    .is_some_and(|b| b.accept_event(runtime_gen))
+                {
+                    let _ = self.engine.respond_dialog(req_id, false, None).await;
+                    return Ok(effects);
+                }
+                self.pending_dialogs.insert(
+                    req_id,
+                    (buffer_id, runtime_gen, kind.clone(), message.clone(), default_text.clone()),
+                );
+                if let Some(wid) = self.window_showing_buffer(buffer_id) {
+                    let label = format!("{kind:?}: {message}");
+                    let session = PromptSession::new(
+                        PromptKind::JsDialogPrompt {
+                            req_id,
+                            buffer_id,
+                            kind,
+                            message,
+                        },
+                        label,
+                        default_text.unwrap_or_default(),
+                        vec![
+                            PromptCandidate {
+                                id: "ok".to_string(),
+                                primary: "Accept / OK".to_string(),
+                                secondary: String::new(),
+                                source_label: "Dialog".to_string(),
+                                hint_code: None,
+                                payload: serde_json::json!({}),
+                            },
+                        ],
+                        PromptActionKind::JsDialogAccept,
+                        vec![PromptActionEntry {
+                            kind: PromptActionKind::JsDialogDismiss,
+                            label: "Cancel / Dismiss".to_string(),
+                        }],
+                    );
+                    self.install_prompt(wid, session);
+                    effects.push(AppEffect::RenderWindow(wid));
+                } else {
+                    self.engine.respond_dialog(req_id, false, None).await?;
+                }
+            }
+            EngineEvent::FileChooserRequested {
+                req_id,
+                buffer_id,
+                runtime_gen,
+                multiple,
+                accept: _,
+            } => {
+                if !self
+                    .buffers
+                    .get(&buffer_id)
+                    .is_some_and(|b| b.accept_event(runtime_gen))
+                {
+                    let _ = self.engine.respond_file_chooser(req_id, vec![]).await;
+                    return Ok(effects);
+                }
+                self.pending_file_choosers
+                    .insert(req_id, (buffer_id, runtime_gen, multiple));
+                if let Some(wid) = self.window_showing_buffer(buffer_id) {
+                    let cands = list_home_files_candidates();
+                    let session = PromptSession::new(
+                        PromptKind::FileChooser {
+                            req_id,
+                            buffer_id,
+                            multiple,
+                        },
+                        if multiple {
+                            "Choose File(s) [Tab: mark]"
+                        } else {
+                            "Choose File"
+                        },
+                        "",
+                        cands,
+                        PromptActionKind::SubmitFiles,
+                        vec![],
+                    );
+                    self.install_prompt(wid, session);
+                    effects.push(AppEffect::RenderWindow(wid));
+                } else {
+                    self.engine.respond_file_chooser(req_id, vec![]).await?;
+                }
+            }
+            EngineEvent::DownloadStarted {
+                download_id,
+                buffer_id,
+                url,
+                filename: _,
+                total_bytes,
+                save_path,
+            } => {
+                let profile_id = self
+                    .buffers
+                    .get(&buffer_id)
+                    .and_then(|b| b.context.profile_id().map(str::to_string))
+                    .unwrap_or_else(|| "PRIVATE".to_string());
+                let rec = DownloadRecord {
+                    id: download_id,
+                    profile_id,
+                    url,
+                    save_path: save_path.clone(),
+                    total_bytes,
+                    received_bytes: 0,
+                    state: DownloadState::InProgress,
+                    started_at: Utc::now().timestamp(),
+                };
+                let _ = self.sqlite.upsert_download(&rec);
+                self.downloads.insert(0, rec);
+                self.push_message(format!("Downloading -> {save_path}"));
+            }
+            EngineEvent::DownloadProgress {
+                download_id,
+                received_bytes,
+                total_bytes,
+                state,
+            } => {
+                if let Some(rec) = self.downloads.iter_mut().find(|d| d.id == download_id) {
+                    rec.received_bytes = received_bytes;
+                    if total_bytes.is_some() {
+                        rec.total_bytes = total_bytes;
+                    }
+                    rec.state = state;
+                    let _ = self.sqlite.upsert_download(rec);
+                }
+            }
+            EngineEvent::FindResult {
+                buffer_id,
+                runtime_gen,
+                active_match,
+                total_matches,
+                final_update: _,
+            } => {
+                if self
+                    .buffers
+                    .get(&buffer_id)
+                    .is_some_and(|b| b.accept_event(runtime_gen))
+                    && let Some(wid) = self.window_showing_buffer(buffer_id)
+                {
+                    self.set_echo(wid, format!("Find: {active_match}/{total_matches}"));
+                    effects.push(AppEffect::RenderWindow(wid));
+                }
+            }
+            EngineEvent::RuntimeCrashed {
+                buffer_id,
+                runtime_gen,
+                reason,
+                exit_code,
+            } => {
+                if let Some(buf) = self.buffers.get_mut(&buffer_id)
+                    && buf.mark_crashed(runtime_gen, format!("{reason} (exit {exit_code})"))
+                {
+                    self.push_message(format!("Buffer #{} crashed: {reason}", buffer_id.0));
+                    self.mark_windows_showing_buffer(buffer_id, &mut effects);
+                }
+            }
+            EngineEvent::RuntimeDestroyed {
+                buffer_id,
+                runtime_gen,
+            } => {
+                if let Some(buf) = self.buffers.get_mut(&buffer_id)
+                    && buf.accept_event(runtime_gen)
+                    && buf.lifecycle == BufferLifecycle::Unloading
+                {
+                    buf.mark_closed();
+                }
+            }
+            EngineEvent::EngineReady { .. } | EngineEvent::CommandResponse { .. } => {}
+        }
+        Ok(effects)
+    }
+
+    async fn apply_mode_set(
+        &mut self,
+        buffer_id: BufferId,
+        runtime_gen: RuntimeGen,
+        context: &StorageContext,
+        desired: Vec<String>,
+    ) -> Result<()> {
+        let prev = self
+            .buffers
+            .get(&buffer_id)
+            .map(|b| b.modes.clone())
+            .unwrap_or_default();
+        if let Some(buf) = self.buffers.get_mut(&buffer_id) {
+            buf.modes = desired.clone();
+        }
+        let partition = context.partition_name();
+        let blk = desired.iter().any(|m| m == "blocker-mode");
+        let _ = self.engine.set_blocker_enabled(&partition, blk).await;
+        let ns = desired.iter().any(|m| m == "no-script-mode");
+        let _ = self.engine.set_no_script(buffer_id, runtime_gen, ns).await;
+
+        let had_dark = prev.iter().any(|m| m == "dark-mode");
+        let wants_dark = desired.iter().any(|m| m == "dark-mode");
+        if wants_dark && !had_dark {
+            if let Ok(key) = self
+                .engine
+                .insert_css(buffer_id, runtime_gen, DEFAULT_DARK_MODE_CSS)
+                .await
+                && let Some(buf) = self.buffers.get_mut(&buffer_id)
+            {
+                buf.css_keys.insert("dark-mode".to_string(), key);
+            }
+        } else if !wants_dark
+            && had_dark
+            && let Some(k) = self
+                .buffers
+                .get_mut(&buffer_id)
+                .and_then(|b| b.css_keys.remove("dark-mode"))
+        {
+            let _ = self.engine.remove_css(buffer_id, runtime_gen, &k).await;
+        }
+        Ok(())
+    }
+
+    pub async fn handle_engine_worker_exit(&mut self) -> Vec<AppEffect> {
+        let mut effects = Vec::new();
+        for buf in self.buffers.values_mut() {
+            if buf.active_runtime.is_some() {
+                buf.suspend();
+            }
+        }
+        self.push_message("sunami-engine worker exited; suspended live buffers");
+        for (&wid, win) in &mut self.windows {
+            win.echo_message = Some("Engine worker restarting...".to_string());
+            effects.push(AppEffect::RenderWindow(wid));
+        }
+        effects
+    }
+
+    pub async fn reload_visible_suspended_buffers(&mut self) -> Result<Vec<AppEffect>> {
+        let pairs: Vec<(WindowId, PaneId)> = self
+            .windows
+            .iter()
+            .flat_map(|(&wid, w)| w.pane_tree.root.leaves().into_iter().map(move |l| (wid, l.id)))
+            .collect();
+        for (wid, pid) in pairs {
+            self.ensure_pane_buffer_awake(wid, pid).await?;
+        }
+        Ok(self
+            .windows
+            .keys()
+            .copied()
+            .map(AppEffect::RenderWindow)
+            .collect())
+    }
+
+    pub fn snapshot_for_window(&mut self, window_id: WindowId) -> Option<WindowRenderSnapshot> {
+        let all_bufs: Vec<&WebBuffer> = self.buffers.values().collect();
+        let win = self.windows.get_mut(&window_id)?;
+        let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
+        let borders = win.pane_tree.compute_layout(
+            win.cols,
+            win.rows,
+            win.cell_w,
+            win.cell_h,
+            prompt_rows,
+        );
+
+        let focused_web = match win.pane_tree.focused_leaf().target {
+            PaneTarget::WebBuffer(id) => Some(id),
+            PaneTarget::InternalBuffer(_) => win.last_focused_web_buffer,
+        }
+        .and_then(|id| self.buffers.get(&id));
+
+        let mut panes = Vec::new();
+        for leaf in win.pane_tree.root.leaves() {
+            let content = match leaf.target {
+                PaneTarget::WebBuffer(bid) => {
+                    if let Some(buf) = self.buffers.get(&bid) {
+                        let crash_reason = match &buf.lifecycle {
+                            BufferLifecycle::Crashed { reason } => Some(reason.clone()),
+                            _ => None,
+                        };
+                        PaneContentSnapshot::Web {
+                            buffer_id: bid,
+                            lifecycle: buf.lifecycle.clone(),
+                            crash_reason,
+                            has_frame: buf.last_frame.is_some(),
+                        }
+                    } else {
+                        PaneContentSnapshot::Web {
+                            buffer_id: bid,
+                            lifecycle: BufferLifecycle::Closed,
+                            crash_reason: None,
+                            has_frame: false,
+                        }
+                    }
+                }
+                PaneTarget::InternalBuffer(kind) => {
+                    let view = build_internal_buffer_view(
+                        kind,
+                        &all_bufs,
+                        focused_web,
+                        &self.commands,
+                        &self.keymaps,
+                        &self.downloads,
+                        &self.messages,
+                    );
+                    PaneContentSnapshot::Internal(render_snapshot(
+                        kind,
+                        &view,
+                        leaf.internal_scroll,
+                        leaf.internal_selected,
+                    ))
+                }
+            };
+            panes.push(PaneRenderSnapshot {
+                pane_id: leaf.id,
+                focused: leaf.id == win.pane_tree.focused_pane,
+                cell_rect: leaf.cell_rect,
+                visible_rows: leaf.visible_rows,
+                crop_height_px: leaf.crop_height_px,
+                full_pixel_rect: leaf.pixel_rect,
+                content,
+            });
+        }
+
+        let focused_leaf = win.pane_tree.focused_leaf();
+        let status_bar = match focused_leaf.target {
+            PaneTarget::WebBuffer(bid) => {
+                let buf = self.buffers.get(&bid);
+                let input_mode = if win.prompt.is_some() {
+                    if matches!(
+                        win.prompt.as_ref().map(|p| &p.kind),
+                        Some(PromptKind::FollowHint { .. })
+                    ) {
+                        InputMode::Hint
+                    } else {
+                        InputMode::Prompt
+                    }
+                } else {
+                    buf.map_or(InputMode::Normal, |b| b.input_mode)
+                };
+                let buf_idx = self
+                    .buffers
+                    .keys()
+                    .position(|k| *k == bid)
+                    .map_or(0, |p| p + 1);
+                StatusBarSnapshot {
+                    input_mode,
+                    context_badge: buf.map_or_else(
+                        || win.default_context.badge(),
+                        |b| b.context.badge(),
+                    ),
+                    loading: buf.is_some_and(|b| b.loading),
+                    progress_pct: buf.map_or(0, |b| b.progress),
+                    title: buf.map_or_else(String::new, |b| b.title.clone()),
+                    url: buf.map_or_else(String::new, |b| b.url.clone()),
+                    active_modes: buf
+                        .map(|b| self.modes.badge_list(&b.modes))
+                        .unwrap_or_default(),
+                    mouse_enabled: win.mouse_enabled,
+                    ssh_disconnected: win.ssh_disconnected,
+                    buffer_index: buf_idx,
+                    buffer_count: self.buffers.len(),
+                    echo_message: win.echo_message.clone(),
+                }
+            }
+            PaneTarget::InternalBuffer(kind) => StatusBarSnapshot {
+                input_mode: if win.prompt.is_some() {
+                    InputMode::Prompt
+                } else {
+                    InputMode::Normal
+                },
+                context_badge: win.default_context.badge(),
+                loading: false,
+                progress_pct: 100,
+                title: kind.title().to_string(),
+                url: String::new(),
+                active_modes: vec![],
+                mouse_enabled: win.mouse_enabled,
+                ssh_disconnected: win.ssh_disconnected,
+                buffer_index: 0,
+                buffer_count: self.buffers.len(),
+                echo_message: win.echo_message.clone(),
+            },
+        };
+
+        Some(WindowRenderSnapshot {
+            window_id,
+            cols: win.cols,
+            rows: win.rows,
+            focused_pane: win.pane_tree.focused_pane,
+            panes,
+            borders,
+            prompt: win.prompt.as_ref().map(PromptSession::to_snapshot),
+            status_bar,
+        })
+    }
+
+    pub fn session_snapshot(&self) -> SessionSnapshot {
+        let buffers = self
+            .buffers
+            .values()
+            .filter(|b| !b.context.is_ephemeral() && !b.is_devtools)
+            .map(|b| SavedBuffer {
+                id: b.id,
+                context: b.context.clone(),
+                history: b.history.clone(),
+                modes: b.modes.clone(),
+                is_pinned: b.is_pinned,
+            })
+            .collect();
+        SessionSnapshot {
+            schema_version: crate::session::SESSION_SCHEMA_VERSION,
+            buffers,
+            active_buffer_id: self
+                .windows
+                .values()
+                .next()
+                .and_then(|w| w.last_focused_web_buffer),
+        }
+    }
+
+    pub fn save_session_now(&self) -> Result<()> {
+        self.session_store.save(&self.session_snapshot())
+    }
+
+    fn focused_target_and_mode(&self, window_id: WindowId) -> Option<(PaneTarget, InputMode)> {
+        let win = self.windows.get(&window_id)?;
+        let target = win.pane_tree.focused_leaf().target.clone();
+        let mode = match &target {
+            PaneTarget::WebBuffer(bid) => self
+                .buffers
+                .get(bid)
+                .map_or(InputMode::Normal, |b| b.input_mode),
+            PaneTarget::InternalBuffer(_) => InputMode::Normal,
+        };
+        Some((target, mode))
+    }
+
+    fn focused_web_buffer_id(&self, window_id: WindowId) -> Option<BufferId> {
+        let win = self.windows.get(&window_id)?;
+        match win.pane_tree.focused_leaf().target {
+            PaneTarget::WebBuffer(id) => Some(id),
+            PaneTarget::InternalBuffer(_) => None,
+        }
+    }
+
+    fn window_context(&self, window_id: WindowId) -> StorageContext {
+        self.focused_web_buffer_id(window_id)
+            .and_then(|bid| self.buffers.get(&bid))
+            .map(|b| b.context.clone())
+            .unwrap_or_else(|| {
+                self.windows
+                    .get(&window_id)
+                    .map(|w| w.default_context.clone())
+                    .unwrap_or_else(|| StorageContext::Profile {
+                        name: self.config.general.default_profile.clone(),
+                    })
+            })
+    }
+
+    fn active_profile_id(&self, window_id: WindowId) -> String {
+        self.window_context(window_id)
+            .profile_id()
+            .map(str::to_string)
+            .unwrap_or_else(|| self.config.general.default_profile.clone())
+    }
+
+    fn window_showing_buffer(&self, buffer_id: BufferId) -> Option<WindowId> {
+        self.windows.iter().find_map(|(&wid, w)| {
+            w.pane_tree
+                .root
+                .leaves()
+                .iter()
+                .any(|l| l.target == PaneTarget::WebBuffer(buffer_id))
+                .then_some(wid)
+        })
+    }
+
+    fn mark_windows_showing_buffer(&self, buffer_id: BufferId, effects: &mut Vec<AppEffect>) {
+        for (&wid, win) in &self.windows {
+            if win
+                .pane_tree
+                .root
+                .leaves()
+                .iter()
+                .any(|l| l.target == PaneTarget::WebBuffer(buffer_id))
+            {
+                effects.push(AppEffect::RenderWindow(wid));
+            }
+        }
+    }
+
+    fn set_echo(&mut self, window_id: WindowId, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.push_message(&msg);
+        if let Some(w) = self.windows.get_mut(&window_id) {
+            w.echo_message = Some(msg);
+        }
+    }
+
+    fn recompute_window_layout(&mut self, window_id: WindowId) {
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
+            win.pane_tree
+                .compute_layout(win.cols, win.rows, win.cell_w, win.cell_h, prompt_rows);
+        }
+    }
+
+    fn install_prompt(&mut self, window_id: WindowId, session: PromptSession) {
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            let max_rows = ((win.rows as f32 * 0.45).floor() as u16).clamp(4, 14);
+            let mut s = session;
+            s.max_rows = max_rows;
+            win.prompt = Some(s);
+            let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
+            win.pane_tree
+                .compute_layout(win.cols, win.rows, win.cell_w, win.cell_h, prompt_rows);
+        }
+    }
+
+    fn set_pane_target(&mut self, window_id: WindowId, target: PaneTarget) {
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            let leaf = win.pane_tree.focused_leaf_mut();
+            leaf.target = target;
+            leaf.internal_scroll = 0;
+            leaf.internal_selected = 0;
+        }
+    }
+
+    fn move_internal_selection(&mut self, window_id: WindowId, delta: isize) {
+        let all_bufs: Vec<&WebBuffer> = self.buffers.values().collect();
+        let Some(win) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        let PaneTarget::InternalBuffer(kind) = win.pane_tree.focused_leaf().target else {
+            return;
+        };
+        let focused_web = win.last_focused_web_buffer.and_then(|id| self.buffers.get(&id));
+        let view = build_internal_buffer_view(
+            kind,
+            &all_bufs,
+            focused_web,
+            &self.commands,
+            &self.keymaps,
+            &self.downloads,
+            &self.messages,
+        );
+        let len = view.lines.len();
+        if len == 0 {
+            return;
+        }
+        let leaf = win.pane_tree.focused_leaf_mut();
+        let next = (leaf.internal_selected as isize + delta).clamp(0, (len - 1) as isize) as usize;
+        leaf.internal_selected = next;
+        let vis = usize::from(leaf.visible_rows).max(1);
+        if leaf.internal_selected < leaf.internal_scroll {
+            leaf.internal_scroll = leaf.internal_selected;
+        } else if leaf.internal_selected >= leaf.internal_scroll + vis {
+            leaf.internal_scroll = leaf.internal_selected + 1 - vis;
+        }
+    }
+
+    async fn activate_internal_row(
+        &mut self,
+        window_id: WindowId,
+        is_delete: bool,
+        effects: &mut Vec<AppEffect>,
+    ) -> Result<()> {
+        let action = {
+            let all_bufs: Vec<&WebBuffer> = self.buffers.values().collect();
+            let Some(win) = self.windows.get(&window_id) else {
+                return Ok(());
+            };
+            let leaf = win.pane_tree.focused_leaf();
+            let PaneTarget::InternalBuffer(kind) = leaf.target else {
+                return Ok(());
+            };
+            let focused_web = win.last_focused_web_buffer.and_then(|id| self.buffers.get(&id));
+            let view = build_internal_buffer_view(
+                kind,
+                &all_bufs,
+                focused_web,
+                &self.commands,
+                &self.keymaps,
+                &self.downloads,
+                &self.messages,
+            );
+            let idx = leaf.internal_selected;
+            if is_delete {
+                view.delete_actions.get(idx).cloned()
+            } else {
+                view.row_actions.get(idx).cloned()
+            }
+        };
+        match action {
+            Some(InternalRowAction::FocusBuffer(bid)) => {
+                self.focus_buffer_in_window(window_id, bid).await?;
+            }
+            Some(InternalRowAction::DeleteBuffer(bid)) => {
+                self.delete_buffer(bid).await?;
+                effects.push(AppEffect::SaveSession);
+            }
+            Some(InternalRowAction::JumpHistoryNode(bid, nid)) => {
+                self.jump_to_history_node(bid, nid).await?;
+                self.focus_buffer_in_window(window_id, bid).await?;
+            }
+            Some(InternalRowAction::YankText(text)) => {
+                self.copy_text_effect(window_id, text, effects);
+            }
+            Some(InternalRowAction::None) | None => {}
+        }
+        Ok(())
+    }
+
+    async fn scroll_step(&self, buffer_id: Option<BufferId>, dx: f64, dy: f64) -> Result<()> {
+        if let Some(bid) = buffer_id
+            && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+        {
+            self.engine.scroll_by(bid, rg, dx, dy).await?;
+        }
+        Ok(())
+    }
+
+    fn open_set_url_prompt(&mut self, window_id: WindowId, new_buffer: bool, prefill: String) {
+        let mut cands = Vec::new();
+        for buf in self.buffers.values() {
+            cands.push(PromptCandidate {
+                id: format!("buf_{}", buf.id.0),
+                primary: buf.title.clone(),
+                secondary: buf.url.clone(),
+                source_label: "Open Buffer".to_string(),
+                hint_code: None,
+                payload: serde_json::json!({ "url": buf.url, "buffer_id": buf.id.0 }),
+            });
+        }
+        let profile = self.active_profile_id(window_id);
+        if let Ok(bms) = self.sqlite.list_bookmarks(&profile) {
+            for b in bms {
+                cands.push(PromptCandidate {
+                    id: format!("bm_{}", b.id),
+                    primary: b.title,
+                    secondary: b.url.clone(),
+                    source_label: "Bookmark".to_string(),
+                    hint_code: None,
+                    payload: serde_json::json!({ "url": b.url }),
+                });
+            }
+        }
+        if let Ok(visits) = self.sqlite.recent_visits(&profile, 200) {
+            for (i, v) in visits.into_iter().enumerate() {
+                cands.push(PromptCandidate {
+                    id: format!("hist_{i}"),
+                    primary: if v.title.is_empty() {
+                        v.url.clone()
+                    } else {
+                        v.title
+                    },
+                    secondary: v.url.clone(),
+                    source_label: "History".to_string(),
+                    hint_code: None,
+                    payload: serde_json::json!({ "url": v.url }),
+                });
+            }
+        }
+
+        let default_action = if new_buffer {
+            PromptActionKind::OpenNewBuffer { background: false }
+        } else {
+            PromptActionKind::NavigateCurrent
+        };
+        let session = PromptSession::new(
+            PromptKind::SetUrl {
+                new_buffer,
+                background: false,
+            },
+            if new_buffer {
+                "Open URL (New Buffer)"
+            } else {
+                "Open URL"
+            },
+            prefill,
+            cands,
+            default_action,
+            vec![
+                PromptActionEntry {
+                    kind: PromptActionKind::OpenInSplit,
+                    label: "Open in Split Pane".to_string(),
+                },
+                PromptActionEntry {
+                    kind: PromptActionKind::OpenNewBuffer { background: true },
+                    label: "Open in Background Buffer".to_string(),
+                },
+                PromptActionEntry {
+                    kind: PromptActionKind::OpenNewPrivateBuffer,
+                    label: "Open in Private Buffer".to_string(),
+                },
+                PromptActionEntry {
+                    kind: PromptActionKind::CopyUrl,
+                    label: "Copy URL".to_string(),
+                },
+            ],
+        );
+        self.install_prompt(window_id, session);
+    }
+
+    fn open_switch_buffer_prompt(&mut self, window_id: WindowId) {
+        let cands: Vec<PromptCandidate> = self
+            .buffers
+            .values()
+            .map(|b| PromptCandidate {
+                id: format!("buf_{}", b.id.0),
+                primary: format!("#{} {}", b.id.0, b.title),
+                secondary: format!("{}  [{}]", b.url, b.context.badge()),
+                source_label: "Buffer".to_string(),
+                hint_code: None,
+                payload: serde_json::json!({ "buffer_id": b.id.0 }),
+            })
+            .collect();
+        let session = PromptSession::new(
+            PromptKind::SwitchBuffer,
+            "Switch Buffer",
+            "",
+            cands,
+            PromptActionKind::SwitchBuffer,
+            vec![
+                PromptActionEntry {
+                    kind: PromptActionKind::SuspendBuffer,
+                    label: "Suspend Selected Buffer(s)".to_string(),
+                },
+                PromptActionEntry {
+                    kind: PromptActionKind::DeleteBuffer,
+                    label: "Delete Selected Buffer(s)".to_string(),
+                },
+            ],
+        );
+        self.install_prompt(window_id, session);
+    }
+
+    fn open_execute_command_prompt(&mut self, window_id: WindowId) {
+        let cands: Vec<PromptCandidate> = self
+            .commands
+            .all()
+            .map(|c| PromptCandidate {
+                id: c.name.to_string(),
+                primary: c.name.to_string(),
+                secondary: c.doc.to_string(),
+                source_label: "Command".to_string(),
+                hint_code: None,
+                payload: serde_json::json!({ "command": c.name }),
+            })
+            .collect();
+        let session = PromptSession::new(
+            PromptKind::ExecuteCommand,
+            "Execute Command",
+            "",
+            cands,
+            PromptActionKind::RunCommand,
+            vec![],
+        );
+        self.install_prompt(window_id, session);
+    }
+
+    fn open_history_query_prompt(
+        &mut self,
+        window_id: WindowId,
+        buffer_id: BufferId,
+        forwards_only: bool,
+    ) {
+        let Some(buf) = self.buffers.get(&buffer_id) else {
+            return;
+        };
+        let nodes = if forwards_only {
+            buf.history.forward_branches()
+        } else {
+            buf.history.all_nodes()
+        };
+        let cands: Vec<PromptCandidate> = nodes
+            .into_iter()
+            .map(|n| PromptCandidate {
+                id: format!("node_{}", n.id.0),
+                primary: if n.title.is_empty() {
+                    n.url.clone()
+                } else {
+                    n.title.clone()
+                },
+                secondary: n.url.clone(),
+                source_label: "History".to_string(),
+                hint_code: None,
+                payload: serde_json::json!({ "buffer_id": buffer_id.0, "node_id": n.id.0 }),
+            })
+            .collect();
+        let session = PromptSession::new(
+            if forwards_only {
+                PromptKind::HistoryForwardsQuery { buffer_id }
+            } else {
+                PromptKind::HistoryAllQuery { buffer_id }
+            },
+            if forwards_only {
+                "Forward History Branches"
+            } else {
+                "Buffer History"
+            },
+            "",
+            cands,
+            PromptActionKind::JumpToHistoryNode,
+            vec![],
+        );
+        self.install_prompt(window_id, session);
+    }
+
+    async fn start_hint_prompt(
+        &mut self,
+        window_id: WindowId,
+        buffer_id: BufferId,
+        new_tab: bool,
+        copy_only: bool,
+    ) -> Result<()> {
+        let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime) else {
+            return Ok(());
+        };
+        let hints = self
+            .engine
+            .query_hints(buffer_id, rg, &self.config.hints.characters)
+            .await?;
+        if hints.is_empty() {
+            self.set_echo(window_id, "No visible links to hint");
+            return Ok(());
+        }
+        let cands: Vec<PromptCandidate> = hints
+            .into_iter()
+            .map(|h| PromptCandidate {
+                id: format!("hint_{}", h.hint_id),
+                primary: if h.text.is_empty() {
+                    format!("<{}>", h.tag)
+                } else {
+                    h.text
+                },
+                secondary: h.url.clone(),
+                source_label: "Hint".to_string(),
+                hint_code: Some(h.code),
+                payload: serde_json::json!({ "hint_id": h.hint_id, "url": h.url }),
+            })
+            .collect();
+        let default_action = if copy_only {
+            PromptActionKind::CopyUrl
+        } else {
+            PromptActionKind::ClickHint { new_tab }
+        };
+        let mut session = PromptSession::new(
+            PromptKind::FollowHint {
+                buffer_id,
+                new_tab,
+                copy_only,
+            },
+            if copy_only {
+                "Copy Hint URL"
+            } else if new_tab {
+                "Follow Hint (New Buffer)"
+            } else {
+                "Follow Hint"
+            },
+            "",
+            cands,
+            default_action,
+            vec![
+                PromptActionEntry {
+                    kind: PromptActionKind::ClickHint { new_tab: true },
+                    label: "Open in Background Buffer(s)".to_string(),
+                },
+                PromptActionEntry {
+                    kind: PromptActionKind::OpenInSplit,
+                    label: "Open in Split Pane".to_string(),
+                },
+                PromptActionEntry {
+                    kind: PromptActionKind::CopyUrl,
+                    label: "Copy URL(s)".to_string(),
+                },
+            ],
+        );
+        session.auto_follow_hints = self.config.hints.auto_follow;
+        self.install_prompt(window_id, session);
+        Ok(())
+    }
+
+    fn copy_text_effect(
+        &mut self,
+        window_id: WindowId,
+        text: String,
+        effects: &mut Vec<AppEffect>,
+    ) {
+        self.clipboard_fallback = text.clone();
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(text.clone());
+        }
+        self.set_echo(window_id, format!("Copied: {}", text.lines().next().unwrap_or("")));
+        effects.push(AppEffect::ClipboardCopy {
+            window_id,
+            text,
+            osc52: self.config.clipboard.osc52,
+        });
+    }
+
+    fn read_clipboard(&self) -> String {
+        if let Ok(mut cb) = arboard::Clipboard::new()
+            && let Ok(text) = cb.get_text()
+        {
+            return text;
+        }
+        self.clipboard_fallback.clone()
+    }
+}
+
+fn list_home_files_candidates() -> Vec<PromptCandidate> {
+    let mut out = Vec::new();
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return out;
+    };
+    for dir in [home.join("Desktop"), home.join("Downloads"), home] {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.filter_map(Result::ok).take(40) {
+                let p = entry.path();
+                if p.is_file() {
+                    let name = p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    let full = p.to_string_lossy().to_string();
+                    out.push(PromptCandidate {
+                        id: full.clone(),
+                        primary: name,
+                        secondary: full.clone(),
+                        source_label: "File".to_string(),
+                        hint_code: None,
+                        payload: serde_json::json!({ "path": full }),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn urlencoding_minimal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}

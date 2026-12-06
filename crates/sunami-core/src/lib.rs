@@ -1,12 +1,17 @@
+pub mod app;
 pub mod buffer;
 pub mod command;
+pub mod config;
 pub mod engine;
 pub mod fuzzy;
 pub mod history;
+pub mod internal_buffers;
 pub mod keymap;
 pub mod modes;
 pub mod pane;
 pub mod prompt;
+pub mod session;
+pub mod storage;
 
 #[cfg(test)]
 mod tests {
@@ -386,5 +391,163 @@ mod tests {
         let (en_loc, dis_loc) = matcher.evaluate("http://localhost:3000/app", &defaults);
         assert!(en_loc.is_empty());
         assert_eq!(dis_loc, vec!["blocker-mode"]);
+    }
+
+    #[tokio::test]
+    async fn browser_app_session_privacy_recovery_and_idle_sleep() {
+        use std::sync::Arc;
+        use sunami_proto::{EngineEvent, HintItem, PixelRect, SleepReadiness};
+        use tempfile::tempdir;
+
+        use crate::app::BrowserApp;
+        use crate::engine::{MockCall, MockEngineAdapter};
+        use crate::session::SessionStore;
+        use crate::storage::SqliteStore;
+
+        let tmp = tempdir().unwrap();
+        let cfg_dir = tmp.path().join("config");
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let mock = Arc::new(MockEngineAdapter::new());
+        let sqlite = SqliteStore::open(&data_dir.join("sunami.db")).unwrap();
+        let mut app = BrowserApp::new(mock.clone(), cfg_dir.clone(), data_dir.clone(), sqlite).unwrap();
+
+        // Attach window with one normal profile URL.
+        let (wid, snap) = app
+            .attach_window(
+                100,
+                40,
+                10,
+                20,
+                2.0,
+                vec!["https://example.org".to_string()],
+                StorageContext::Profile {
+                    name: "default".to_string(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap.panes.len(), 1);
+        let b1 = BufferId(1);
+        let rg1 = app.buffers[&b1].active_runtime.unwrap();
+
+        // Simulate navigation commit + title update.
+        app.handle_engine_event(EngineEvent::NavigationCommitted {
+            buffer_id: b1,
+            runtime_gen: rg1,
+            url: "https://example.org/docs".to_string(),
+            is_in_page: false,
+        })
+        .await
+        .unwrap();
+        app.handle_engine_event(EngineEvent::TitleUpdated {
+            buffer_id: b1,
+            runtime_gen: rg1,
+            title: "Example Docs".to_string(),
+        })
+        .await
+        .unwrap();
+
+        // Open an ephemeral private buffer and navigate inside it.
+        let (_, _) = app
+            .open_urls(
+                vec!["https://secret.example".to_string()],
+                StorageContext::Private {
+                    id: "p1".to_string(),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let b2 = BufferId(2);
+        let rg2 = app.buffers[&b2].active_runtime.unwrap();
+        app.handle_engine_event(EngineEvent::NavigationCommitted {
+            buffer_id: b2,
+            runtime_gen: rg2,
+            url: "https://secret.example/token".to_string(),
+            is_in_page: false,
+        })
+        .await
+        .unwrap();
+
+        // Verify SQLite never recorded private visit, while normal visit was saved.
+        let visits = app.sqlite.recent_visits("default", 50).unwrap();
+        assert!(visits.iter().any(|v| v.url == "https://example.org/docs"));
+        assert!(!visits.iter().any(|v| v.url.contains("secret.example")));
+
+        // Verify atomic session snapshot excludes private buffer.
+        app.save_session_now().unwrap();
+        let store = SessionStore::new(&data_dir);
+        let (loaded_snap, warnings) = store.load();
+        assert!(warnings.is_empty());
+        let loaded = loaded_snap.unwrap();
+        assert_eq!(loaded.buffers.len(), 1);
+        assert_eq!(loaded.buffers[0].id, b1);
+
+        // Hybrid hint test: populate mock hints and run follow-hint -> auto-follow.
+        mock.set_hints(
+            b2,
+            vec![HintItem {
+                hint_id: 77,
+                code: "a".to_string(),
+                text: "Download".to_string(),
+                url: "https://secret.example/file".to_string(),
+                tag: "a".to_string(),
+                rect: PixelRect::default(),
+            }],
+        );
+        app.run_named_command(Some(wid), None, "follow-hint", &[])
+            .await
+            .unwrap();
+        assert!(app.windows[&wid].prompt.is_some());
+        app.handle_text_input(wid, "a".to_string()).await.unwrap();
+        assert!(app.windows[&wid].prompt.is_none());
+        assert!(mock.calls().iter().any(|c| matches!(
+            c,
+            MockCall::ClickHint {
+                buffer_id,
+                hint_id: 77,
+                ..
+            } if *buffer_id == b2
+        )));
+
+        // Idle sleep protects dirty/audible tabs while sleeping clean background tabs.
+        app.buffers.get_mut(&b1).unwrap().last_active_at = 1;
+        mock.set_sleep_readiness(
+            b1,
+            SleepReadiness {
+                safe_to_sleep: false,
+                audible: true,
+                media_capture: false,
+                dirty_form: false,
+            },
+        );
+        assert_eq!(app.run_idle_sleep_sweep(2000).await.unwrap(), 0);
+        mock.set_sleep_readiness(
+            b1,
+            SleepReadiness {
+                safe_to_sleep: true,
+                audible: false,
+                media_capture: false,
+                dirty_form: false,
+            },
+        );
+        assert_eq!(app.run_idle_sleep_sweep(2000).await.unwrap(), 1);
+        assert_eq!(app.buffers[&b1].lifecycle, BufferLifecycle::Suspended);
+
+        // Corrupt session set-aside + .bak recovery check.
+        std::fs::write(store.session_path(), "{corrupt json").unwrap();
+        let (recovered, rec_warnings) = store.load();
+        assert!(recovered.is_some());
+        assert!(!rec_warnings.is_empty());
+        let corrupt_files: Vec<_> = std::fs::read_dir(&data_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("session.corrupt."))
+            .collect();
+        assert_eq!(corrupt_files.len(), 1);
     }
 }
