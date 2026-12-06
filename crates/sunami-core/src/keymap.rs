@@ -31,9 +31,9 @@ impl From<Modifiers> for OrdModifiers {
 impl KeyStroke {
     pub fn from_event(ev: &KeyEvent) -> Self {
         let mut mods = OrdModifiers::from(ev.modifiers);
-        // Uppercase ASCII letters carry shift implicitly in Vi/Emacs key notation (`H`, `O`, `G`).
+        // Non-whitespace printable ASCII carries shift implicitly in Vi/Emacs notation (`H`, `G`, `?`, `:`, `+`).
         if let KeyCode::Char(c) = ev.code
-            && c.is_ascii_uppercase()
+            && c.is_ascii_graphic()
             && !mods.ctrl
             && !mods.alt
             && !mods.meta

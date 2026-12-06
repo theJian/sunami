@@ -1195,21 +1195,27 @@ impl<E: EngineAdapter> BrowserApp<E> {
             }
             "history-tree" => {
                 self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::HistoryTree));
+                self.reconcile_visibility_and_painting().await?;
             }
             "list-buffers" => {
                 self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Buffers));
+                self.reconcile_visibility_and_painting().await?;
             }
             "describe-bindings" => {
                 self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Bindings));
+                self.reconcile_visibility_and_painting().await?;
             }
             "describe-command" | "help" => {
                 self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Help));
+                self.reconcile_visibility_and_painting().await?;
             }
             "list-downloads" => {
                 self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Downloads));
+                self.reconcile_visibility_and_painting().await?;
             }
             "messages" => {
                 self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Messages));
+                self.reconcile_visibility_and_painting().await?;
             }
             "reload-current-buffer" | "reload-no-cache" => {
                 if let Some(bid) = target_buf_id {

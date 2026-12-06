@@ -569,4 +569,55 @@ mod tests {
         // Auto on Retina display when terminal (e.g. iTerm2 / point-unit TTY) reports CSS-point cells (8x17).
         assert_eq!(resolve_effective_dpr(0.0, 2.0, 8, 17), 1.0);
     }
+
+    #[test]
+    fn shifted_punctuation_and_letters_resolve_under_kitty_modifiers() {
+        use crate::keymap::{KeyStroke, KeymapManager, KeymapScheme, ResolveResult};
+        use sunami_proto::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+
+        let km = KeymapManager::new(KeymapScheme::Vi);
+        let shifted = |ch| {
+            KeyStroke::from_event(&KeyEvent {
+                code: KeyCode::Char(ch),
+                modifiers: Modifiers {
+                    shift: true,
+                    ..Modifiers::none()
+                },
+                kind: KeyEventKind::Press,
+                text: None,
+            })
+        };
+
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[shifted('?')]),
+            ResolveResult::Exact("find-prev".to_string())
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[shifted(':')]),
+            ResolveResult::Exact("execute-command".to_string())
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[shifted('+')]),
+            ResolveResult::Exact("zoom-in".to_string())
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[shifted('G')]),
+            ResolveResult::Exact("scroll-to-bottom".to_string())
+        );
+
+        let c_s_esc = KeyStroke::from_event(&KeyEvent {
+            code: KeyCode::Escape,
+            modifiers: Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::none()
+            },
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+        assert_eq!(
+            km.resolve(InputMode::Passthrough, false, &[c_s_esc]),
+            ResolveResult::Exact("vi-normal-mode".to_string())
+        );
+    }
 }
