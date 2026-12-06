@@ -245,34 +245,9 @@ async fn run_interactive_tui(
     })
     .await?;
 
-    // Dedicated blocking TTY input thread so kqueue/PTY quirks never stall keyboard events.
-    let tty_read_fd = guard.read_fd();
-    let (tty_tx, mut tty_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        loop {
-            let n = unsafe {
-                libc::read(
-                    tty_read_fd,
-                    buf.as_mut_ptr().cast::<libc::c_void>(),
-                    buf.len(),
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-            if n == 0 {
-                break;
-            }
-            if tty_tx.send(buf[..n as usize].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
+    // Dedicated polling TTY input thread using a self-pipe so exit never deadlocks
+    // XNU close(/dev/tty) against a concurrent blocking read(/dev/tty).
+    let (tty_reader, mut tty_rx) = spawn_tty_reader(guard.read_fd())?;
 
     let mut parser =
         InputParser::with_capabilities(caps.mouse_pixels, (metrics.cell_w, metrics.cell_h));
@@ -389,8 +364,130 @@ async fn run_interactive_tui(
         }
     }
 
+    drop(tty_reader);
     drop(guard);
     Ok(())
+}
+
+/// Stops the `/dev/tty` reader thread via its self-pipe before `TerminalGuard` closes `/dev/tty`.
+struct TtyReaderGuard {
+    wake_write_fd: libc::c_int,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for TtyReaderGuard {
+    fn drop(&mut self) {
+        if self.wake_write_fd >= 0 {
+            let byte: u8 = 1;
+            let _ = unsafe {
+                libc::write(
+                    self.wake_write_fd,
+                    (&byte as *const u8).cast::<libc::c_void>(),
+                    1,
+                )
+            };
+            unsafe {
+                libc::close(self.wake_write_fd);
+            }
+            self.wake_write_fd = -1;
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_tty_reader(
+    tty_read_fd: libc::c_int,
+) -> Result<(TtyReaderGuard, mpsc::UnboundedReceiver<Vec<u8>>)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let wake_r = fds[0];
+    let wake_w = fds[1];
+    for fd in [wake_r, wake_w] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+    }
+
+    let (tty_tx, tty_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let handle = match std::thread::Builder::new()
+        .name("sunami-tty-reader".to_string())
+        .spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut pfds = [
+                libc::pollfd {
+                    fd: tty_read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_r,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            loop {
+                pfds[0].revents = 0;
+                pfds[1].revents = 0;
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if pfds[1].revents != 0 {
+                    break;
+                }
+                if (pfds[0].revents & libc::POLLIN) != 0 {
+                    let n = unsafe {
+                        libc::read(
+                            tty_read_fd,
+                            buf.as_mut_ptr().cast::<libc::c_void>(),
+                            buf.len(),
+                        )
+                    };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    if n == 0 || tty_tx.send(buf[..n as usize].to_vec()).is_err() {
+                        break;
+                    }
+                } else if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                {
+                    break;
+                }
+            }
+            unsafe {
+                libc::close(wake_r);
+            }
+        }) {
+        Ok(h) => h,
+        Err(err) => {
+            unsafe {
+                libc::close(wake_r);
+                libc::close(wake_w);
+            }
+            return Err(err.into());
+        }
+    };
+
+    Ok((
+        TtyReaderGuard {
+            wake_write_fd: wake_w,
+            handle: Some(handle),
+        },
+        tty_rx,
+    ))
 }
 
 async fn ack_consumed_frames(conn: &mut DaemonRpcConn, renderer: &mut TuiRenderer) -> Result<()> {
