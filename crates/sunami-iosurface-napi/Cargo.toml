@@ -1,0 +1,10 @@
+[package]
+name = "sunami-iosurface-napi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+libc.workspace = true

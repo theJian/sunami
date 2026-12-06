@@ -1,0 +1,7 @@
+/docs/
+/target/
+engine/node_modules/
+engine/dist/
+engine/native/*.node
+*.log
+.DS_Store
