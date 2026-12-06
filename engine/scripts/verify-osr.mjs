@@ -1,0 +1,448 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as http from "node:http";
+import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as readline from "node:readline";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const engineDir = path.resolve(import.meta.dirname, "..");
+const addon = require(path.join(engineDir, "native/iosurface_shm.node"));
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const addr = s.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      s.close(() => resolve(port));
+    });
+    s.on("error", reject);
+  });
+}
+
+function startTestHttpServer() {
+  const seenRequests = [];
+  const server = http.createServer((req, res) => {
+    seenRequests.push(req.url);
+    if (req.url === "/blocked-ad.js") {
+      res.writeHead(200, { "content-type": "application/javascript" });
+      res.end("window.__AD_LOADED = true;");
+      return;
+    }
+    if (req.url === "/plain") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<!doctype html><html><body style='margin:0;background:#22aa44'><h1>CPU Fallback</h1></body></html>");
+      return;
+    }
+    if (req.url === "/noscript") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<!doctype html><html><body><script>window.__NS_RAN = true;</script><p>NoScript</p></body></html>");
+      return;
+    }
+    if (req.url === "/proxied") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<!doctype html><html><body style='background:#112233'><h1>Proxied OK</h1></body></html>");
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end(`<!doctype html>
+<html>
+<head><title>Sunami OSR Test</title></head>
+<body style="margin:0;background:rgb(255, 64, 32);">
+  <a href="/proxied">Next Page</a>
+  <input id="box" type="text" />
+  <input id="up" type="file" />
+  <script src="/blocked-ad.js"></script>
+</body>
+</html>`);
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port, seenRequests });
+    });
+  });
+}
+
+function startMockSocks5Server() {
+  const connectedTargets = [];
+  const server = net.createServer((client) => {
+    let stage = 0;
+    let buf = Buffer.alloc(0);
+    client.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === 0) {
+        if (buf.length < 2) return;
+        const nmethods = buf[1];
+        if (buf.length < 2 + nmethods) return;
+        buf = buf.subarray(2 + nmethods);
+        stage = 1;
+        client.write(Buffer.from([0x05, 0x00]));
+      }
+      if (stage === 1 && buf.length >= 4) {
+        const atyp = buf[3];
+        let host = "";
+        let offset = 4;
+        if (atyp === 1) {
+          if (buf.length < offset + 6) return;
+          host = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+          offset += 4;
+        } else if (atyp === 3) {
+          const len = buf[4];
+          if (buf.length < 5 + len + 2) return;
+          host = buf.subarray(5, 5 + len).toString("utf8");
+          offset = 5 + len;
+        } else if (atyp === 4) {
+          if (buf.length < offset + 18) return;
+          host = "::1";
+          offset += 16;
+        }
+        const port = buf.readUInt16BE(offset);
+        const rest = buf.subarray(offset + 2);
+        stage = 2;
+        connectedTargets.push(`${host}:${port}`);
+
+        const upstream = net.connect(port, host, () => {
+          client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          if (rest.length > 0) upstream.write(rest);
+          client.pipe(upstream);
+          upstream.pipe(client);
+        });
+        upstream.on("error", () => client.destroy());
+      }
+    });
+    client.on("error", () => {});
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port, connectedTargets });
+    });
+  });
+}
+
+async function main() {
+  const { server: httpSrv, port: httpPort, seenRequests } = await startTestHttpServer();
+  const { server: socksSrv, port: socksPort, connectedTargets } = await startMockSocks5Server();
+  const debugPort = await findFreePort();
+  const tempUpload = path.join(os.tmpdir(), `sunami-upload-${process.pid}.txt`);
+  fs.writeFileSync(tempUpload, "sunami upload payload");
+
+  const electronBin = path.join(
+    engineDir,
+    "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
+  );
+  const worker = spawn(
+    electronBin,
+    [
+      path.join(engineDir, "dist/main.js"),
+      `--remote-debugging-port=${debugPort}`,
+      "--remote-debugging-address=127.0.0.1",
+    ],
+    {
+      cwd: engineDir,
+      stdio: ["pipe", "pipe", "pipe"],
+    }
+  );
+
+  const events = [];
+  const waiters = [];
+  const rl = readline.createInterface({ input: worker.stdout });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    const ev = JSON.parse(line);
+    events.push(ev);
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      const w = waiters[i];
+      if (w.pred(ev)) {
+        waiters.splice(i, 1);
+        clearTimeout(w.timer);
+        w.resolve(ev);
+      }
+    }
+  });
+
+  let stderrBuf = "";
+  worker.stderr.on("data", (d) => {
+    stderrBuf += d.toString();
+  });
+
+  const waitFor = (pred, label, timeoutMs = 10000) => {
+    const existing = events.find(pred);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const recent = events.filter((e) => e.type !== "frame_ready").slice(-15);
+        reject(new Error(`Timed out waiting for ${label}. recent=${JSON.stringify(recent)} stderr=${stderrBuf}`));
+      }, timeoutMs);
+      waiters.push({ pred, resolve, timer });
+    });
+  };
+
+  let reqId = 1;
+  const send = (obj) => {
+    worker.stdin.write(`${JSON.stringify(obj)}\n`);
+  };
+  const rpc = async (obj, label) => {
+    const id = reqId++;
+    send({ ...obj, req_id: id });
+    const res = await waitFor(
+      (e) => e.type === "command_response" && e.req_id === id,
+      label
+    );
+    assert.equal(res.ok, true, `${label} failed: ${res.error}`);
+    return res.payload;
+  };
+
+  try {
+    const ready = await waitFor((e) => e.type === "engine_ready", "engine_ready");
+    assert.equal(ready.debug_port, debugPort);
+    console.log(`[1/6] engine_ready pid=${ready.pid} debug_port=${ready.debug_port}`);
+
+    // Blocker rules before loading main page.
+    send({ type: "update_blocker_rules", rules: ["blocked-ad.js"] });
+
+    // Gate 1a: Create GPU OSR (IOSurface) runtime.
+    await rpc(
+      {
+        type: "create_runtime",
+        buffer_id: 1,
+        runtime_gen: 1,
+        partition: "persist:test_main",
+        url: `http://127.0.0.1:${httpPort}/`,
+        viewport: { width_px: 800, height_px: 600, dpr: 2.0 },
+        clean_user_agent: true,
+        gpu_osr: true,
+        max_fps: 60,
+        blocker_enabled: true,
+        no_script_enabled: false,
+      },
+      "create_runtime gpu"
+    );
+
+    // Wait for first frame and trigger 6 more paints to verify texture.release() never stalls.
+    const firstFrame = await waitFor(
+      (e) => e.type === "frame_ready" && e.buffer_id === 1,
+      "first GPU frame"
+    );
+    assert.ok(firstFrame.width_px > 0 && firstFrame.height_px > 0);
+    assert.equal(firstFrame.byte_len, firstFrame.width_px * firstFrame.height_px * 4);
+    addon.unlinkShm(firstFrame.shm_name);
+
+    for (let i = 0; i < 6; i++) {
+      await rpc(
+        {
+          type: "execute_script",
+          buffer_id: 1,
+          runtime_gen: 1,
+          js: `document.body.style.background = 'rgb(255, ${60 + i}, 32)';`,
+        },
+        `repaint ${i}`
+      );
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    const gpuFrames = events.filter((e) => e.type === "frame_ready" && e.buffer_id === 1);
+    for (const f of gpuFrames) addon.unlinkShm(f.shm_name);
+    assert.ok(gpuFrames.length >= 2, `expected multiple GPU frames, got ${gpuFrames.length}`);
+    console.log(`[1/6] GPU IOSurface OSR produced ${gpuFrames.length} frames cleanly`);
+
+    // Gate 1b: CPU NativeImage fallback.
+    await rpc(
+      {
+        type: "create_runtime",
+        buffer_id: 2,
+        runtime_gen: 1,
+        partition: "persist:test_cpu",
+        url: `http://127.0.0.1:${httpPort}/plain`,
+        viewport: { width_px: 640, height_px: 480, dpr: 1.0 },
+        clean_user_agent: true,
+        gpu_osr: false,
+        max_fps: 60,
+        blocker_enabled: false,
+        no_script_enabled: false,
+      },
+      "create_runtime cpu fallback"
+    );
+    const cpuFrame = await waitFor(
+      (e) => e.type === "frame_ready" && e.buffer_id === 2,
+      "CPU NativeImage frame"
+    );
+    assert.equal(cpuFrame.byte_len, cpuFrame.width_px * cpuFrame.height_px * 4);
+    addon.unlinkShm(cpuFrame.shm_name);
+    console.log("[2/6] NativeImage fallback frame verified");
+
+    // Gate 2: Clean Chromium UA + Gate 3: Blocker & No-Script.
+    const ua = await rpc(
+      {
+        type: "execute_script",
+        buffer_id: 1,
+        runtime_gen: 1,
+        js: "navigator.userAgent",
+      },
+      "read UA"
+    );
+    assert.ok(typeof ua === "string" && ua.includes("Chrome/") && !ua.includes("Electron/"), `bad UA: ${ua}`);
+    assert.ok(!seenRequests.includes("/blocked-ad.js"), "blocker failed to cancel /blocked-ad.js");
+
+    await rpc(
+      {
+        type: "create_runtime",
+        buffer_id: 3,
+        runtime_gen: 1,
+        partition: "persist:test_ns",
+        url: `http://127.0.0.1:${httpPort}/noscript`,
+        viewport: { width_px: 640, height_px: 480, dpr: 1.0 },
+        clean_user_agent: true,
+        gpu_osr: true,
+        max_fps: 60,
+        blocker_enabled: false,
+        no_script_enabled: true,
+      },
+      "create_runtime noscript"
+    );
+    await waitFor(
+      (e) => e.type === "load_state_changed" && e.buffer_id === 3 && !e.loading,
+      "noscript load finish"
+    );
+    const nsRan = await rpc(
+      {
+        type: "execute_script",
+        buffer_id: 3,
+        runtime_gen: 1,
+        js: "Boolean(window.__NS_RAN)",
+      },
+      "check noscript"
+    );
+    assert.equal(nsRan, false, "no-script-mode allowed inline script execution");
+    console.log("[3/6] Clean UA, blocker-mode, and no-script-mode CSP verified");
+
+    // Gate 4: Preload hints & editable focus.
+    const hintsRes = await rpc(
+      { type: "query_hints", buffer_id: 1, runtime_gen: 1, chars: "asdfjkl" },
+      "query_hints"
+    );
+    assert.ok(Array.isArray(hintsRes.hints) && hintsRes.hints.length >= 2);
+    const boxHint = hintsRes.hints.find((h) => h.tag === "input");
+    assert.ok(boxHint, "missing input hint");
+    send({ type: "click_hint", buffer_id: 1, runtime_gen: 1, hint_id: boxHint.hint_id, new_tab: false });
+    const editEv = await waitFor(
+      (e) => e.type === "editable_focus_changed" && e.buffer_id === 1 && e.is_editable,
+      "editable_focus_changed"
+    );
+    assert.equal(editEv.is_editable, true);
+    console.log(`[4/6] Preload hints (${hintsRes.hints.length}) and editable auto-insert focus verified`);
+
+    // Gate 5: CDP JS confirm() dialog + FileChooser + DevTools target coexistence.
+    const targetsRes = await rpc({ type: "list_devtools_targets" }, "list_devtools_targets");
+    assert.ok(Array.isArray(targetsRes.targets) && targetsRes.targets.length >= 1);
+    assert.ok(
+      targetsRes.targets.every((t) => !t.devtools_frontend_url?.includes("127.0.0.1https://")),
+      "malformed devtools_frontend_url"
+    );
+
+    const dlgRpcId = reqId++;
+    send({
+      type: "execute_script",
+      req_id: dlgRpcId,
+      buffer_id: 1,
+      runtime_gen: 1,
+      js: "confirm('Sunami?')",
+    });
+    const dlgEv = await waitFor(
+      (e) => e.type === "dialog_requested" && e.buffer_id === 1,
+      "dialog_requested"
+    );
+    assert.equal(dlgEv.kind, "confirm");
+    send({ type: "respond_dialog", req_id: dlgEv.req_id, accept: true, prompt_text: null });
+    const dlgReply = await waitFor(
+      (e) => e.type === "command_response" && e.req_id === dlgRpcId,
+      "confirm script result"
+    );
+    assert.equal(dlgReply.payload, true);
+
+    // File chooser upload via hint click on <input type="file">.
+    const fileHints = await rpc(
+      { type: "query_hints", buffer_id: 1, runtime_gen: 1, chars: "asdfjkl" },
+      "query_hints for file"
+    );
+    const fileHint = fileHints.hints.find((h) => h.tag === "input" && h.hint_id !== boxHint.hint_id) ?? fileHints.hints[2];
+    send({ type: "click_hint", buffer_id: 1, runtime_gen: 1, hint_id: fileHint.hint_id, new_tab: false });
+    const fcEv = await waitFor(
+      (e) => e.type === "file_chooser_requested" && e.buffer_id === 1,
+      "file_chooser_requested"
+    );
+    send({ type: "respond_file_chooser", req_id: fcEv.req_id, files: [tempUpload] });
+    await new Promise((r) => setTimeout(r, 100));
+    const uploadedName = await rpc(
+      {
+        type: "execute_script",
+        buffer_id: 1,
+        runtime_gen: 1,
+        js: "document.getElementById('up').files[0]?.name || ''",
+      },
+      "check uploaded filename"
+    );
+    assert.equal(uploadedName, path.basename(tempUpload));
+    console.log("[5/6] CDP JS confirm(), file chooser upload, and DevTools /json/list verified");
+
+    // Gate 6: SSH SOCKS5 proxy with <-loopback> reaching 127.0.0.1:<httpPort>.
+    const sshPartition = "ssh_test_host";
+    await rpc(
+      {
+        type: "set_partition_proxy",
+        partition: sshPartition,
+        config: {
+          mode: "fixed_servers",
+          proxy_rules: `socks5://127.0.0.1:${socksPort}`,
+          proxy_bypass_rules: "<-loopback>",
+        },
+      },
+      "set_partition_proxy"
+    );
+    await rpc(
+      {
+        type: "create_runtime",
+        buffer_id: 4,
+        runtime_gen: 1,
+        partition: sshPartition,
+        url: `http://127.0.0.1:${httpPort}/proxied`,
+        viewport: { width_px: 640, height_px: 480, dpr: 1.0 },
+        clean_user_agent: true,
+        gpu_osr: false,
+        max_fps: 60,
+        blocker_enabled: false,
+        no_script_enabled: false,
+      },
+      "create_runtime ssh proxied"
+    );
+    await waitFor(
+      (e) => e.type === "load_state_changed" && e.buffer_id === 4 && !e.loading,
+      "ssh proxied page load"
+    );
+    assert.ok(
+      connectedTargets.includes(`127.0.0.1:${httpPort}`),
+      `expected SOCKS5 proxy to receive 127.0.0.1:${httpPort}, got ${JSON.stringify(connectedTargets)}`
+    );
+    console.log("[6/6] SSH SOCKS5 proxy with <-loopback> verified");
+
+    send({ type: "shutdown" });
+    await new Promise((r) => setTimeout(r, 300));
+    console.log("ALL 6 ELECTRON OSR MILESTONE-0 GATES PASSED");
+  } finally {
+    worker.kill();
+    httpSrv.close();
+    socksSrv.close();
+    fs.rmSync(tempUpload, { force: true });
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
