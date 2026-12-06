@@ -236,7 +236,10 @@ export function emitEvent(event: EngineEvent): void {
   process.stdout.write(`${JSON.stringify(event)}\n`);
 }
 
-export function startRequestLoop(onRequest: (req: EngineRequest) => Promise<void> | void): void {
+export function startRequestLoop(
+  onRequest: (req: EngineRequest) => Promise<void> | void,
+  onClose?: () => void
+): void {
   const rl = readline.createInterface({
     input: process.stdin,
     crlfDelay: Infinity,
@@ -253,5 +256,9 @@ export function startRequestLoop(onRequest: (req: EngineRequest) => Promise<void
     } catch (err) {
       process.stderr.write(`[sunami-engine] invalid IPC JSON: ${String(err)}\n`);
     }
+  });
+
+  rl.on("close", () => {
+    onClose?.();
   });
 }

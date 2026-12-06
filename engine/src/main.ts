@@ -61,7 +61,20 @@ async function bootstrap(): Promise<void> {
   }
 
   const manager = new RuntimeManager(debugPort);
-  startRequestLoop((req) => manager.handleRequest(req));
+  let shuttingDown = false;
+  startRequestLoop(
+    (req) => {
+      if (req.type === "shutdown") {
+        shuttingDown = true;
+      }
+      return manager.handleRequest(req);
+    },
+    () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      void manager.handleRequest({ type: "shutdown" });
+    }
+  );
 
   const gpuOsr = !process.argv.includes("--disable-gpu-osr");
   emitEvent({
