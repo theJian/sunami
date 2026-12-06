@@ -224,7 +224,7 @@ pub enum KeyEventKind {
 }
 
 /// Normalized key identifier.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum KeyCode {
     Char(char),

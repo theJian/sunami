@@ -1,7 +1,12 @@
 pub mod buffer;
+pub mod command;
 pub mod engine;
+pub mod fuzzy;
 pub mod history;
+pub mod keymap;
+pub mod modes;
 pub mod pane;
+pub mod prompt;
 
 #[cfg(test)]
 mod tests {
@@ -130,5 +135,256 @@ mod tests {
 
         ownership.remove_pane(WindowId(1), PaneId(2));
         assert!(ownership.owner(BufferId(1)).is_none());
+    }
+
+    #[test]
+    fn fuzzy_ranks_10k_items_within_budget() {
+        let items: Vec<(String, String)> = (0..10_000)
+            .map(|i| {
+                (
+                    format!("Page Title Number {i}"),
+                    format!("https://example.org/docs/section-{}/item-{i}", i % 50),
+                )
+            })
+            .collect();
+
+        let start = std::time::Instant::now();
+        let mut hits = 0usize;
+        for (p, s) in &items {
+            if crate::fuzzy::fuzzy_score("docs item-42", p, s).is_some() {
+                hits += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        assert!(hits > 0);
+        // Debug builds still finish well inside comfortable interactive latency.
+        assert!(
+            elapsed.as_millis() < 200,
+            "fuzzy took {:?} in debug",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn prompt_hybrid_hints_auto_follow_and_fuzzy_multi_mark() {
+        use crate::prompt::{
+            PromptActionEntry, PromptActionKind, PromptCandidate, PromptKind, PromptOutcome,
+            PromptSession,
+        };
+        use sunami_proto::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+
+        let candidates = vec![
+            PromptCandidate {
+                id: "1".to_string(),
+                primary: "GitHub Repository".to_string(),
+                secondary: "https://github.com/atlas-engineer/nyxt".to_string(),
+                source_label: "Hint".to_string(),
+                hint_code: Some("a".to_string()),
+                payload: serde_json::json!({ "hint_id": 1 }),
+            },
+            PromptCandidate {
+                id: "2".to_string(),
+                primary: "Documentation Manual".to_string(),
+                secondary: "https://nyxt.atlas.engineer/documentation".to_string(),
+                source_label: "Hint".to_string(),
+                hint_code: Some("sd".to_string()),
+                payload: serde_json::json!({ "hint_id": 2 }),
+            },
+            PromptCandidate {
+                id: "3".to_string(),
+                primary: "Source Manual".to_string(),
+                secondary: "https://example.com/manual".to_string(),
+                source_label: "Hint".to_string(),
+                hint_code: Some("sf".to_string()),
+                payload: serde_json::json!({ "hint_id": 3 }),
+            },
+        ];
+
+        // Exact unique hint code triggers auto-follow immediately.
+        let mut session = PromptSession::new(
+            PromptKind::FollowHint {
+                buffer_id: BufferId(1),
+                new_tab: false,
+                copy_only: false,
+            },
+            "Follow Hint",
+            "",
+            candidates.clone(),
+            PromptActionKind::ClickHint { new_tab: false },
+            vec![PromptActionEntry {
+                kind: PromptActionKind::CopyUrl,
+                label: "Copy URL".to_string(),
+            }],
+        );
+        let outcome = session.insert_text("a");
+        match outcome {
+            PromptOutcome::Execute { targets, .. } => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].id, "1");
+            }
+            other => panic!("expected auto-follow execute, got {other:?}"),
+        }
+
+        // Fuzzy link-text search + Tab multi-marking + M-o alternate action.
+        let mut multi = PromptSession::new(
+            PromptKind::FollowHint {
+                buffer_id: BufferId(1),
+                new_tab: true,
+                copy_only: false,
+            },
+            "Follow Hint (New Buffer)",
+            "",
+            candidates,
+            PromptActionKind::ClickHint { new_tab: true },
+            vec![PromptActionEntry {
+                kind: PromptActionKind::CopyUrl,
+                label: "Copy URL".to_string(),
+            }],
+        );
+        multi.auto_follow_hints = false;
+        let _ = multi.insert_text("Manual");
+        let mut matched = multi.matching_hint_ids();
+        matched.sort();
+        assert_eq!(matched, vec![2, 3]);
+
+        // Mark both filtered candidates with Tab.
+        let tab = KeyEvent {
+            code: KeyCode::Tab,
+            modifiers: Modifiers::none(),
+            kind: KeyEventKind::Press,
+            text: None,
+        };
+        multi.handle_key(&tab);
+        multi.handle_key(&tab);
+        assert_eq!(multi.marked_ids.len(), 2);
+
+        // Open M-o alternate action picker and select Copy URL.
+        let alt_o = KeyEvent {
+            code: KeyCode::Char('o'),
+            modifiers: Modifiers {
+                shift: false,
+                ctrl: false,
+                alt: true,
+                meta: false,
+            },
+            kind: KeyEventKind::Press,
+            text: None,
+        };
+        multi.handle_key(&alt_o);
+        assert!(multi.alt_actions_active);
+
+        let enter = KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: Modifiers::none(),
+            kind: KeyEventKind::Press,
+            text: None,
+        };
+        match multi.handle_key(&enter) {
+            PromptOutcome::Execute {
+                action, targets, ..
+            } => {
+                assert_eq!(action, PromptActionKind::CopyUrl);
+                assert_eq!(targets.len(), 2);
+            }
+            other => panic!("expected alt-action execute, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keymap_precedence_and_auto_mode_rules() {
+        use crate::keymap::{KeyStroke, KeymapManager, KeymapScheme, ResolveResult};
+        use crate::modes::{AutoModeMatcher, CompiledAutoModeRule};
+        use sunami_proto::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+
+        let mut km = KeymapManager::new(KeymapScheme::Vi);
+        let c_w = KeyStroke::from_event(&KeyEvent {
+            code: KeyCode::Char('w'),
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::none()
+            },
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+        let v = KeyStroke::from_event(&KeyEvent {
+            code: KeyCode::Char('v'),
+            modifiers: Modifiers::none(),
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[c_w.clone()]),
+            ResolveResult::Prefix
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[c_w, v]),
+            ResolveResult::Exact("split-vertical".to_string())
+        );
+
+        // Insert mode ignores Normal bindings except Esc.
+        let j = KeyStroke::from_event(&KeyEvent {
+            code: KeyCode::Char('j'),
+            modifiers: Modifiers::none(),
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+        assert_eq!(
+            km.resolve(InputMode::Insert, false, &[j.clone()]),
+            ResolveResult::Unbound
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, true, &[j]),
+            ResolveResult::Exact("internal-next-line".to_string())
+        );
+
+        // Emacs scheme binds C-x 3 -> split-vertical.
+        km.scheme = KeymapScheme::Emacs;
+        let c_x = KeyStroke::from_event(&KeyEvent {
+            code: KeyCode::Char('x'),
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::none()
+            },
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+        let three = KeyStroke::from_event(&KeyEvent {
+            code: KeyCode::Char('3'),
+            modifiers: Modifiers::none(),
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[c_x, three]),
+            ResolveResult::Exact("split-vertical".to_string())
+        );
+
+        // AutoModeMatcher tests.
+        let rules = vec![
+            CompiledAutoModeRule::compile(
+                "*://news.ycombinator.com/*",
+                false,
+                vec!["dark-mode".to_string()],
+                vec![],
+            )
+            .unwrap(),
+            CompiledAutoModeRule::compile(
+                "*://localhost:*/*",
+                false,
+                vec![],
+                vec!["blocker-mode".to_string()],
+            )
+            .unwrap(),
+        ];
+        let matcher = AutoModeMatcher::new(rules);
+        let defaults = vec!["blocker-mode".to_string()];
+
+        let (en_hn, dis_hn) = matcher.evaluate("https://news.ycombinator.com/news", &defaults);
+        assert_eq!(en_hn, vec!["blocker-mode", "dark-mode"]);
+        assert!(dis_hn.is_empty());
+
+        let (en_loc, dis_loc) = matcher.evaluate("http://localhost:3000/app", &defaults);
+        assert!(en_loc.is_empty());
+        assert_eq!(dis_loc, vec!["blocker-mode"]);
     }
 }
