@@ -76,6 +76,31 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+
+        // Coalesced printable ASCII reads emit individual Key events rather than one Text chunk.
+        let chord = parser.feed(b"gt");
+        assert_eq!(chord.len(), 2);
+        match (&chord[0], &chord[1]) {
+            (ParsedTerminalInput::Key(k1), ParsedTerminalInput::Key(k2)) => {
+                assert_eq!(k1.code, KeyCode::Char('g'));
+                assert!(!k1.modifiers.shift);
+                assert_eq!(k2.code, KeyCode::Char('t'));
+                assert!(!k2.modifiers.shift);
+            }
+            other => panic!("unexpected chord events: {other:?}"),
+        }
+
+        // Non-ASCII UTF-8 followed by printable ASCII emits Text then Key.
+        let mixed = parser.feed("你好a".as_bytes());
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed[0], ParsedTerminalInput::Text("你好".to_string()));
+        match &mixed[1] {
+            ParsedTerminalInput::Key(k) => {
+                assert_eq!(k.code, KeyCode::Char('a'));
+                assert!(!k.modifiers.shift);
+            }
+            other => panic!("unexpected mixed tail event: {other:?}"),
+        }
     }
 
     #[test]

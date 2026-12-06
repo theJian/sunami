@@ -176,12 +176,30 @@ impl InputParser {
                 if let Some(ev) = parse_control_byte(b) {
                     events.push(ParsedTerminalInput::Key(ev));
                 }
+            } else if self.buf[0] < 0x80 {
+                // Emit each printable ASCII byte as an individual Key event so
+                // coalesced reads (e.g. "gt", "ZQ") drive multi-key chords.
+                let c = self.buf.remove(0) as char;
+                let code = if c == ' ' {
+                    KeyCode::Space
+                } else {
+                    KeyCode::Char(c)
+                };
+                events.push(ParsedTerminalInput::Key(KeyEvent {
+                    code,
+                    modifiers: Modifiers {
+                        shift: c.is_ascii_uppercase(),
+                        ..Modifiers::none()
+                    },
+                    kind: KeyEventKind::Press,
+                    text: Some(c.to_string()),
+                }));
             } else {
-                // Consume contiguous UTF-8 text chunk up to next ESC or control byte.
+                // Consume contiguous non-ASCII UTF-8 text chunk (e.g. IME input).
                 let end = self
                     .buf
                     .iter()
-                    .position(|&b| b == 0x1b || b < 0x20 || b == 0x7f)
+                    .position(|&b| b < 0x80)
                     .unwrap_or(self.buf.len());
                 let valid_len = utf8_complete_prefix_len(&self.buf[..end]);
                 if valid_len == 0 {
@@ -189,28 +207,7 @@ impl InputParser {
                 }
                 let text = String::from_utf8_lossy(&self.buf[..valid_len]).to_string();
                 self.buf.drain(..valid_len);
-
-                let mut chars = text.chars();
-                if let (Some(c), None) = (chars.next(), chars.next())
-                    && c.is_ascii()
-                {
-                    let code = if c == ' ' {
-                        KeyCode::Space
-                    } else {
-                        KeyCode::Char(c)
-                    };
-                    events.push(ParsedTerminalInput::Key(KeyEvent {
-                        code,
-                        modifiers: Modifiers {
-                            shift: c.is_ascii_uppercase(),
-                            ..Modifiers::none()
-                        },
-                        kind: KeyEventKind::Press,
-                        text: Some(text),
-                    }));
-                } else {
-                    events.push(ParsedTerminalInput::Text(text));
-                }
+                events.push(ParsedTerminalInput::Text(text));
             }
         }
 
