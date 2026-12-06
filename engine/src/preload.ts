@@ -1,0 +1,299 @@
+import { ipcRenderer } from "electron";
+
+interface HintRecord {
+  hint_id: number;
+  code: string;
+  text: string;
+  url: string;
+  tag: string;
+  rect: { x: number; y: number; width: number; height: number };
+}
+
+let hintOverlayHost: HTMLElement | null = null;
+const hintElements = new Map<number, HTMLElement>();
+const hintBadges = new Map<number, HTMLElement>();
+let dirtyForm = false;
+let lastEditableState: boolean | null = null;
+
+function isEditableNode(el: EventTarget | null): { editable: boolean; tag: string } {
+  if (!(el instanceof HTMLElement)) {
+    return { editable: false, tag: "" };
+  }
+  const tag = el.tagName.toLowerCase();
+  if (el.isContentEditable) {
+    return { editable: true, tag };
+  }
+  if (tag === "textarea" || tag === "select") {
+    return { editable: true, tag };
+  }
+  if (tag === "input") {
+    const inputType = ((el as HTMLInputElement).type || "text").toLowerCase();
+    const nonText = new Set(["button", "checkbox", "radio", "submit", "reset", "file", "image"]);
+    return { editable: !nonText.has(inputType), tag };
+  }
+  if (el.getAttribute("role") === "textbox") {
+    return { editable: true, tag };
+  }
+  return { editable: false, tag };
+}
+
+function reportEditableFromPath(ev: Event): void {
+  const path = ev.composedPath?.() ?? [];
+  let state = { editable: false, tag: "" };
+  for (const node of path) {
+    const check = isEditableNode(node);
+    if (check.editable) {
+      state = check;
+      break;
+    }
+  }
+  if (lastEditableState !== state.editable) {
+    lastEditableState = state.editable;
+    ipcRenderer.send("sunami:editable-focus", {
+      isEditable: state.editable,
+      tag: state.tag,
+    });
+  }
+}
+
+window.addEventListener("focusin", reportEditableFromPath, true);
+window.addEventListener(
+  "focusout",
+  () => {
+    setTimeout(() => {
+      const active = document.activeElement;
+      const check = isEditableNode(active);
+      if (lastEditableState !== check.editable) {
+        lastEditableState = check.editable;
+        ipcRenderer.send("sunami:editable-focus", {
+          isEditable: check.editable,
+          tag: check.tag,
+        });
+      }
+    }, 0);
+  },
+  true
+);
+
+window.addEventListener(
+  "input",
+  (ev) => {
+    const target = ev.target;
+    if (isEditableNode(target).editable) {
+      dirtyForm = true;
+    }
+  },
+  true
+);
+
+function generateCodes(count: number, chars: string): string[] {
+  const alphabet = chars.length >= 2 ? chars : "asdfjklgh";
+  if (count === 0) return [];
+  const base = alphabet.length;
+  let len = 1;
+  while (Math.pow(base, len) < count) {
+    len += 1;
+  }
+  const codes: string[] = [];
+  for (let i = 0; i < count; i++) {
+    let n = i;
+    let code = "";
+    for (let d = 0; d < len; d++) {
+      code = alphabet[n % base] + code;
+      n = Math.floor(n / base);
+    }
+    codes.push(code);
+  }
+  return codes;
+}
+
+function collectInteractiveElements(root: Document | ShadowRoot, out: HTMLElement[]): void {
+  const selector = [
+    "a[href]",
+    "button",
+    "input",
+    "select",
+    "textarea",
+    "[role='button']",
+    "[role='link']",
+    "[tabindex]",
+    "[onclick]",
+  ].join(",");
+
+  const nodes = root.querySelectorAll<HTMLElement>(selector);
+  for (const el of nodes) {
+    out.push(el);
+  }
+
+  const all = root.querySelectorAll<HTMLElement>("*");
+  for (const el of all) {
+    if (el.shadowRoot && el.id !== "sunami-hint-host") {
+      collectInteractiveElements(el.shadowRoot, out);
+    }
+  }
+}
+
+function clearHints(): void {
+  hintElements.clear();
+  hintBadges.clear();
+  if (hintOverlayHost) {
+    hintOverlayHost.remove();
+    hintOverlayHost = null;
+  }
+}
+
+function queryHints(chars: string): HintRecord[] {
+  clearHints();
+  const candidates: HTMLElement[] = [];
+  collectInteractiveElements(document, candidates);
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const visible: { el: HTMLElement; rect: DOMRect }[] = [];
+  const seen = new Set<HTMLElement>();
+
+  for (const el of candidates) {
+    if (seen.has(el)) continue;
+    seen.add(el);
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+      continue;
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) continue;
+    if (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw) continue;
+    visible.push({ el, rect: r });
+  }
+
+  const codes = generateCodes(visible.length, chars);
+  const host = document.createElement("div");
+  host.id = "sunami-hint-host";
+  host.style.cssText =
+    "position:fixed;inset:0;pointer-events:none;z-index:2147483647;margin:0;padding:0;";
+  const shadow = host.attachShadow({ mode: "open" });
+  const container = document.createElement("div");
+  shadow.appendChild(container);
+  document.documentElement.appendChild(host);
+  hintOverlayHost = host;
+
+  const records: HintRecord[] = [];
+  visible.forEach(({ el, rect }, idx) => {
+    const hintId = idx + 1;
+    const code = codes[idx];
+    hintElements.set(hintId, el);
+
+    const badge = document.createElement("span");
+    badge.textContent = code.toUpperCase();
+    badge.style.cssText = [
+      "position:fixed",
+      `left:${Math.max(0, Math.round(rect.left))}px`,
+      `top:${Math.max(0, Math.round(rect.top))}px`,
+      "background:#ffcb47",
+      "color:#111111",
+      "border:1px solid #111111",
+      "border-radius:2px",
+      "padding:0 3px",
+      "font:bold 11px/14px monospace",
+      "box-shadow:0 1px 2px rgba(0,0,0,0.45)",
+      "pointer-events:none",
+    ].join(";");
+    container.appendChild(badge);
+    hintBadges.set(hintId, badge);
+
+    const text = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("title") || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 140);
+    const url = (el as HTMLAnchorElement).href || el.getAttribute("href") || "";
+    records.push({
+      hint_id: hintId,
+      code,
+      text,
+      url,
+      tag: el.tagName.toLowerCase(),
+      rect: {
+        x: Math.max(0, Math.round(rect.left)),
+        y: Math.max(0, Math.round(rect.top)),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+    });
+  });
+
+  return records;
+}
+
+ipcRenderer.on("sunami:query-hints", (_ev, msg: { reqId: number; chars: string }) => {
+  const hints = queryHints(msg.chars);
+  ipcRenderer.send("sunami:reply", { reqId: msg.reqId, ok: true, payload: { hints } });
+});
+
+ipcRenderer.on("sunami:filter-hints", (_ev, msg: { matchingIds: number[] }) => {
+  const keep = new Set(msg.matchingIds);
+  for (const [id, badge] of hintBadges.entries()) {
+    badge.style.opacity = keep.has(id) ? "1" : "0.18";
+  }
+});
+
+ipcRenderer.on("sunami:clear-hints", () => {
+  clearHints();
+});
+
+ipcRenderer.on("sunami:click-hint", (_ev, msg: { hintId: number; newTab: boolean }) => {
+  const el = hintElements.get(msg.hintId);
+  clearHints();
+  if (!el) return;
+  const href = (el as HTMLAnchorElement).href;
+  if (msg.newTab && href) {
+    ipcRenderer.send("sunami:open-new-tab", { url: href });
+    return;
+  }
+  el.focus({ preventScroll: true });
+  el.click();
+});
+
+ipcRenderer.on("sunami:query-headings", (_ev, msg: { reqId: number }) => {
+  const headings = Array.from(document.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6")).map(
+    (el) => {
+      const rect = el.getBoundingClientRect();
+      return {
+        level: Number(el.tagName.slice(1)) || 1,
+        text: (el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 140),
+        id: el.id || "",
+        y_px: Math.max(0, rect.top + window.scrollY),
+      };
+    }
+  );
+  ipcRenderer.send("sunami:reply", { reqId: msg.reqId, ok: true, payload: { headings } });
+});
+
+ipcRenderer.on("sunami:extract-reader", (_ev, msg: { reqId: number }) => {
+  const title = document.title || "";
+  const authorMeta = document.querySelector("meta[name='author']")?.getAttribute("content") || "";
+  const root =
+    document.querySelector("article") ||
+    document.querySelector("main") ||
+    document.querySelector("[role='main']") ||
+    document.body;
+  const clone = root.cloneNode(true) as HTMLElement;
+  for (const bad of clone.querySelectorAll("script,style,nav,aside,footer,iframe,noscript")) {
+    bad.remove();
+  }
+  ipcRenderer.send("sunami:reply", {
+    reqId: msg.reqId,
+    ok: true,
+    payload: {
+      title,
+      byline: authorMeta,
+      html: clone.innerHTML,
+    },
+  });
+});
+
+ipcRenderer.on("sunami:query-dirty-form", (_ev, msg: { reqId: number }) => {
+  ipcRenderer.send("sunami:reply", {
+    reqId: msg.reqId,
+    ok: true,
+    payload: { dirtyForm },
+  });
+});

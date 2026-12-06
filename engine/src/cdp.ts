@@ -1,0 +1,264 @@
+export interface DevToolsTargetInfo {
+  id: string;
+  title: string;
+  url: string;
+  type: string;
+  webSocketDebuggerUrl?: string;
+  devtoolsFrontendUrl?: string;
+}
+
+interface PendingRpc {
+  resolve: (val: unknown) => void;
+  reject: (err: Error) => void;
+}
+
+interface AttachedTargetSession {
+  targetId: string;
+  sessionId: string;
+  bufferId: number;
+  runtimeGen: number;
+}
+
+export interface CdpDialogEvent {
+  reqId: number;
+  bufferId: number;
+  runtimeGen: number;
+  kind: "alert" | "confirm" | "prompt" | "before_unload";
+  message: string;
+  defaultText: string | null;
+}
+
+export interface CdpFileChooserEvent {
+  reqId: number;
+  bufferId: number;
+  runtimeGen: number;
+  multiple: boolean;
+}
+
+/**
+ * Browser-level loopback CDP client allowing FileChooser and JS Dialog interception
+ * without locking Electron's single-client `webContents.debugger` API (preserving
+ * concurrent in-pane DevTools inspection).
+ */
+export class CdpBridge {
+  private ws: WebSocket | null = null;
+  private rpcId = 1;
+  private pending = new Map<number, PendingRpc>();
+  private targetsBySession = new Map<string, AttachedTargetSession>();
+  private sessionByBuffer = new Map<number, string>();
+  private openDialogSessions = new Map<number, string>(); // reqId -> sessionId
+  private openFileChoosers = new Map<
+    number,
+    { sessionId: string; backendNodeId?: number }
+  >();
+  private nextReqId = 100_000;
+
+  constructor(
+    private readonly debugPort: number,
+    private readonly onDialog: (evt: CdpDialogEvent) => void,
+    private readonly onFileChooser: (evt: CdpFileChooserEvent) => void
+  ) {}
+
+  async connect(): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    const res = await fetch(`http://127.0.0.1:${this.debugPort}/json/version`);
+    const info = (await res.json()) as { webSocketDebuggerUrl?: string };
+    if (!info.webSocketDebuggerUrl) {
+      throw new Error("missing webSocketDebuggerUrl in /json/version");
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(info.webSocketDebuggerUrl!);
+      ws.addEventListener("open", () => {
+        this.ws = ws;
+        resolve();
+      });
+      ws.addEventListener("error", (err) => {
+        reject(new Error(`CDP browser WS error: ${String(err)}`));
+      });
+      ws.addEventListener("message", (msg) => {
+        this.handleMessage(String(msg.data));
+      });
+      ws.addEventListener("close", () => {
+        this.ws = null;
+        for (const p of this.pending.values()) {
+          p.reject(new Error("CDP browser socket closed"));
+        }
+        this.pending.clear();
+      });
+    });
+  }
+
+  async listPageTargets(): Promise<DevToolsTargetInfo[]> {
+    const res = await fetch(`http://127.0.0.1:${this.debugPort}/json/list`);
+    const items = (await res.json()) as DevToolsTargetInfo[];
+    return items.filter((t) => t.type === "page");
+  }
+
+  async attachForBuffer(
+    bufferId: number,
+    runtimeGen: number,
+    matchUrl: string
+  ): Promise<void> {
+    await this.connect();
+    const targets = await this.listPageTargets();
+    const attachedTargets = new Set(
+      Array.from(this.targetsBySession.values()).map((t) => t.targetId)
+    );
+    const target =
+      targets.find((t) => !attachedTargets.has(t.id) && t.url === matchUrl) ??
+      targets.find((t) => !attachedTargets.has(t.id));
+    if (!target) {
+      return;
+    }
+
+    const res = (await this.send("Target.attachToTarget", {
+      targetId: target.id,
+      flatten: true,
+    })) as { sessionId: string };
+
+    const sessionId = res.sessionId;
+    this.targetsBySession.set(sessionId, {
+      targetId: target.id,
+      sessionId,
+      bufferId,
+      runtimeGen,
+    });
+    this.sessionByBuffer.set(bufferId, sessionId);
+
+    await this.send("Page.enable", {}, sessionId);
+    await this.send("DOM.enable", {}, sessionId);
+    await this.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
+  }
+
+  async detachBuffer(bufferId: number): Promise<void> {
+    const sessionId = this.sessionByBuffer.get(bufferId);
+    if (!sessionId) return;
+    this.sessionByBuffer.delete(bufferId);
+    this.targetsBySession.delete(sessionId);
+
+    // Auto-dismiss any open dialogs tied to this session so page teardown does not hang.
+    for (const [reqId, sid] of Array.from(this.openDialogSessions.entries())) {
+      if (sid === sessionId) {
+        this.openDialogSessions.delete(reqId);
+        void this.send(
+          "Page.handleJavaScriptDialog",
+          { accept: false },
+          sessionId
+        ).catch(() => {});
+      }
+    }
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      await this.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+    }
+  }
+
+  async respondDialog(reqId: number, accept: boolean, promptText: string | null): Promise<void> {
+    const sessionId = this.openDialogSessions.get(reqId);
+    if (!sessionId) return;
+    this.openDialogSessions.delete(reqId);
+    await this.send(
+      "Page.handleJavaScriptDialog",
+      {
+        accept,
+        ...(promptText !== null ? { promptText } : {}),
+      },
+      sessionId
+    );
+  }
+
+  async respondFileChooser(reqId: number, files: string[]): Promise<void> {
+    const entry = this.openFileChoosers.get(reqId);
+    if (!entry) return;
+    this.openFileChoosers.delete(reqId);
+    if (entry.backendNodeId !== undefined) {
+      await this.send(
+        "DOM.setFileInputFiles",
+        {
+          backendNodeId: entry.backendNodeId,
+          files,
+        },
+        entry.sessionId
+      );
+    }
+  }
+
+  private send(
+    method: string,
+    params: Record<string, unknown>,
+    sessionId?: string
+  ): Promise<unknown> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error("CDP WebSocket not connected"));
+    }
+    const id = this.rpcId++;
+    const msg: Record<string, unknown> = { id, method, params };
+    if (sessionId) msg.sessionId = sessionId;
+
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws!.send(JSON.stringify(msg));
+    });
+  }
+
+  private handleMessage(raw: string): void {
+    let data: Record<string, unknown>;
+    try {
+      data = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (typeof data.id === "number") {
+      const p = this.pending.get(data.id);
+      if (!p) return;
+      this.pending.delete(data.id);
+      if (data.error) {
+        p.reject(new Error(JSON.stringify(data.error)));
+      } else {
+        p.resolve(data.result);
+      }
+      return;
+    }
+
+    const method = data.method;
+    const sessionId = data.sessionId;
+    if (typeof method !== "string" || typeof sessionId !== "string") return;
+    const target = this.targetsBySession.get(sessionId);
+    if (!target) return;
+    const params = (data.params ?? {}) as Record<string, unknown>;
+
+    if (method === "Page.javascriptDialogOpening") {
+      const reqId = this.nextReqId++;
+      this.openDialogSessions.set(reqId, sessionId);
+      const rawKind = String(params.type ?? "alert");
+      const kind =
+        rawKind === "confirm" || rawKind === "prompt"
+          ? rawKind
+          : rawKind === "beforeunload"
+            ? "before_unload"
+            : "alert";
+      this.onDialog({
+        reqId,
+        bufferId: target.bufferId,
+        runtimeGen: target.runtimeGen,
+        kind,
+        message: String(params.message ?? ""),
+        defaultText:
+          typeof params.defaultPrompt === "string" ? params.defaultPrompt : null,
+      });
+    } else if (method === "Page.fileChooserOpened") {
+      const reqId = this.nextReqId++;
+      const backendNodeId =
+        typeof params.backendNodeId === "number" ? params.backendNodeId : undefined;
+      this.openFileChoosers.set(reqId, { sessionId, backendNodeId });
+      this.onFileChooser({
+        reqId,
+        bufferId: target.bufferId,
+        runtimeGen: target.runtimeGen,
+        multiple: params.mode === "selectMultiple",
+      });
+    }
+  }
+}

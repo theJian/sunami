@@ -1,0 +1,915 @@
+import * as path from "node:path";
+import { BrowserWindow, ipcMain, session } from "electron";
+import type { Event, OffscreenSharedTexture, NativeImage } from "electron";
+
+import { BlockerManager } from "./blocker";
+import { CdpBridge } from "./cdp";
+import {
+  emitEvent,
+  type EngineInputEvent,
+  type EngineRequest,
+  type KeyCode,
+  type Modifiers,
+} from "./protocol";
+import { applyPartitionProxy } from "./proxy";
+import { copyNativeImageToShm, copySharedTextureToShm } from "./shm";
+
+interface RuntimeSlot {
+  bufferId: number;
+  runtimeGen: number;
+  partition: string;
+  win: BrowserWindow;
+  gpuOsr: boolean;
+  painting: boolean;
+  lastPaintMs: number;
+  minIntervalMs: number;
+  cssCounter: number;
+  cssKeys: Map<string, string>;
+}
+
+export class RuntimeManager {
+  private runtimes = new Map<number, RuntimeSlot>();
+  private byWebContentsId = new Map<number, RuntimeSlot>();
+  private blocker = new BlockerManager();
+  private cdp: CdpBridge;
+  private pendingPreloadRpcs = new Map<
+    number,
+    { resolve: (payload: unknown) => void; reject: (err: Error) => void }
+  >();
+  private pendingPermissions = new Map<number, (allow: boolean) => void>();
+  private nextPreloadReqId = 1;
+  private nextPermReqId = 1;
+
+  constructor(private readonly debugPort: number) {
+    this.cdp = new CdpBridge(
+      debugPort,
+      (dlg) => {
+        emitEvent({
+          type: "dialog_requested",
+          req_id: dlg.reqId,
+          buffer_id: dlg.bufferId,
+          runtime_gen: dlg.runtimeGen,
+          kind: dlg.kind,
+          message: dlg.message,
+          default_text: dlg.defaultText,
+        });
+      },
+      (fc) => {
+        emitEvent({
+          type: "file_chooser_requested",
+          req_id: fc.reqId,
+          buffer_id: fc.bufferId,
+          runtime_gen: fc.runtimeGen,
+          multiple: fc.multiple,
+          accept: [],
+        });
+      }
+    );
+
+    this.registerPreloadIpcHandlers();
+  }
+
+  private registerPreloadIpcHandlers(): void {
+    ipcMain.on(
+      "sunami:reply",
+      (ev, msg: { reqId: number; ok: boolean; payload: unknown }) => {
+        const slot = this.byWebContentsId.get(ev.sender.id);
+        if (!slot) return;
+        const pending = this.pendingPreloadRpcs.get(msg.reqId);
+        if (!pending) return;
+        this.pendingPreloadRpcs.delete(msg.reqId);
+        if (msg.ok) {
+          pending.resolve(msg.payload);
+        } else {
+          pending.reject(new Error("preload RPC rejected"));
+        }
+      }
+    );
+
+    ipcMain.on(
+      "sunami:editable-focus",
+      (ev, msg: { isEditable: boolean; tag: string }) => {
+        const slot = this.byWebContentsId.get(ev.sender.id);
+        if (!slot) return;
+        emitEvent({
+          type: "editable_focus_changed",
+          buffer_id: slot.bufferId,
+          runtime_gen: slot.runtimeGen,
+          is_editable: Boolean(msg.isEditable),
+          tag: String(msg.tag ?? ""),
+        });
+      }
+    );
+
+    ipcMain.on("sunami:open-new-tab", (ev, msg: { url: string }) => {
+      const slot = this.byWebContentsId.get(ev.sender.id);
+      if (!slot || typeof msg.url !== "string") return;
+      emitEvent({
+        type: "open_popup_requested",
+        parent_buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        url: msg.url,
+        disposition: "background-tab",
+        partition: slot.partition,
+      });
+    });
+  }
+
+  async handleRequest(req: EngineRequest): Promise<void> {
+    switch (req.type) {
+      case "create_runtime": {
+        try {
+          await this.createRuntime(req);
+          this.replyOk(req.req_id, {});
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "destroy_runtime":
+        await this.destroyRuntime(req.buffer_id, req.runtime_gen, req.clear_ephemeral);
+        break;
+      case "navigate": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) void slot.win.loadURL(req.url).catch(() => {});
+        break;
+      }
+      case "history_step": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) {
+          if (req.delta < 0 && slot.win.webContents.navigationHistory.canGoBack()) {
+            slot.win.webContents.navigationHistory.goBack();
+          } else if (req.delta > 0 && slot.win.webContents.navigationHistory.canGoForward()) {
+            slot.win.webContents.navigationHistory.goForward();
+          }
+        }
+        break;
+      }
+      case "reload": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) {
+          if (req.ignore_cache) slot.win.webContents.reloadIgnoringCache();
+          else slot.win.webContents.reload();
+        }
+        break;
+      }
+      case "stop": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) slot.win.webContents.stop();
+        break;
+      }
+      case "resize_viewport": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) {
+          const dpr = req.viewport.dpr > 0 ? req.viewport.dpr : 1;
+          const logicalW = Math.max(100, Math.round(req.viewport.width_px / dpr));
+          const logicalH = Math.max(80, Math.round(req.viewport.height_px / dpr));
+          slot.win.setSize(logicalW, logicalH);
+          slot.win.webContents.invalidate();
+        }
+        break;
+      }
+      case "set_painting": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) {
+          slot.painting = req.enabled;
+          if (req.enabled) {
+            slot.win.webContents.startPainting();
+            slot.win.webContents.invalidate();
+          } else {
+            slot.win.webContents.stopPainting();
+          }
+        }
+        break;
+      }
+      case "send_input": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) this.dispatchInput(slot, req.input);
+        break;
+      }
+      case "insert_text": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) void slot.win.webContents.insertText(req.text);
+        break;
+      }
+      case "query_hints": {
+        try {
+          const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+          if (!slot) {
+            this.replyOk(req.req_id, { hints: [] });
+            return;
+          }
+          const payload = await this.invokePreload(slot, "sunami:query-hints", {
+            chars: req.chars,
+          });
+          this.replyOk(req.req_id, payload);
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "filter_hints": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) {
+          slot.win.webContents.send("sunami:filter-hints", {
+            matchingIds: req.matching_hint_ids,
+          });
+        }
+        break;
+      }
+      case "clear_hints": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) slot.win.webContents.send("sunami:clear-hints");
+        break;
+      }
+      case "click_hint": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) {
+          slot.win.webContents.send("sunami:click-hint", {
+            hintId: req.hint_id,
+            newTab: req.new_tab,
+          });
+        }
+        break;
+      }
+      case "query_headings": {
+        try {
+          const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+          if (!slot) {
+            this.replyOk(req.req_id, { headings: [] });
+            return;
+          }
+          const payload = await this.invokePreload(slot, "sunami:query-headings", {});
+          this.replyOk(req.req_id, payload);
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "scroll_to_y": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) {
+          void slot.win.webContents
+            .executeJavaScript(`window.scrollTo(0, ${Number(req.y_px) || 0});`, true)
+            .catch(() => {});
+        }
+        break;
+      }
+      case "scroll_by": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) {
+          void slot.win.webContents
+            .executeJavaScript(
+              `window.scrollBy(${Number(req.dx) || 0}, ${Number(req.dy) || 0});`,
+              true
+            )
+            .catch(() => {});
+        }
+        break;
+      }
+      case "extract_reader": {
+        try {
+          const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+          if (!slot) throw new Error("runtime not live");
+          const payload = await this.invokePreload(slot, "sunami:extract-reader", {});
+          this.replyOk(req.req_id, payload);
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "set_zoom": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) slot.win.webContents.setZoomFactor(req.factor);
+        break;
+      }
+      case "find_in_page": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) {
+          if (req.stop) {
+            slot.win.webContents.stopFindInPage("clearSelection");
+          } else if (req.text) {
+            slot.win.webContents.findInPage(req.text, {
+              forward: req.forward,
+              matchCase: req.match_case,
+              findNext: req.find_next,
+            });
+          }
+        }
+        break;
+      }
+      case "execute_script": {
+        try {
+          const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+          if (!slot) throw new Error("runtime not live");
+          const res = await slot.win.webContents.executeJavaScript(req.js, true);
+          this.replyOk(req.req_id, res ?? null);
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "insert_css": {
+        try {
+          const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+          if (!slot) throw new Error("runtime not live");
+          const electronKey = await slot.win.webContents.insertCSS(req.css);
+          slot.cssCounter += 1;
+          const id = `css_${slot.cssCounter}`;
+          slot.cssKeys.set(id, electronKey);
+          this.replyOk(req.req_id, { css_key: id });
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "remove_css": {
+        try {
+          const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+          if (slot) {
+            const ek = slot.cssKeys.get(req.css_key);
+            if (ek) {
+              slot.cssKeys.delete(req.css_key);
+              await slot.win.webContents.removeInsertedCSS(ek);
+            }
+          }
+          this.replyOk(req.req_id, {});
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "set_partition_proxy": {
+        try {
+          const sess = session.fromPartition(req.partition);
+          await applyPartitionProxy(sess, req.config);
+          this.replyOk(req.req_id, {});
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "set_no_script": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) this.blocker.setNoScript(slot.win.webContents.id, req.enabled);
+        break;
+      }
+      case "update_blocker_rules":
+        this.blocker.setRules(req.rules);
+        break;
+      case "set_blocker_enabled":
+        this.blocker.setBlockerEnabled(req.partition, req.enabled);
+        break;
+      case "respond_permission": {
+        const cb = this.pendingPermissions.get(req.req_id);
+        if (cb) {
+          this.pendingPermissions.delete(req.req_id);
+          cb(req.allow);
+        }
+        break;
+      }
+      case "respond_dialog":
+        await this.cdp.respondDialog(req.req_id, req.accept, req.prompt_text);
+        break;
+      case "respond_file_chooser":
+        await this.cdp.respondFileChooser(req.req_id, req.files);
+        break;
+      case "list_devtools_targets": {
+        try {
+          const targets = await this.cdp.listPageTargets();
+          this.replyOk(req.req_id, {
+            targets: targets.map((t) => ({
+              id: t.id,
+              title: t.title,
+              url: t.url,
+              web_socket_debugger_url: t.webSocketDebuggerUrl ?? null,
+              devtools_frontend_url: t.devtoolsFrontendUrl
+                ? `http://127.0.0.1:${this.debugPort}${t.devtoolsFrontendUrl}`
+                : t.webSocketDebuggerUrl
+                  ? `http://127.0.0.1:${this.debugPort}/devtools/inspector.html?ws=${t.webSocketDebuggerUrl.replace(/^wss?:\/\//, "")}`
+                  : null,
+            })),
+          });
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "query_sleep_readiness": {
+        try {
+          const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+          if (!slot) {
+            this.replyOk(req.req_id, {
+              safe_to_sleep: true,
+              audible: false,
+              media_capture: false,
+              dirty_form: false,
+            });
+            return;
+          }
+          const audible = slot.win.webContents.isCurrentlyAudible();
+          let dirtyForm = false;
+          try {
+            const p = (await this.invokePreload(slot, "sunami:query-dirty-form", {})) as {
+              dirtyForm?: boolean;
+            };
+            dirtyForm = Boolean(p?.dirtyForm);
+          } catch {
+            dirtyForm = false;
+          }
+          this.replyOk(req.req_id, {
+            safe_to_sleep: !audible && !dirtyForm,
+            audible,
+            media_capture: false,
+            dirty_form: dirtyForm,
+          });
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "shutdown":
+        for (const bid of Array.from(this.runtimes.keys())) {
+          const slot = this.runtimes.get(bid);
+          if (slot) await this.destroyRuntime(bid, slot.runtimeGen, false);
+        }
+        process.exit(0);
+    }
+  }
+
+  private async createRuntime(
+    req: Extract<EngineRequest, { type: "create_runtime" }>
+  ): Promise<void> {
+    const existing = this.runtimes.get(req.buffer_id);
+    if (existing) {
+      await this.destroyRuntime(req.buffer_id, existing.runtimeGen, false);
+    }
+
+    const sess = session.fromPartition(req.partition);
+    if (req.clean_user_agent) {
+      const cleanUa = sess
+        .getUserAgent()
+        .replace(/\s*Electron\/\S+/gi, "")
+        .replace(/\s*sunami[^\s]*/gi, "");
+      sess.setUserAgent(cleanUa);
+    }
+
+    this.blocker.setBlockerEnabled(req.partition, req.blocker_enabled);
+    this.blocker.ensureAttached(sess, req.partition);
+
+    sess.setPermissionRequestHandler((wc, permission, callback) => {
+      const slot = this.byWebContentsId.get(wc.id);
+      if (!slot) {
+        callback(false);
+        return;
+      }
+      const reqId = this.nextPermReqId++;
+      this.pendingPermissions.set(reqId, callback);
+      let origin = "";
+      try {
+        origin = new URL(wc.getURL()).origin;
+      } catch {
+        origin = wc.getURL();
+      }
+      emitEvent({
+        type: "permission_requested",
+        req_id: reqId,
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        origin,
+        permission,
+      });
+    });
+
+    sess.on("will-download", (_ev, item, wc) => {
+      const slot = this.byWebContentsId.get(wc.id);
+      const bufferId = slot ? slot.bufferId : 0;
+      const downloadId = `dl_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      const filename = item.getFilename();
+      const downloadsDir = path.join(process.env.HOME || "/tmp", "Downloads");
+      const savePath = path.join(downloadsDir, filename);
+      item.setSavePath(savePath);
+      emitEvent({
+        type: "download_started",
+        download_id: downloadId,
+        buffer_id: bufferId,
+        url: item.getURL(),
+        filename,
+        total_bytes: item.getTotalBytes() || null,
+        save_path: savePath,
+      });
+      item.on("updated", (_uev, state) => {
+        emitEvent({
+          type: "download_progress",
+          download_id: downloadId,
+          received_bytes: item.getReceivedBytes(),
+          total_bytes: item.getTotalBytes() || null,
+          state: state === "interrupted" ? "interrupted" : "in_progress",
+        });
+      });
+      item.once("done", (_dev, state) => {
+        emitEvent({
+          type: "download_progress",
+          download_id: downloadId,
+          received_bytes: item.getReceivedBytes(),
+          total_bytes: item.getTotalBytes() || null,
+          state:
+            state === "completed"
+              ? "completed"
+              : state === "cancelled"
+                ? "cancelled"
+                : "interrupted",
+        });
+      });
+    });
+
+    const dpr = req.viewport.dpr > 0 ? req.viewport.dpr : 1;
+    const logicalW = Math.max(100, Math.round(req.viewport.width_px / dpr));
+    const logicalH = Math.max(80, Math.round(req.viewport.height_px / dpr));
+
+    const win = new BrowserWindow({
+      width: logicalW,
+      height: logicalH,
+      show: false,
+      webPreferences: {
+        partition: req.partition,
+        preload: path.join(__dirname, "preload.js"),
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+        nodeIntegrationInWorker: false,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        offscreen: req.gpu_osr ? { useSharedTexture: true } : true,
+      },
+    });
+
+    const slot: RuntimeSlot = {
+      bufferId: req.buffer_id,
+      runtimeGen: req.runtime_gen,
+      partition: req.partition,
+      win,
+      gpuOsr: req.gpu_osr,
+      painting: true,
+      lastPaintMs: 0,
+      minIntervalMs: req.max_fps > 0 ? Math.floor(1000 / req.max_fps) : 16,
+      cssCounter: 0,
+      cssKeys: new Map(),
+    };
+
+    this.runtimes.set(req.buffer_id, slot);
+    this.byWebContentsId.set(win.webContents.id, slot);
+    this.blocker.setNoScript(win.webContents.id, req.no_script_enabled);
+
+    win.webContents.setFrameRate(Math.max(1, Math.min(240, req.max_fps || 60)));
+    win.webContents.setWindowOpenHandler((details) => {
+      emitEvent({
+        type: "open_popup_requested",
+        parent_buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        url: details.url,
+        disposition: details.disposition,
+        partition: slot.partition,
+      });
+      return { action: "deny" };
+    });
+
+    win.webContents.on(
+      "paint",
+      (event: Event & { texture?: OffscreenSharedTexture }, _dirtyRect, image: NativeImage) => {
+        if (!slot.painting) {
+          if (event.texture) event.texture.release();
+          return;
+        }
+        const now = Date.now();
+        if (now - slot.lastPaintMs < slot.minIntervalMs) {
+          if (event.texture) event.texture.release();
+          return;
+        }
+        slot.lastPaintMs = now;
+
+        try {
+          let frame = null;
+          if (slot.gpuOsr && event.texture) {
+            frame = copySharedTextureToShm(event.texture);
+          } else {
+            frame = copyNativeImageToShm(image);
+          }
+          if (frame) {
+            emitEvent({
+              type: "frame_ready",
+              buffer_id: slot.bufferId,
+              runtime_gen: slot.runtimeGen,
+              shm_name: frame.shmName,
+              byte_len: frame.byteLen,
+              width_px: frame.widthPx,
+              height_px: frame.heightPx,
+              seq: frame.seq,
+            });
+          }
+        } catch (err) {
+          process.stderr.write(`[sunami-engine] paint copy error: ${String(err)}\n`);
+        } finally {
+          // Critical invariant: always release OffscreenSharedTexture synchronously.
+          if (event.texture) {
+            event.texture.release();
+          }
+        }
+      }
+    );
+
+    win.webContents.on("did-navigate", (_e, url) => {
+      emitEvent({
+        type: "navigation_committed",
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        url,
+        is_in_page: false,
+      });
+    });
+
+    win.webContents.on("did-navigate-in-page", (_e, url) => {
+      emitEvent({
+        type: "navigation_committed",
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        url,
+        is_in_page: true,
+      });
+    });
+
+    win.webContents.on("did-start-loading", () => {
+      emitEvent({
+        type: "load_state_changed",
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        loading: true,
+        progress: 25,
+        error: null,
+      });
+    });
+
+    win.webContents.on("did-finish-load", () => {
+      emitEvent({
+        type: "load_state_changed",
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        loading: false,
+        progress: 100,
+        error: null,
+      });
+    });
+
+    win.webContents.on("did-fail-load", (_e, code, desc, _validatedUrl, isMainFrame) => {
+      if (!isMainFrame || code === -3) return;
+      emitEvent({
+        type: "load_state_changed",
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        loading: false,
+        progress: 0,
+        error: `${desc} (${code})`,
+      });
+    });
+
+    win.webContents.on("page-title-updated", (_e, title) => {
+      emitEvent({
+        type: "title_updated",
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        title,
+      });
+    });
+
+    win.webContents.on("found-in-page", (_e, result) => {
+      emitEvent({
+        type: "find_result",
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        active_match: result.activeMatchOrdinal,
+        total_matches: result.matches,
+        final_update: result.finalUpdate,
+      });
+    });
+
+    win.webContents.on("render-process-gone", (_e, details) => {
+      emitEvent({
+        type: "runtime_crashed",
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        reason: details.reason,
+        exit_code: details.exitCode,
+      });
+    });
+
+    await win.loadURL(req.url || "about:blank");
+    await this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.getURL()).catch((err) => {
+      process.stderr.write(`[sunami-engine] CDP attach warning: ${String(err)}\n`);
+    });
+  }
+
+  private async destroyRuntime(
+    bufferId: number,
+    runtimeGen: number,
+    clearEphemeral: boolean
+  ): Promise<void> {
+    const slot = this.runtimes.get(bufferId);
+    if (!slot || slot.runtimeGen !== runtimeGen) return;
+
+    this.runtimes.delete(bufferId);
+    this.byWebContentsId.delete(slot.win.webContents.id);
+    this.blocker.clearWebContents(slot.win.webContents.id);
+
+    await this.cdp.detachBuffer(bufferId).catch(() => {});
+
+    if (!slot.win.isDestroyed()) {
+      slot.win.destroy();
+    }
+
+    if (clearEphemeral) {
+      const sess = session.fromPartition(slot.partition);
+      await sess.clearStorageData().catch(() => {});
+      await sess.clearCache().catch(() => {});
+    }
+
+    emitEvent({
+      type: "runtime_destroyed",
+      buffer_id: bufferId,
+      runtime_gen: runtimeGen,
+    });
+  }
+
+  private getSlot(bufferId: number, runtimeGen: number): RuntimeSlot | null {
+    const slot = this.runtimes.get(bufferId);
+    if (!slot || slot.runtimeGen !== runtimeGen || slot.win.isDestroyed()) {
+      return null;
+    }
+    return slot;
+  }
+
+  private invokePreload(
+    slot: RuntimeSlot,
+    channel: string,
+    args: Record<string, unknown>
+  ): Promise<unknown> {
+    const reqId = this.nextPreloadReqId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingPreloadRpcs.delete(reqId);
+        reject(new Error(`preload RPC ${channel} timed out`));
+      }, 3000);
+      this.pendingPreloadRpcs.set(reqId, {
+        resolve: (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      slot.win.webContents.send(channel, { ...args, reqId });
+    });
+  }
+
+  private dispatchInput(slot: RuntimeSlot, input: EngineInputEvent): void {
+    const wc = slot.win.webContents;
+    if (input.type === "key_down" || input.type === "key_up") {
+      const keyCode = mapKeyCode(input.code);
+      const modifiers = mapModifiers(input.modifiers);
+      if (!keyCode) return;
+
+      if (input.type === "key_down") {
+        wc.sendInputEvent({
+          type: "keyDown",
+          keyCode,
+          modifiers,
+        });
+        if (
+          input.code.type === "char" &&
+          !input.modifiers.ctrl &&
+          !input.modifiers.alt &&
+          !input.modifiers.meta
+        ) {
+          wc.sendInputEvent({
+            type: "char",
+            keyCode: input.code.value,
+            modifiers,
+          });
+        } else if (input.code.type === "space" && !input.modifiers.ctrl && !input.modifiers.meta) {
+          wc.sendInputEvent({ type: "char", keyCode: " ", modifiers });
+        } else if (input.code.type === "enter") {
+          wc.sendInputEvent({ type: "char", keyCode: "\r", modifiers });
+        }
+      } else {
+        wc.sendInputEvent({
+          type: "keyUp",
+          keyCode,
+          modifiers,
+        });
+      }
+    } else if (input.type === "mouse") {
+      const m = input.mouse;
+      const modifiers = mapModifiers(m.modifiers);
+      if (m.kind === "wheel") {
+        wc.sendInputEvent({
+          type: "mouseWheel",
+          x: m.x_px,
+          y: m.y_px,
+          deltaX: m.delta_x,
+          deltaY: m.delta_y,
+          canScroll: true,
+          modifiers,
+        });
+        return;
+      }
+      const button =
+        m.button === "left" || m.button === "middle" || m.button === "right"
+          ? m.button
+          : undefined;
+      const type =
+        m.kind === "down"
+          ? "mouseDown"
+          : m.kind === "up"
+            ? "mouseUp"
+            : "mouseMove";
+      wc.sendInputEvent({
+        type,
+        x: m.x_px,
+        y: m.y_px,
+        ...(button ? { button } : {}),
+        ...(m.kind === "down" || m.kind === "up" ? { clickCount: 1 } : {}),
+        modifiers,
+      });
+    }
+  }
+
+  private replyOk(reqId: number, payload: unknown): void {
+    emitEvent({
+      type: "command_response",
+      req_id: reqId,
+      ok: true,
+      payload,
+      error: null,
+    });
+  }
+
+  private replyErr(reqId: number, err: unknown): void {
+    emitEvent({
+      type: "command_response",
+      req_id: reqId,
+      ok: false,
+      payload: null,
+      error: String(err),
+    });
+  }
+}
+
+function mapModifiers(m: Modifiers): Array<"shift" | "control" | "alt" | "meta"> {
+  const out: Array<"shift" | "control" | "alt" | "meta"> = [];
+  if (m.shift) out.push("shift");
+  if (m.ctrl) out.push("control");
+  if (m.alt) out.push("alt");
+  if (m.meta) out.push("meta");
+  return out;
+}
+
+function mapKeyCode(code: KeyCode): string | null {
+  switch (code.type) {
+    case "char":
+      return code.value;
+    case "space":
+      return "Space";
+    case "enter":
+      return "Return";
+    case "escape":
+      return "Escape";
+    case "backspace":
+      return "Backspace";
+    case "tab":
+    case "back_tab":
+      return "Tab";
+    case "delete":
+      return "Delete";
+    case "insert":
+      return "Insert";
+    case "home":
+      return "Home";
+    case "end":
+      return "End";
+    case "page_up":
+      return "PageUp";
+    case "page_down":
+      return "PageDown";
+    case "left":
+      return "Left";
+    case "right":
+      return "Right";
+    case "up":
+      return "Up";
+    case "down":
+      return "Down";
+    case "f":
+      return `F${code.value}`;
+  }
+}
