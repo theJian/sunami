@@ -1,8 +1,12 @@
 import * as net from "node:net";
-import { app } from "electron";
+import { app, screen } from "electron";
 
 import { emitEvent, startRequestLoop } from "./protocol";
 import { RuntimeManager } from "./runtime-manager";
+
+app.commandLine.appendSwitch("disable-renderer-backgrounding");
+app.commandLine.appendSwitch("disable-background-timer-throttling");
+app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 
 function allocateLoopbackPort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -46,6 +50,16 @@ async function bootstrap(): Promise<void> {
 
   await app.whenReady();
 
+  let displayScale = 1;
+  try {
+    displayScale =
+      screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).scaleFactor ||
+      screen.getPrimaryDisplay().scaleFactor ||
+      1;
+  } catch {
+    displayScale = 1;
+  }
+
   const manager = new RuntimeManager(debugPort);
   startRequestLoop((req) => manager.handleRequest(req));
 
@@ -55,6 +69,7 @@ async function bootstrap(): Promise<void> {
     pid: process.pid,
     debug_port: debugPort,
     gpu_osr: gpuOsr,
+    display_scale: displayScale,
   });
 }
 

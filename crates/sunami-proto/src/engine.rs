@@ -243,6 +243,10 @@ pub enum DownloadState {
     Interrupted,
 }
 
+fn default_display_scale() -> f64 {
+    1.0
+}
+
 /// Asynchronous events and RPC replies sent from `sunami-engine` to `sunamid`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -251,6 +255,8 @@ pub enum EngineEvent {
         pid: u32,
         debug_port: u16,
         gpu_osr: bool,
+        #[serde(default = "default_display_scale")]
+        display_scale: f64,
     },
     CommandResponse {
         req_id: u64,

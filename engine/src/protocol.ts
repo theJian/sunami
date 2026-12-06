@@ -125,7 +125,7 @@ export type EngineRequest =
   | { type: "shutdown" };
 
 export type EngineEvent =
-  | { type: "engine_ready"; pid: number; debug_port: number; gpu_osr: boolean }
+  | { type: "engine_ready"; pid: number; debug_port: number; gpu_osr: boolean; display_scale: number }
   | {
       type: "command_response";
       req_id: number;

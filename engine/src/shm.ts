@@ -63,9 +63,19 @@ export interface ShmFrameOutput {
   byteLen: number;
 }
 
-export function copySharedTextureToShm(texture: OffscreenSharedTexture): ShmFrameOutput | null {
+export function copySharedTextureToShm(
+  texture: OffscreenSharedTexture,
+  wholeSurface: boolean
+): ShmFrameOutput | null {
   const info = texture.textureInfo;
-  const ioSurface = info?.handle?.ioSurface;
+  if (!info || info.widgetType !== "frame" || info.pixelFormat !== "bgra") {
+    return null;
+  }
+  const rect = info.metadata?.captureUpdateRect;
+  if (rect && (rect.width <= 0 || rect.height <= 0) && !wholeSurface) {
+    return null;
+  }
+  const ioSurface = info.handle?.ioSurface;
   if (!ioSurface) {
     return null;
   }

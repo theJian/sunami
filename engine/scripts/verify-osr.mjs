@@ -203,7 +203,8 @@ async function main() {
   try {
     const ready = await waitFor((e) => e.type === "engine_ready", "engine_ready");
     assert.equal(ready.debug_port, debugPort);
-    console.log(`[1/6] engine_ready pid=${ready.pid} debug_port=${ready.debug_port}`);
+    assert.ok(typeof ready.display_scale === "number" && ready.display_scale > 0, `bad display_scale: ${ready.display_scale}`);
+    console.log(`[1/6] engine_ready pid=${ready.pid} debug_port=${ready.debug_port} display_scale=${ready.display_scale}`);
 
     // Blocker rules before loading main page.
     send({ type: "update_blocker_rules", rules: ["blocked-ad.js"] });
@@ -226,13 +227,19 @@ async function main() {
       "create_runtime gpu"
     );
 
-    // Wait for first frame and trigger 6 more paints to verify texture.release() never stalls.
-    const firstFrame = await waitFor(
-      (e) => e.type === "frame_ready" && e.buffer_id === 1,
-      "first GPU frame"
+    await waitFor(
+      (e) => e.type === "load_state_changed" && e.buffer_id === 1 && !e.loading,
+      "main GPU page load finish"
     );
-    assert.ok(firstFrame.width_px > 0 && firstFrame.height_px > 0);
-    assert.equal(firstFrame.byte_len, firstFrame.width_px * firstFrame.height_px * 4);
+
+    // Wait for first frame and verify exact physical pixel dimensions + subsequent paints.
+    const firstFrame = await waitFor(
+      (e) => e.type === "frame_ready" && e.buffer_id === 1 && e.width_px === 800 && e.height_px === 600,
+      "first GPU frame at exact 800x600"
+    );
+    assert.equal(firstFrame.width_px, 800);
+    assert.equal(firstFrame.height_px, 600);
+    assert.equal(firstFrame.byte_len, 800 * 600 * 4);
     addon.unlinkShm(firstFrame.shm_name);
 
     for (let i = 0; i < 6; i++) {
@@ -250,7 +257,7 @@ async function main() {
     const gpuFrames = events.filter((e) => e.type === "frame_ready" && e.buffer_id === 1);
     for (const f of gpuFrames) addon.unlinkShm(f.shm_name);
     assert.ok(gpuFrames.length >= 2, `expected multiple GPU frames, got ${gpuFrames.length}`);
-    console.log(`[1/6] GPU IOSurface OSR produced ${gpuFrames.length} frames cleanly`);
+    console.log(`[1/6] GPU IOSurface OSR produced ${gpuFrames.length} frames cleanly (${firstFrame.width_px}x${firstFrame.height_px})`);
 
     // Gate 1b: CPU NativeImage fallback.
     await rpc(
@@ -269,13 +276,19 @@ async function main() {
       },
       "create_runtime cpu fallback"
     );
-    const cpuFrame = await waitFor(
-      (e) => e.type === "frame_ready" && e.buffer_id === 2,
-      "CPU NativeImage frame"
+    await waitFor(
+      (e) => e.type === "load_state_changed" && e.buffer_id === 2 && !e.loading,
+      "CPU fallback page load finish"
     );
-    assert.equal(cpuFrame.byte_len, cpuFrame.width_px * cpuFrame.height_px * 4);
+    const cpuFrame = await waitFor(
+      (e) => e.type === "frame_ready" && e.buffer_id === 2 && e.width_px === 640 && e.height_px === 480,
+      "CPU NativeImage frame at exact 640x480"
+    );
+    assert.equal(cpuFrame.width_px, 640);
+    assert.equal(cpuFrame.height_px, 480);
+    assert.equal(cpuFrame.byte_len, 640 * 480 * 4);
     addon.unlinkShm(cpuFrame.shm_name);
-    console.log("[2/6] NativeImage fallback frame verified");
+    console.log(`[2/6] NativeImage fallback frame verified (${cpuFrame.width_px}x${cpuFrame.height_px})`);
 
     // Gate 2: Clean Chromium UA + Gate 3: Blocker & No-Script.
     const ua = await rpc(

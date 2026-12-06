@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { BrowserWindow, ipcMain, session } from "electron";
+import { BrowserWindow, ipcMain, screen, session } from "electron";
 import type { Event, OffscreenSharedTexture, NativeImage } from "electron";
 
 import { BlockerManager } from "./blocker";
@@ -21,11 +21,33 @@ interface RuntimeSlot {
   win: BrowserWindow;
   gpuOsr: boolean;
   painting: boolean;
-  lastPaintMs: number;
-  minIntervalMs: number;
+  dpr: number;
+  wholeSurfaceNext: boolean;
+  lastMouseX: number;
+  lastMouseY: number;
   cssCounter: number;
   cssKeys: Map<string, string>;
   hintRects: Map<number, { x: number; y: number; width: number; height: number }>;
+}
+
+function cssSize(widthPx: number, heightPx: number, dpr: number): { width: number; height: number } {
+  const scale = dpr > 0 && Number.isFinite(dpr) ? dpr : 1;
+  return {
+    width: Math.max(1, Math.floor(widthPx / scale)),
+    height: Math.max(1, Math.floor(heightPx / scale)),
+  };
+}
+
+function currentDisplayScale(): number {
+  try {
+    return (
+      screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).scaleFactor ||
+      screen.getPrimaryDisplay().scaleFactor ||
+      1
+    );
+  } catch {
+    return 1;
+  }
 }
 
 export class RuntimeManager {
@@ -162,10 +184,12 @@ export class RuntimeManager {
       case "resize_viewport": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
         if (slot) {
-          const dpr = req.viewport.dpr > 0 ? req.viewport.dpr : 1;
-          const logicalW = Math.max(100, Math.round(req.viewport.width_px / dpr));
-          const logicalH = Math.max(80, Math.round(req.viewport.height_px / dpr));
-          slot.win.setSize(logicalW, logicalH);
+          if (req.viewport.dpr > 0 && Number.isFinite(req.viewport.dpr)) {
+            slot.dpr = req.viewport.dpr;
+          }
+          const size = cssSize(req.viewport.width_px, req.viewport.height_px, slot.dpr);
+          slot.win.setContentSize(size.width, size.height, false);
+          slot.wholeSurfaceNext = true;
           slot.win.webContents.invalidate();
         }
         break;
@@ -175,6 +199,8 @@ export class RuntimeManager {
         if (slot) {
           slot.painting = req.enabled;
           if (req.enabled) {
+            slot.wholeSurfaceNext = true;
+            slot.win.focus();
             slot.win.webContents.focus();
             slot.win.webContents.startPainting();
             slot.win.webContents.invalidate();
@@ -562,14 +588,35 @@ export class RuntimeManager {
       });
     });
 
-    const dpr = req.viewport.dpr > 0 ? req.viewport.dpr : 1;
-    const logicalW = Math.max(100, Math.round(req.viewport.width_px / dpr));
-    const logicalH = Math.max(80, Math.round(req.viewport.height_px / dpr));
+    const dpr =
+      req.viewport.dpr > 0 && Number.isFinite(req.viewport.dpr)
+        ? req.viewport.dpr
+        : currentDisplayScale();
+    const size = cssSize(req.viewport.width_px, req.viewport.height_px, dpr);
+
+    const offscreen: Electron.Offscreen = req.gpu_osr
+      ? {
+          useSharedTexture: true,
+          sharedTexturePixelFormat: "argb",
+          deviceScaleFactor: dpr,
+        }
+      : {
+          useSharedTexture: false,
+          deviceScaleFactor: dpr,
+        };
 
     const win = new BrowserWindow({
-      width: logicalW,
-      height: logicalH,
+      frame: false,
+      skipTaskbar: true,
+      fullscreenable: false,
+      resizable: false,
+      acceptFirstMouse: true,
+      width: size.width,
+      height: size.height,
+      useContentSize: true,
       show: false,
+      paintWhenInitiallyHidden: true,
+      backgroundColor: "#ffffff",
       webPreferences: {
         partition: req.partition,
         preload: path.join(__dirname, "preload.js"),
@@ -579,7 +626,8 @@ export class RuntimeManager {
         nodeIntegrationInWorker: false,
         webSecurity: true,
         allowRunningInsecureContent: false,
-        offscreen: req.gpu_osr ? { useSharedTexture: true } : true,
+        backgroundThrottling: false,
+        offscreen,
       },
     });
 
@@ -590,8 +638,10 @@ export class RuntimeManager {
       win,
       gpuOsr: req.gpu_osr,
       painting: true,
-      lastPaintMs: 0,
-      minIntervalMs: req.max_fps > 0 ? Math.floor(1000 / req.max_fps) : 16,
+      dpr,
+      wholeSurfaceNext: true,
+      lastMouseX: 0,
+      lastMouseY: 0,
       cssCounter: 0,
       cssKeys: new Map(),
       hintRects: new Map(),
@@ -621,21 +671,16 @@ export class RuntimeManager {
           if (event.texture) event.texture.release();
           return;
         }
-        const now = Date.now();
-        if (now - slot.lastPaintMs < slot.minIntervalMs) {
-          if (event.texture) event.texture.release();
-          return;
-        }
-        slot.lastPaintMs = now;
 
         try {
           let frame = null;
           if (slot.gpuOsr && event.texture) {
-            frame = copySharedTextureToShm(event.texture);
+            frame = copySharedTextureToShm(event.texture, slot.wholeSurfaceNext);
           } else {
             frame = copyNativeImageToShm(image);
           }
           if (frame) {
+            slot.wholeSurfaceNext = false;
             emitEvent({
               type: "frame_ready",
               buffer_id: slot.bufferId,
@@ -658,6 +703,26 @@ export class RuntimeManager {
       }
     );
 
+    const scheduleRenderedInvalidate = () => {
+      if (win.isDestroyed() || !slot.painting) return;
+      void win.webContents
+        .executeJavaScriptInIsolatedWorld(1014, [
+          { code: "new Promise((resolve) => requestAnimationFrame(() => resolve()))" },
+        ])
+        .then(() => {
+          if (!win.isDestroyed() && slot.painting) {
+            win.webContents.invalidate();
+          }
+        })
+        .catch(() => {
+          setTimeout(() => {
+            if (!win.isDestroyed() && slot.painting) {
+              win.webContents.invalidate();
+            }
+          }, 32);
+        });
+    };
+
     win.webContents.on("did-navigate", (_e, url) => {
       emitEvent({
         type: "navigation_committed",
@@ -666,6 +731,7 @@ export class RuntimeManager {
         url,
         is_in_page: false,
       });
+      scheduleRenderedInvalidate();
     });
 
     win.webContents.on("did-navigate-in-page", (_e, url) => {
@@ -698,6 +764,14 @@ export class RuntimeManager {
         progress: 100,
         error: null,
       });
+      if (!this.cdp.hasSession(slot.bufferId)) {
+        void this.cdp
+          .attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.getURL())
+          .catch((err) => {
+            process.stderr.write(`[sunami-engine] CDP retry attach warning: ${String(err)}\n`);
+          });
+      }
+      scheduleRenderedInvalidate();
     });
 
     win.webContents.on("did-fail-load", (_e, code, desc, _validatedUrl, isMainFrame) => {
@@ -742,9 +816,11 @@ export class RuntimeManager {
       });
     });
 
-    await win.loadURL(req.url || "about:blank");
+    const initialUrl = req.url || "about:blank";
+    void win.loadURL(initialUrl).catch(() => {});
+    win.focus();
     win.webContents.focus();
-    await this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.getURL()).catch((err) => {
+    void this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, initialUrl).catch((err) => {
       process.stderr.write(`[sunami-engine] CDP attach warning: ${String(err)}\n`);
     });
   }
@@ -814,17 +890,22 @@ export class RuntimeManager {
   }
 
   private dispatchInput(slot: RuntimeSlot, input: EngineInputEvent): void {
+    slot.win.focus();
     const wc = slot.win.webContents;
+    wc.focus();
     if (input.type === "key_down" || input.type === "key_up") {
       const keyCode = mapKeyCode(input.code);
       const modifiers = mapModifiers(input.modifiers);
       if (!keyCode) return;
 
       if (input.type === "key_down") {
+        const downModifiers = input.repeat
+          ? [...modifiers, "isautorepeat" as const]
+          : modifiers;
         wc.sendInputEvent({
-          type: "keyDown",
+          type: "rawKeyDown",
           keyCode,
-          modifiers,
+          modifiers: downModifiers,
         });
         if (
           input.code.type === "char" &&
@@ -835,12 +916,12 @@ export class RuntimeManager {
           wc.sendInputEvent({
             type: "char",
             keyCode: input.code.value,
-            modifiers,
+            modifiers: downModifiers,
           });
-        } else if (input.code.type === "space" && !input.modifiers.ctrl && !input.modifiers.meta) {
-          wc.sendInputEvent({ type: "char", keyCode: " ", modifiers });
-        } else if (input.code.type === "enter") {
-          wc.sendInputEvent({ type: "char", keyCode: "\r", modifiers });
+        } else if (input.code.type === "space" && !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.meta) {
+          wc.sendInputEvent({ type: "char", keyCode: " ", modifiers: downModifiers });
+        } else if (input.code.type === "enter" && !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.meta) {
+          wc.sendInputEvent({ type: "char", keyCode: "\r", modifiers: downModifiers });
         }
       } else {
         wc.sendInputEvent({
@@ -851,14 +932,18 @@ export class RuntimeManager {
       }
     } else if (input.type === "mouse") {
       const m = input.mouse;
+      const x = Math.max(0, Math.round(m.x_px));
+      const y = Math.max(0, Math.round(m.y_px));
       const modifiers = mapModifiers(m.modifiers);
       if (m.kind === "wheel") {
         wc.sendInputEvent({
           type: "mouseWheel",
-          x: m.x_px,
-          y: m.y_px,
+          x,
+          y,
           deltaX: m.delta_x,
           deltaY: m.delta_y,
+          wheelTicksX: m.delta_x / 40,
+          wheelTicksY: m.delta_y / 40,
           canScroll: true,
           modifiers,
         });
@@ -874,10 +959,16 @@ export class RuntimeManager {
           : m.kind === "up"
             ? "mouseUp"
             : "mouseMove";
+      const movementX = x - slot.lastMouseX;
+      const movementY = y - slot.lastMouseY;
+      slot.lastMouseX = x;
+      slot.lastMouseY = y;
       wc.sendInputEvent({
         type,
-        x: m.x_px,
-        y: m.y_px,
+        x,
+        y,
+        movementX,
+        movementY,
         ...(button ? { button } : {}),
         ...(m.kind === "down" || m.kind === "up" ? { clickCount: 1 } : {}),
         modifiers,
@@ -920,36 +1011,36 @@ function mapKeyCode(code: KeyCode): string | null {
     case "char":
       return code.value;
     case "space":
-      return "Space";
+      return "space";
     case "enter":
-      return "Return";
+      return "return";
     case "escape":
-      return "Escape";
+      return "escape";
     case "backspace":
-      return "Backspace";
+      return "backspace";
     case "tab":
     case "back_tab":
-      return "Tab";
+      return "tab";
     case "delete":
-      return "Delete";
+      return "delete";
     case "insert":
-      return "Insert";
+      return "insert";
     case "home":
-      return "Home";
+      return "home";
     case "end":
-      return "End";
+      return "end";
     case "page_up":
-      return "PageUp";
+      return "pageup";
     case "page_down":
-      return "PageDown";
+      return "pagedown";
     case "left":
-      return "Left";
+      return "left";
     case "right":
-      return "Right";
+      return "right";
     case "up":
-      return "Up";
+      return "up";
     case "down":
-      return "Down";
+      return "down";
     case "f":
       return `F${code.value}`;
   }

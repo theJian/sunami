@@ -95,12 +95,22 @@ export class CdpBridge {
     return items.filter((t) => t.type === "page");
   }
 
+  hasSession(bufferId: number): boolean {
+    return this.sessionByBuffer.has(bufferId);
+  }
+
   async attachForBuffer(
     bufferId: number,
     runtimeGen: number,
     matchUrl: string
   ): Promise<void> {
+    if (this.sessionByBuffer.has(bufferId)) {
+      return;
+    }
     await this.connect();
+    if (this.sessionByBuffer.has(bufferId)) {
+      return;
+    }
     const targets = await this.listPageTargets();
     const attachedTargets = new Set(
       Array.from(this.targetsBySession.values()).map((t) => t.targetId)
