@@ -9,7 +9,7 @@ use crate::types::{
 
 /// Input forwarded to an Electron `WebContents`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineInputEvent {
     KeyDown {
         code: KeyCode,
@@ -20,7 +20,9 @@ pub enum EngineInputEvent {
         code: KeyCode,
         modifiers: Modifiers,
     },
-    Mouse(MouseEvent),
+    Mouse {
+        mouse: MouseEvent,
+    },
 }
 
 /// Commands sent from `sunamid` to `sunami-engine` over framed stdio IPC.

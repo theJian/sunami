@@ -95,4 +95,36 @@ mod tests {
         let eof: Option<ClientRequest> = read_frame(&mut reader, &mut scratch).await.unwrap();
         assert!(eof.is_none());
     }
+
+    #[test]
+    fn tagged_mouse_and_input_variants_serialize_cleanly() {
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down,
+            button: MouseButton::Left,
+            x_px: 120,
+            y_px: 240,
+            modifiers: Modifiers::none(),
+            delta_x: 0,
+            delta_y: 0,
+        };
+        let client_msg = ClientRequest::MouseInput(mouse);
+        let client_json = serde_json::to_string(&client_msg).unwrap();
+        let client_back: ClientRequest = serde_json::from_str(&client_json).unwrap();
+        assert!(matches!(client_back, ClientRequest::MouseInput(_)));
+
+        let engine_req = EngineRequest::SendInput {
+            buffer_id: BufferId(1),
+            runtime_gen: RuntimeGen(2),
+            input: EngineInputEvent::Mouse { mouse },
+        };
+        let engine_json = serde_json::to_string(&engine_req).unwrap();
+        let engine_back: EngineRequest = serde_json::from_str(&engine_json).unwrap();
+        assert!(matches!(
+            engine_back,
+            EngineRequest::SendInput {
+                input: EngineInputEvent::Mouse { .. },
+                ..
+            }
+        ));
+    }
 }

@@ -685,7 +685,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         ..mouse
                     };
                     self.engine
-                        .send_input(bid, rg, EngineInputEvent::Mouse(scaled))
+                        .send_input(bid, rg, EngineInputEvent::Mouse { mouse: scaled })
                         .await?;
                 }
             }
