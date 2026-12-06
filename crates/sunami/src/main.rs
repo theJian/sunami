@@ -418,33 +418,14 @@ fn spawn_tty_reader(
         .name("sunami-tty-reader".to_string())
         .spawn(move || {
             let mut buf = [0u8; 4096];
-            let mut pfds = [
-                libc::pollfd {
-                    fd: tty_read_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: wake_r,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
             loop {
-                pfds[0].revents = 0;
-                pfds[1].revents = 0;
-                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-                if rc < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
+                let Ok((tty_ready, wake_ready)) = select_read_two(tty_read_fd, wake_r) else {
+                    break;
+                };
+                if wake_ready {
                     break;
                 }
-                if pfds[1].revents != 0 {
-                    break;
-                }
-                if (pfds[0].revents & libc::POLLIN) != 0 {
+                if tty_ready {
                     let n = unsafe {
                         libc::read(
                             tty_read_fd,
@@ -462,9 +443,6 @@ fn spawn_tty_reader(
                     if n == 0 || tty_tx.send(buf[..n as usize].to_vec()).is_err() {
                         break;
                     }
-                } else if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
-                {
-                    break;
                 }
             }
             unsafe {
@@ -488,6 +466,43 @@ fn spawn_tty_reader(
         },
         tty_rx,
     ))
+}
+
+fn select_read_two(fd_a: libc::c_int, fd_b: libc::c_int) -> std::io::Result<(bool, bool)> {
+    if fd_a < 0 || fd_b < 0 || (fd_a.max(fd_b) as usize) >= libc::FD_SETSIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "file descriptor out of FD_SETSIZE range for select",
+        ));
+    }
+    loop {
+        let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::FD_ZERO(&mut rfds);
+            libc::FD_SET(fd_a, &mut rfds);
+            libc::FD_SET(fd_b, &mut rfds);
+        }
+        let nfds = fd_a.max(fd_b) + 1;
+        let rc = unsafe {
+            libc::select(
+                nfds,
+                &mut rfds,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let ready_a = unsafe { libc::FD_ISSET(fd_a, &rfds) };
+        let ready_b = unsafe { libc::FD_ISSET(fd_b, &rfds) };
+        return Ok((ready_a, ready_b));
+    }
 }
 
 async fn ack_consumed_frames(conn: &mut DaemonRpcConn, renderer: &mut TuiRenderer) -> Result<()> {

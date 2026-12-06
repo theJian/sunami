@@ -742,13 +742,28 @@ fn read_report<T>(
         if now >= deadline || pending.len() > 8192 {
             return Ok(None);
         }
-        let rem_ms = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
-        let mut pfd = libc::pollfd {
-            fd: read_fd,
-            events: libc::POLLIN,
-            revents: 0,
+        if read_fd < 0 || (read_fd as usize) >= libc::FD_SETSIZE {
+            anyhow::bail!("read_fd out of FD_SETSIZE range for select");
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let mut tv = libc::timeval {
+            tv_sec: rem.as_secs() as libc::time_t,
+            tv_usec: rem.subsec_micros() as libc::suseconds_t,
         };
-        let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::FD_ZERO(&mut rfds);
+            libc::FD_SET(read_fd, &mut rfds);
+        }
+        let rc = unsafe {
+            libc::select(
+                read_fd + 1,
+                &mut rfds,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut tv,
+            )
+        };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -756,7 +771,7 @@ fn read_report<T>(
             }
             return Err(err.into());
         }
-        if rc == 0 {
+        if rc == 0 || !unsafe { libc::FD_ISSET(read_fd, &rfds) } {
             return Ok(None);
         }
         let mut chunk = [0u8; 256];
