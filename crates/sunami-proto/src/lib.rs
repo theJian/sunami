@@ -1,1 +1,98 @@
-// Placeholder library entrypoint; populated in Step 2.
+pub mod client;
+pub mod codec;
+pub mod engine;
+pub mod types;
+
+pub use client::*;
+pub use codec::{CodecError, MAX_FRAME_BYTES, read_frame, write_frame};
+pub use engine::*;
+pub use types::*;
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{BufReader, duplex};
+
+    use super::*;
+
+    #[test]
+    fn storage_context_partitions_and_privacy() {
+        let profile = StorageContext::Profile {
+            name: "work.dev".to_string(),
+        };
+        assert_eq!(profile.partition_name(), "persist:profile_work_dev");
+        assert!(!profile.is_private());
+        assert!(!profile.is_ephemeral());
+
+        let private = StorageContext::Private {
+            id: "abc-123".to_string(),
+        };
+        assert_eq!(private.partition_name(), "private_abc-123");
+        assert!(private.is_private());
+        assert!(private.is_ephemeral());
+
+        let ssh = StorageContext::Ssh {
+            host: "prod@10.0.0.1".to_string(),
+            session_id: "s1".to_string(),
+        };
+        assert_eq!(ssh.partition_name(), "ssh_prod_10_0_0_1_s1");
+        assert!(!ssh.is_private());
+        assert!(ssh.is_ephemeral());
+    }
+
+    #[tokio::test]
+    async fn ndjson_codec_round_trip() {
+        let (mut client_w, client_r) = duplex(4096);
+        let mut reader = BufReader::new(client_r);
+
+        let req = ClientRequest::KeyInput(KeyEvent {
+            code: KeyCode::Char('f'),
+            modifiers: Modifiers {
+                shift: false,
+                ctrl: true,
+                alt: false,
+                meta: false,
+            },
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+        write_frame(&mut client_w, &req).await.unwrap();
+
+        let evt = EngineEvent::NavigationCommitted {
+            buffer_id: BufferId(42),
+            runtime_gen: RuntimeGen(7),
+            url: "https://example.com".to_string(),
+            is_in_page: false,
+        };
+        write_frame(&mut client_w, &evt).await.unwrap();
+        drop(client_w);
+
+        let mut scratch = String::new();
+        let decoded_req: ClientRequest = read_frame(&mut reader, &mut scratch).await.unwrap().unwrap();
+        match decoded_req {
+            ClientRequest::KeyInput(k) => {
+                assert_eq!(k.code, KeyCode::Char('f'));
+                assert!(k.modifiers.ctrl);
+            }
+            other => panic!("unexpected req: {other:?}"),
+        }
+
+        let decoded_evt: EngineEvent = read_frame(&mut reader, &mut scratch).await.unwrap().unwrap();
+        match decoded_evt {
+            EngineEvent::NavigationCommitted {
+                buffer_id,
+                runtime_gen,
+                url,
+                is_in_page,
+            } => {
+                assert_eq!(buffer_id, BufferId(42));
+                assert_eq!(runtime_gen, RuntimeGen(7));
+                assert_eq!(url, "https://example.com");
+                assert!(!is_in_page);
+            }
+            other => panic!("unexpected evt: {other:?}"),
+        }
+
+        let eof: Option<ClientRequest> = read_frame(&mut reader, &mut scratch).await.unwrap();
+        assert!(eof.is_none());
+    }
+}
