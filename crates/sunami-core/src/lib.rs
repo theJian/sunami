@@ -550,4 +550,23 @@ mod tests {
             .collect();
         assert_eq!(corrupt_files.len(), 1);
     }
+
+    #[test]
+    fn resolve_effective_dpr_handles_override_retina_external_and_css_point_terminals() {
+        use crate::app::resolve_effective_dpr;
+
+        // Explicit client override wins (clamped to [0.5, 4.0]).
+        assert_eq!(resolve_effective_dpr(1.5, 2.0, 16, 34), 1.5);
+        assert_eq!(resolve_effective_dpr(8.0, 2.0, 16, 34), 4.0);
+        assert_eq!(resolve_effective_dpr(0.2, 2.0, 16, 34), 0.5);
+
+        // Auto (0.0) on Retina macOS display with physical-pixel cell dimensions (e.g. 16x34).
+        assert_eq!(resolve_effective_dpr(0.0, 2.0, 16, 34), 2.0);
+
+        // Auto on 1x external monitor (e.g. 8x17 cell, 1.0 display scale).
+        assert_eq!(resolve_effective_dpr(0.0, 1.0, 8, 17), 1.0);
+
+        // Auto on Retina display when terminal (e.g. iTerm2 / point-unit TTY) reports CSS-point cells (8x17).
+        assert_eq!(resolve_effective_dpr(0.0, 2.0, 8, 17), 1.0);
+    }
 }

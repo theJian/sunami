@@ -504,7 +504,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                 }
             }
             ServerMsg::ReapShmTick => {
-                let _ = shm_tracker.reap_expired(Duration::from_secs(2));
+                let _ = shm_tracker.reap_expired(Duration::from_secs(4));
             }
             ServerMsg::SignalShutdown => break,
         }

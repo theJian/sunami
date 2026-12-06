@@ -89,6 +89,7 @@ pub enum AppEffect {
 /// Central Nyxt-architecture browser coordinator decoupled behind `EngineAdapter`.
 pub struct BrowserApp<E: EngineAdapter> {
     pub engine: Arc<E>,
+    pub engine_display_scale: f64,
     pub config_dir: PathBuf,
     pub config: Config,
     pub user_scripts: Vec<UserScript>,
@@ -137,6 +138,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
 
         let mut app = Self {
             engine,
+            engine_display_scale: 1.0,
             config_dir,
             config: bundle.config,
             user_scripts: bundle.user_scripts,
@@ -245,6 +247,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         context: StorageContext,
         _ssh_host: Option<String>,
     ) -> Result<(WindowId, WindowRenderSnapshot)> {
+        let dpr = resolve_effective_dpr(dpr, self.engine_display_scale, cell_w, cell_h);
         let now = Utc::now().timestamp();
         if let Some(profile) = context.profile_id() {
             let _ = self.sqlite.ensure_profile(profile, now);
@@ -315,6 +318,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         cell_h: u16,
         dpr: f64,
     ) -> Result<Vec<AppEffect>> {
+        let dpr = resolve_effective_dpr(dpr, self.engine_display_scale, cell_w, cell_h);
         let mut to_resize = Vec::new();
         if let Some(win) = self.windows.get_mut(&window_id) {
             win.cols = cols;
@@ -2543,7 +2547,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     buf.mark_closed();
                 }
             }
-            EngineEvent::EngineReady { .. } | EngineEvent::CommandResponse { .. } => {}
+            EngineEvent::EngineReady { display_scale, .. } => {
+                if display_scale > 0.0 && display_scale.is_finite() {
+                    self.engine_display_scale = display_scale;
+                }
+            }
+            EngineEvent::CommandResponse { .. } => {}
         }
         Ok(effects)
     }
@@ -3281,6 +3290,26 @@ impl<E: EngineAdapter> BrowserApp<E> {
         }
         self.clipboard_fallback.clone()
     }
+}
+
+pub fn resolve_effective_dpr(
+    requested: f64,
+    engine_display_scale: f64,
+    cell_w: u16,
+    cell_h: u16,
+) -> f64 {
+    if requested > 0.0 && requested.is_finite() {
+        return requested.clamp(0.5, 4.0);
+    }
+    let scale = if engine_display_scale > 0.0 && engine_display_scale.is_finite() {
+        engine_display_scale
+    } else {
+        1.0
+    };
+    if scale > 1.0 && cell_h > 0 && cell_h <= 22 && cell_w > 0 && cell_w <= 12 {
+        return 1.0;
+    }
+    scale
 }
 
 fn list_home_files_candidates() -> Vec<PromptCandidate> {
