@@ -127,4 +127,68 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn internal_buffer_snapshot_round_trips_over_json() {
+        let ev = DaemonEvent::RenderState(WindowRenderSnapshot {
+            window_id: WindowId(1),
+            cols: 80,
+            rows: 25,
+            focused_pane: PaneId(1),
+            panes: vec![PaneRenderSnapshot {
+                pane_id: PaneId(1),
+                focused: true,
+                cell_rect: CellRect {
+                    col: 0,
+                    row: 0,
+                    cols: 80,
+                    rows: 24,
+                },
+                visible_rows: 24,
+                crop_height_px: 480,
+                full_pixel_rect: PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 480,
+                },
+                content: PaneContentSnapshot::Internal(InternalBufferRenderSnapshot {
+                    kind: InternalBufferKind::HistoryTree,
+                    title: "*History-Tree*".to_string(),
+                    scroll_offset: 0,
+                    selected_line: 1,
+                    lines: vec!["History Tree for Buffer #1".to_string()],
+                }),
+            }],
+            borders: vec![],
+            prompt: None,
+            status_bar: StatusBarSnapshot {
+                input_mode: InputMode::Normal,
+                context_badge: "default".to_string(),
+                loading: false,
+                progress_pct: 100,
+                title: "*History-Tree*".to_string(),
+                url: String::new(),
+                active_modes: vec![],
+                mouse_enabled: false,
+                ssh_disconnected: false,
+                buffer_index: 0,
+                buffer_count: 1,
+                echo_message: None,
+            },
+        });
+
+        let json = serde_json::to_string(&ev).unwrap();
+        let back: DaemonEvent = serde_json::from_str(&json).unwrap();
+        match back {
+            DaemonEvent::RenderState(snap) => match &snap.panes[0].content {
+                PaneContentSnapshot::Internal(internal) => {
+                    assert_eq!(internal.kind, InternalBufferKind::HistoryTree);
+                    assert_eq!(internal.lines, vec!["History Tree for Buffer #1"]);
+                }
+                other => panic!("expected Internal pane snapshot, got {other:?}"),
+            },
+            other => panic!("expected RenderState, got {other:?}"),
+        }
+    }
 }

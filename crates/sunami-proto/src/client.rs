@@ -139,7 +139,7 @@ pub struct PaneRenderSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "pane_type", rename_all = "snake_case")]
 pub enum PaneContentSnapshot {
     Web {
         buffer_id: BufferId,
