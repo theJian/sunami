@@ -203,6 +203,7 @@ export function copySharedTextureToShm(
 export function copyNativeImageToShm(
   image: NativeImage,
   dirtyRect: Rectangle,
+  dpr: number,
   allowPartial: boolean,
   wholeSurface: boolean,
   lastFullSize: { width: number; height: number } | null,
@@ -221,6 +222,7 @@ export function copyNativeImageToShm(
   const seq = frameSeq;
 
   if (
+    Math.abs(dpr - 1) < 0.01 &&
     shouldAttemptPartial(allowPartial, wholeSurface, lastFullSize, patchesSinceFull, dirtyRect) &&
     size.width === lastFullSize!.width &&
     size.height === lastFullSize!.height

@@ -20,10 +20,46 @@ pub fn default_socket_path() -> PathBuf {
     runtime_dir.join("sunamid.sock")
 }
 
+pub struct DaemonRpcReader {
+    pub reader: BufReader<ReadHalf<UnixStream>>,
+    pub scratch: String,
+}
+
+impl DaemonRpcReader {
+    pub async fn recv(&mut self) -> Result<Option<DaemonEvent>> {
+        Ok(read_frame(&mut self.reader, &mut self.scratch).await?)
+    }
+}
+
+pub struct DaemonRpcWriter {
+    pub writer: WriteHalf<UnixStream>,
+}
+
+impl DaemonRpcWriter {
+    pub async fn send(&mut self, req: &ClientRequest) -> Result<()> {
+        write_frame(&mut self.writer, req).await?;
+        Ok(())
+    }
+}
+
 pub struct DaemonRpcConn {
     pub reader: BufReader<ReadHalf<UnixStream>>,
     pub writer: WriteHalf<UnixStream>,
     pub scratch: String,
+}
+
+impl DaemonRpcConn {
+    pub fn into_split(self) -> (DaemonRpcReader, DaemonRpcWriter) {
+        (
+            DaemonRpcReader {
+                reader: self.reader,
+                scratch: self.scratch,
+            },
+            DaemonRpcWriter {
+                writer: self.writer,
+            },
+        )
+    }
 }
 
 enum HandshakeOutcome {

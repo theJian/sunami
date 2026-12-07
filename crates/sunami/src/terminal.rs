@@ -66,6 +66,14 @@ impl TerminalIdentity {
     pub fn transient_images(self) -> bool {
         matches!(self, TerminalIdentity::Kitty { version } if version >= (0, 48, 0))
     }
+
+    pub fn takes_patches(self) -> bool {
+        match self {
+            TerminalIdentity::Ghostty { version } => version >= (1, 2, 0),
+            TerminalIdentity::Kitty { .. } => true,
+            TerminalIdentity::WezTerm | TerminalIdentity::Unknown => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -525,15 +533,6 @@ fn probe_identity(
     if wrapper.relayed() {
         return Ok(TerminalIdentity::Unknown);
     }
-    if std::env::var("TERM_PROGRAM").as_deref() == Ok("ghostty") {
-        let version = std::env::var("TERM_PROGRAM_VERSION")
-            .map(|v| parse_version(&v))
-            .unwrap_or((0, 0, 0));
-        return Ok(TerminalIdentity::Ghostty { version });
-    }
-    if std::env::var("TERM_PROGRAM").as_deref() == Ok("WezTerm") {
-        return Ok(TerminalIdentity::WezTerm);
-    }
 
     write_all_fd(write_fd, b"\x1b[>0q\x1b[c")?;
     let id = match read_report(read_fd, pending, Duration::from_millis(200), |buf| {
@@ -553,7 +552,22 @@ fn probe_identity(
         }
         None => TerminalIdentity::Unknown,
     };
-    Ok(id)
+
+    if id != TerminalIdentity::Unknown {
+        return Ok(id);
+    }
+
+    if std::env::var("TERM_PROGRAM").as_deref() == Ok("ghostty") {
+        let version = std::env::var("TERM_PROGRAM_VERSION")
+            .map(|v| parse_version(&v))
+            .unwrap_or((1, 2, 0));
+        return Ok(TerminalIdentity::Ghostty { version });
+    }
+    if std::env::var("TERM_PROGRAM").as_deref() == Ok("WezTerm") {
+        return Ok(TerminalIdentity::WezTerm);
+    }
+
+    Ok(TerminalIdentity::Unknown)
 }
 
 fn probe_graphics_transport(
@@ -815,6 +829,10 @@ pub fn find_xtversion(buf: &[u8]) -> Option<(TerminalIdentity, std::ops::Range<u
     let identity = if lower.starts_with("ghostty") {
         TerminalIdentity::Ghostty {
             version: parse_version(&text),
+        }
+    } else if lower.starts_with("libghostty") {
+        TerminalIdentity::Ghostty {
+            version: (1, 2, 0),
         }
     } else if lower.starts_with("kitty") {
         TerminalIdentity::Kitty {

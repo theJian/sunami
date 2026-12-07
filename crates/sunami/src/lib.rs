@@ -571,4 +571,247 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn xtversion_parses_libghostty_and_takes_patches_rules() {
+        use crate::terminal::{TerminalIdentity, find_xtversion};
+
+        let (id, range) = find_xtversion(b"xx\x1bP>|libghostty\x1b\\yy").unwrap();
+        assert_eq!(
+            id,
+            TerminalIdentity::Ghostty {
+                version: (1, 2, 0)
+            }
+        );
+        assert_eq!(range, 2..18);
+        assert!(id.takes_patches());
+        assert!(!TerminalIdentity::Ghostty { version: (1, 1, 3) }.takes_patches());
+        assert!(TerminalIdentity::Ghostty { version: (1, 2, 0) }.takes_patches());
+        assert!(TerminalIdentity::Kitty { version: (0, 42, 0) }.takes_patches());
+        assert!(!TerminalIdentity::WezTerm.takes_patches());
+        assert!(!TerminalIdentity::Unknown.takes_patches());
+    }
+
+    #[test]
+    fn renderer_patch_emits_offset_z_index_and_reuses_contained_patch() {
+        let caps = TerminalCapabilities {
+            identity: TerminalIdentity::Ghostty {
+                version: (1, 3, 1),
+            },
+            transport: GraphicsTransport::Shared,
+            wrapper: Wrapper::None,
+            kitty_keyboard: true,
+            mouse_pixels: true,
+        };
+        let mut renderer = TuiRenderer::with_cell_size(caps, (10, 20));
+        renderer.on_frame_ready(
+            BufferId(1),
+            "/snp_base_1".to_string(),
+            800 * 800 * 4,
+            800,
+            800,
+            1,
+        );
+        let full_pane = PaneRenderSnapshot {
+            pane_id: PaneId(1),
+            focused: true,
+            cell_rect: CellRect {
+                col: 0,
+                row: 0,
+                cols: 80,
+                rows: 40,
+            },
+            visible_rows: 40,
+            crop_height_px: 800,
+            full_pixel_rect: PixelRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 800,
+            },
+            content: PaneContentSnapshot::Web {
+                buffer_id: BufferId(1),
+                lifecycle: BufferLifecycle::Live,
+                crash_reason: None,
+                has_frame: true,
+            },
+        };
+        let _ = renderer.render(&base_snap(vec![full_pane], None));
+
+        // 1. First patch at x=15, y=45 -> col=1 (1-based 2), row=2 (1-based 3), X=5, Y=5, z=2, id=100000
+        let mut out1 = String::new();
+        assert!(renderer.render_patch_into(
+            BufferId(1),
+            "/snp_patch_1".to_string(),
+            120 * 40 * 4,
+            800,
+            800,
+            PixelRect {
+                x: 15,
+                y: 45,
+                width: 120,
+                height: 40,
+            },
+            2,
+            &mut out1,
+        ));
+        assert!(out1.contains("\x1b[3;2H"));
+        assert!(out1.contains("a=T,f=32,s=120,v=40,t=s,i=100000,p=1,C=1,z=2,X=5,Y=5,q=2;"));
+
+        // 2. Disjoint patch gets next pool id=100001 and z=3.
+        let mut out2 = String::new();
+        assert!(renderer.render_patch_into(
+            BufferId(1),
+            "/snp_patch_2".to_string(),
+            50 * 20 * 4,
+            800,
+            800,
+            PixelRect {
+                x: 300,
+                y: 100,
+                width: 50,
+                height: 20,
+            },
+            3,
+            &mut out2,
+        ));
+        assert!(out2.contains("\x1b[6;31H"));
+        assert!(out2.contains("a=T,f=32,s=50,v=20,t=s,i=100001,p=1,C=1,z=3,q=2;"));
+
+        // 3. Larger patch containing both reuses id=100000 (deleting placement first on Ghostty)
+        //    and retires extra contained id=100001 via d=I.
+        let mut out3 = String::new();
+        assert!(renderer.render_patch_into(
+            BufferId(1),
+            "/snp_patch_3".to_string(),
+            400 * 100 * 4,
+            800,
+            800,
+            PixelRect {
+                x: 10,
+                y: 40,
+                width: 400,
+                height: 100,
+            },
+            4,
+            &mut out3,
+        ));
+        assert!(out3.contains("\x1b_Ga=d,d=I,i=100001,q=2\x1b\\"));
+        assert!(out3.contains("\x1b_Ga=d,d=i,i=100000,p=1,q=2\x1b\\"));
+        assert!(out3.contains("a=T,f=32,s=400,v=100,t=s,i=100000,p=1,C=1,z=4,q=2;"));
+    }
+
+    #[test]
+    fn renderer_crops_and_restores_patches_for_prompt_and_clears_on_full_frame() {
+        let caps = TerminalCapabilities {
+            identity: TerminalIdentity::Ghostty {
+                version: (1, 3, 1),
+            },
+            transport: GraphicsTransport::Shared,
+            wrapper: Wrapper::None,
+            kitty_keyboard: true,
+            mouse_pixels: true,
+        };
+        let mut renderer = TuiRenderer::with_cell_size(caps, (10, 20));
+        renderer.on_frame_ready(
+            BufferId(1),
+            "/snp_base_1".to_string(),
+            800 * 800 * 4,
+            800,
+            800,
+            1,
+        );
+        let full_pane = PaneRenderSnapshot {
+            pane_id: PaneId(1),
+            focused: true,
+            cell_rect: CellRect {
+                col: 0,
+                row: 0,
+                cols: 80,
+                rows: 40,
+            },
+            visible_rows: 40,
+            crop_height_px: 800,
+            full_pixel_rect: PixelRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 800,
+            },
+            content: PaneContentSnapshot::Web {
+                buffer_id: BufferId(1),
+                lifecycle: BufferLifecycle::Live,
+                crash_reason: None,
+                has_frame: true,
+            },
+        };
+        let _ = renderer.render(&base_snap(vec![full_pane.clone()], None));
+
+        let mut out_patch = String::new();
+        assert!(renderer.render_patch_into(
+            BufferId(1),
+            "/snp_p_bottom".to_string(),
+            100 * 40 * 4,
+            800,
+            800,
+            PixelRect {
+                x: 20,
+                y: 650,
+                width: 100,
+                height: 40,
+            },
+            2,
+            &mut out_patch,
+        ));
+        assert!(out_patch.contains("i=100000,p=1,C=1,z=2,Y=10,q=2;"));
+
+        let prompt = PromptRenderSnapshot {
+            prompt_label: "Open URL".to_string(),
+            input: String::new(),
+            cursor_pos: 0,
+            total_candidates: 0,
+            filtered_candidates: 0,
+            selected_index: 0,
+            scroll_offset: 0,
+            max_rows: 10,
+            alt_actions_active: false,
+            candidates: vec![],
+        };
+
+        // Crop below patch top (600 <= 650) hides patch placement via d=i.
+        let hidden_crop_pane = PaneRenderSnapshot {
+            visible_rows: 30,
+            crop_height_px: 600,
+            ..full_pane.clone()
+        };
+        let hidden_out = renderer.render(&base_snap(vec![hidden_crop_pane], Some(prompt.clone())));
+        assert!(hidden_out.contains("\x1b_Ga=d,d=i,i=100000,p=1,q=2\x1b\\"));
+
+        // Partial overlap (670) re-places patch cropped to h=20 via a=p.
+        let partial_crop_pane = PaneRenderSnapshot {
+            visible_rows: 34,
+            crop_height_px: 670,
+            ..full_pane.clone()
+        };
+        let partial_out = renderer.render(&base_snap(vec![partial_crop_pane], Some(prompt)));
+        assert!(partial_out.contains("\x1b_Ga=p,i=100000,p=1,C=1,z=2,x=0,y=0,w=100,h=20,Y=10,q=2\x1b\\"));
+
+        // Closing prompt restores uncropped placement.
+        let close_out = renderer.render(&base_snap(vec![full_pane], None));
+        assert!(close_out.contains("\x1b_Ga=d,d=i,i=100000,p=1,q=2\x1b\\"));
+        assert!(close_out.contains("\x1b_Ga=p,i=100000,p=1,C=1,z=2,Y=10,q=2\x1b\\"));
+
+        // Uploading a new full frame deletes all live patches with d=I.
+        renderer.on_frame_ready(
+            BufferId(1),
+            "/snp_base_2".to_string(),
+            800 * 800 * 4,
+            800,
+            800,
+            3,
+        );
+        let mut full_out = String::new();
+        assert!(renderer.render_full_frame_into(BufferId(1), &mut full_out));
+        assert!(full_out.contains("\x1b_Ga=d,d=I,i=100000,q=2\x1b\\"));
+    }
 }

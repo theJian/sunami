@@ -28,6 +28,19 @@ pub struct PlacementRect {
     pub placement_id: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatchRect {
+    pub col: u16,
+    pub row: u16,
+    pub off_x: u32,
+    pub off_y: u32,
+    pub img_w: u32,
+    pub img_h: u32,
+    pub crop_h: u32,
+    pub img_id: u32,
+    pub z: i32,
+}
+
 #[derive(Debug)]
 pub struct KittyTransmitter {
     caps: TerminalCapabilities,
@@ -182,6 +195,87 @@ impl KittyTransmitter {
         out
     }
 
+    /// Transmits a dirty-rect patch from `shm_name` (via SHM or rotating temp file) at z-index
+    /// and sub-cell pixel offsets without altering the base full-frame image.
+    pub fn transmit_patch(
+        &mut self,
+        shm_name: &str,
+        byte_len: usize,
+        patch: PatchRect,
+        replacing: bool,
+    ) -> String {
+        let mut out = String::new();
+        if replacing && self.caps.identity.deletes_before_replace() {
+            out.push_str(&self.delete_placement(patch.img_id, 1));
+        }
+
+        let transient = self.caps.identity.transient_images();
+        let keys = patch_keys(patch, transient);
+        let img_w = patch.img_w.max(1);
+        let img_h = patch.img_h.max(1);
+
+        match self.caps.transport {
+            GraphicsTransport::Shared => {
+                let b64 = STANDARD.encode(shm_name.as_bytes());
+                let seq = format!(
+                    "\x1b_Ga=T,f=32,s={img_w},v={img_h},t=s,{keys},q=2;{b64}\x1b\\"
+                );
+                out.push_str(&format!("\x1b[{};{}H", patch.row + 1, patch.col + 1));
+                out.push_str(&wrap_str(&seq, self.caps.wrapper));
+                out
+            }
+            GraphicsTransport::File => {
+                let expected = if byte_len > 0 {
+                    byte_len
+                } else {
+                    (img_w as usize).saturating_mul(img_h as usize).saturating_mul(4)
+                };
+                let Ok(pixels) = read_and_unlink_shm(shm_name, expected) else {
+                    return String::new();
+                };
+                let Ok(path) = self.next_file_slot() else {
+                    return String::new();
+                };
+                let Ok(mut f) = OpenOptions::new()
+                    .mode(0o600)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&path)
+                else {
+                    return String::new();
+                };
+                if f.write_all(&pixels).is_err() {
+                    return String::new();
+                }
+                let b64 = STANDARD.encode(path.to_string_lossy().as_bytes());
+                let seq = format!(
+                    "\x1b_Ga=T,f=32,s={img_w},v={img_h},t=f,{keys},q=2;{b64}\x1b\\"
+                );
+                out.push_str(&format!("\x1b[{};{}H", patch.row + 1, patch.col + 1));
+                out.push_str(&wrap_str(&seq, self.caps.wrapper));
+                out
+            }
+            GraphicsTransport::Inline => {
+                unlink_shm_best_effort(shm_name);
+                String::new()
+            }
+        }
+    }
+
+    /// Re-places an already uploaded patch ID (for Prompt Buffer crop/uncrop).
+    pub fn place_patch(&self, patch: PatchRect, replacing: bool) -> String {
+        let mut out = String::new();
+        if replacing && self.caps.identity.deletes_before_replace() {
+            out.push_str(&self.delete_placement(patch.img_id, 1));
+        }
+        let keys = patch_keys(patch, false);
+        let seq = format!("\x1b_Ga=p,{keys},q=2\x1b\\");
+        out.push_str(&format!("\x1b[{};{}H", patch.row + 1, patch.col + 1));
+        out.push_str(&wrap_str(&seq, self.caps.wrapper));
+        out
+    }
+
     /// Re-places an already uploaded image ID with updated Prompt Buffer / pane crop without re-reading pixels.
     pub fn place_only(&self, rect: PlacementRect, replacing: bool) -> String {
         let mut out = String::new();
@@ -225,6 +319,27 @@ impl Drop for KittyTransmitter {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+fn patch_keys(patch: PatchRect, transient: bool) -> String {
+    let mut keys = format!("i={},p=1,C=1,z={}", patch.img_id, patch.z);
+    if patch.crop_h < patch.img_h {
+        keys.push_str(&format!(
+            ",x=0,y=0,w={},h={}",
+            patch.img_w.max(1),
+            patch.crop_h.max(1)
+        ));
+    }
+    if patch.off_x > 0 {
+        keys.push_str(&format!(",X={}", patch.off_x));
+    }
+    if patch.off_y > 0 {
+        keys.push_str(&format!(",Y={}", patch.off_y));
+    }
+    if transient {
+        keys.push_str(",N=1");
+    }
+    keys
 }
 
 fn placement_keys(rect: PlacementRect, transient: bool) -> String {

@@ -3,12 +3,26 @@ use std::fmt::Write as _;
 
 use sunami_proto::{
     BufferId, BufferLifecycle, InputMode, PaneContentSnapshot, PaneId, PaneRenderSnapshot,
-    PromptRenderSnapshot, StatusBarSnapshot, WindowRenderSnapshot,
+    PixelRect, PromptRenderSnapshot, StatusBarSnapshot, WindowRenderSnapshot,
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::kitty_gfx::{KittyTransmitter, PlacementRect, unlink_shm_best_effort};
+use crate::kitty_gfx::{
+    KittyTransmitter, PatchRect, PlacementRect, unlink_shm_best_effort,
+};
 use crate::terminal::TerminalCapabilities;
+
+const PATCH_ID_BASE: u32 = 100_000;
+const PATCH_POOL_SIZE: usize = 64;
+const INITIAL_PATCH_Z: i32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LivePatch {
+    id: u32,
+    rect: PixelRect,
+    z: i32,
+    placed_crop_h: Option<u32>,
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedBufferFrame {
@@ -30,9 +44,13 @@ struct PlacedPaneState {
 #[derive(Debug)]
 pub struct TuiRenderer {
     transmitter: KittyTransmitter,
+    cell_w: u16,
+    cell_h: u16,
     frames: HashMap<BufferId, CachedBufferFrame>,
     uploaded_seq: HashMap<BufferId, u64>,
     placed_panes: HashMap<PaneId, PlacedPaneState>,
+    pane_patches: HashMap<PaneId, Vec<LivePatch>>,
+    next_patch_z: i32,
     last_term_size: Option<(u16, u16)>,
     prev_prompt_rows: Option<(u16, u16)>,
     prev_border_coords: HashSet<(u16, u16)>,
@@ -48,17 +66,30 @@ impl Default for TuiRenderer {
 
 impl TuiRenderer {
     pub fn new(caps: TerminalCapabilities) -> Self {
+        Self::with_cell_size(caps, (10, 20))
+    }
+
+    pub fn with_cell_size(caps: TerminalCapabilities, cell_px: (u16, u16)) -> Self {
         Self {
             transmitter: KittyTransmitter::new(caps),
+            cell_w: cell_px.0.max(1),
+            cell_h: cell_px.1.max(1),
             frames: HashMap::new(),
             uploaded_seq: HashMap::new(),
             placed_panes: HashMap::new(),
+            pane_patches: HashMap::new(),
+            next_patch_z: INITIAL_PATCH_Z,
             last_term_size: None,
             prev_prompt_rows: None,
             prev_border_coords: HashSet::new(),
             last_snapshot: None,
             acked_frames: Vec::new(),
         }
+    }
+
+    pub fn set_cell_size(&mut self, cell_w: u16, cell_h: u16) {
+        self.cell_w = cell_w.max(1);
+        self.cell_h = cell_h.max(1);
     }
 
     pub fn on_frame_ready(
@@ -96,12 +127,15 @@ impl TuiRenderer {
         self.last_snapshot.as_ref()
     }
 
-    /// Fast path for steady-state video/scroll frames: emits ONLY synchronized Kitty graphics
-    /// updates for visible pane(s) displaying `buffer_id`, with zero `\x1b[2K` or chrome redraw.
-    pub fn render_frame_update(&mut self, buffer_id: BufferId) -> Option<String> {
-        let panes = self.last_snapshot.as_ref()?.panes.clone();
-        let target_panes: Vec<PaneRenderSnapshot> = panes
-            .into_iter()
+    /// Appends Kitty graphics sequences for visible pane(s) displaying `buffer_id`
+    /// without emitting synchronized-output delimiters.
+    pub fn render_full_frame_into(&mut self, buffer_id: BufferId, out: &mut String) -> bool {
+        let Some(snap) = self.last_snapshot.as_ref() else {
+            return false;
+        };
+        let target_panes: Vec<PaneRenderSnapshot> = snap
+            .panes
+            .iter()
             .filter(|p| {
                 matches!(
                     &p.content,
@@ -115,23 +149,197 @@ impl TuiRenderer {
                         && p.crop_height_px > 0
                 )
             })
+            .cloned()
             .collect();
-        if target_panes.is_empty() {
-            return None;
+        if target_panes.is_empty() || !self.frames.contains_key(&buffer_id) {
+            return false;
         }
-        self.frames.get(&buffer_id)?;
-
-        let mut out = String::with_capacity(1024);
-        out.push_str("\x1b[?2026h");
         let body_start = out.len();
         for pane in &target_panes {
-            self.render_web_pane_frame(pane, buffer_id, &mut out);
+            self.render_web_pane_frame(pane, buffer_id, out);
         }
-        if out.len() == body_start {
+        out.len() > body_start
+    }
+
+    /// Emits a dirty-rect Kitty patch overlay for a single visible 1:1 web pane displaying
+    /// `buffer_id`, reusing contained patches and keeping GPU base frames intact.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_patch_into(
+        &mut self,
+        buffer_id: BufferId,
+        shm_name: String,
+        byte_len: usize,
+        full_w: u32,
+        full_h: u32,
+        dirty_rect: PixelRect,
+        seq: u64,
+        out: &mut String,
+    ) -> bool {
+        let reject = |this: &mut Self, shm: String| {
+            unlink_shm_best_effort(&shm);
+            this.acked_frames.push((buffer_id, seq, shm));
+            false
+        };
+
+        let Some(snap) = self.last_snapshot.as_ref() else {
+            return reject(self, shm_name);
+        };
+        let target_panes: Vec<PaneRenderSnapshot> = snap
+            .panes
+            .iter()
+            .filter(|p| {
+                matches!(
+                    &p.content,
+                    PaneContentSnapshot::Web {
+                        buffer_id: bid,
+                        lifecycle,
+                        ..
+                    } if *bid == buffer_id
+                        && !matches!(lifecycle, BufferLifecycle::Crashed { .. })
+                        && p.visible_rows > 0
+                        && p.crop_height_px > 0
+                )
+            })
+            .cloned()
+            .collect();
+        if target_panes.len() != 1 {
+            return reject(self, shm_name);
+        }
+        let pane = &target_panes[0];
+
+        let Some(placed) = self.placed_panes.get(&pane.pane_id) else {
+            return reject(self, shm_name);
+        };
+        let is_native_one_to_one = placed.rect.pane_w_px > 0
+            && placed.rect.pane_vis_h_px > 0
+            && placed.rect.img_w.abs_diff(placed.rect.pane_w_px) <= 2
+            && placed.rect.crop_h.abs_diff(placed.rect.pane_vis_h_px) <= 2;
+        if placed.buffer_id != buffer_id
+            || placed.rect.img_w != full_w
+            || placed.rect.img_h != full_h
+            || !is_native_one_to_one
+            || dirty_rect.width == 0
+            || dirty_rect.height == 0
+            || dirty_rect.x >= full_w
+            || dirty_rect.y >= full_h
+            || dirty_rect.y >= pane.crop_height_px
+        {
+            return reject(self, shm_name);
+        }
+
+        let crop_h = dirty_rect.height.min(pane.crop_height_px - dirty_rect.y);
+        if crop_h == 0 {
+            return reject(self, shm_name);
+        }
+
+        let patches = self.pane_patches.entry(pane.pane_id).or_default();
+        let contained: Vec<usize> = patches
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| rect_contains(dirty_rect, p.rect).then_some(idx))
+            .collect();
+        let (id, replacing) = if let Some(&first_idx) = contained.first() {
+            let keep_id = patches[first_idx].id;
+            let was_placed = patches[first_idx].placed_crop_h.is_some();
+            for &idx in contained.iter().skip(1) {
+                out.push_str(&self.transmitter.delete_image(patches[idx].id));
+            }
+            for &idx in contained.iter().rev() {
+                patches.remove(idx);
+            }
+            (keep_id, was_placed)
+        } else if let Some(free_id) = (PATCH_ID_BASE..PATCH_ID_BASE + PATCH_POOL_SIZE as u32)
+            .find(|cand| patches.iter().all(|p| p.id != *cand))
+        {
+            (free_id, false)
+        } else {
+            let oldest = patches.remove(0);
+            out.push_str(&self.transmitter.delete_image(oldest.id));
+            (oldest.id, false)
+        };
+
+        let z = self.next_patch_z;
+        self.next_patch_z = self.next_patch_z.saturating_add(1);
+        let pr = patch_rect_for(self.cell_w, self.cell_h, pane, dirty_rect, crop_h, id, z);
+        let emitted = self
+            .transmitter
+            .transmit_patch(&shm_name, byte_len, pr, replacing);
+        if emitted.is_empty() {
+            return reject(self, shm_name);
+        }
+
+        out.push_str(&emitted);
+        self.pane_patches.entry(pane.pane_id).or_default().push(LivePatch {
+            id,
+            rect: dirty_rect,
+            z,
+            placed_crop_h: Some(crop_h),
+        });
+        self.acked_frames.push((buffer_id, seq, shm_name));
+        true
+    }
+
+    /// Fast path for steady-state video/scroll frames: emits ONLY synchronized Kitty graphics
+    /// updates for visible pane(s) displaying `buffer_id`, with zero `\x1b[2K` or chrome redraw.
+    pub fn render_frame_update(&mut self, buffer_id: BufferId) -> Option<String> {
+        let mut out = String::with_capacity(1024);
+        out.push_str("\x1b[?2026h");
+        if !self.render_full_frame_into(buffer_id, &mut out) {
             return None;
         }
         out.push_str("\x1b[?2026l");
         Some(out)
+    }
+
+    fn clear_pane_patches(&mut self, pane_id: PaneId, out: &mut String) {
+        if let Some(patches) = self.pane_patches.remove(&pane_id) {
+            for p in patches {
+                out.push_str(&self.transmitter.delete_image(p.id));
+            }
+        }
+        if self.pane_patches.is_empty() {
+            self.next_patch_z = INITIAL_PATCH_Z;
+        }
+    }
+
+    fn clear_all_patches(&mut self, out: &mut String) {
+        for (_, patches) in self.pane_patches.drain() {
+            for p in patches {
+                out.push_str(&self.transmitter.delete_image(p.id));
+            }
+        }
+        self.next_patch_z = INITIAL_PATCH_Z;
+    }
+
+    fn sync_pane_patch_crops(&mut self, pane: &PaneRenderSnapshot, out: &mut String) {
+        let Some(patches) = self.pane_patches.get_mut(&pane.pane_id) else {
+            return;
+        };
+        for p in patches.iter_mut() {
+            let new_crop = (p.rect.y < pane.crop_height_px)
+                .then(|| p.rect.height.min(pane.crop_height_px - p.rect.y))
+                .filter(|&h| h > 0);
+            if new_crop == p.placed_crop_h {
+                continue;
+            }
+            match new_crop {
+                None => {
+                    if p.placed_crop_h.is_some() {
+                        out.push_str(&self.transmitter.delete_placement(p.id, 1));
+                        p.placed_crop_h = None;
+                    }
+                }
+                Some(crop_h) => {
+                    let pr = patch_rect_for(self.cell_w, self.cell_h, pane, p.rect, crop_h, p.id, p.z);
+                    out.push_str(
+                        &self
+                            .transmitter
+                            .place_patch(pr, p.placed_crop_h.is_some()),
+                    );
+                    p.placed_crop_h = Some(crop_h);
+                }
+            }
+        }
     }
 
     /// Renders a full window state update wrapped in Synchronized Output (`CSI ? 2026 h/l`).
@@ -155,6 +363,7 @@ impl TuiRenderer {
             for bid in old_ids {
                 out.push_str(&self.transmitter.delete_image(bid.0 as u32));
             }
+            self.clear_all_patches(&mut out);
             self.placed_panes.clear();
             self.prev_border_coords.clear();
             self.prev_prompt_rows = None;
@@ -190,6 +399,7 @@ impl TuiRenderer {
             .collect();
         let mut cleared_rects: Vec<PlacementRect> = Vec::new();
         for pid in stale_panes {
+            self.clear_pane_patches(pid, &mut out);
             if let Some(prev) = self.placed_panes.remove(&pid) {
                 out.push_str(
                     &self
@@ -391,6 +601,9 @@ impl TuiRenderer {
                 || prev.rect.row != rect.row
                 || prev.rect.cols != rect.cols
         });
+        if geometry_changed {
+            self.clear_pane_patches(pane.pane_id, out);
+        }
         if prev_state.is_none() || geometry_changed {
             // Erase prior Loading/Internal text or old border glyphs inside this pane before placing image.
             clear_cell_rect(
@@ -404,6 +617,7 @@ impl TuiRenderer {
 
         let uploaded_here = self.uploaded_seq.get(&buffer_id).copied() == Some(frame.seq);
         if !uploaded_here {
+            self.clear_pane_patches(pane.pane_id, out);
             let replacing = prev_state.is_some();
             let seq = self.transmitter.transmit_and_place(
                 &frame.shm_name,
@@ -440,8 +654,42 @@ impl TuiRenderer {
                         rect,
                     },
                 );
+                if !geometry_changed {
+                    self.sync_pane_patch_crops(pane, out);
+                }
             }
         }
+    }
+}
+
+fn rect_contains(outer: PixelRect, inner: PixelRect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x.saturating_add(inner.width) <= outer.x.saturating_add(outer.width)
+        && inner.y.saturating_add(inner.height) <= outer.y.saturating_add(outer.height)
+}
+
+fn patch_rect_for(
+    cell_w: u16,
+    cell_h: u16,
+    pane: &PaneRenderSnapshot,
+    rect: PixelRect,
+    crop_h: u32,
+    img_id: u32,
+    z: i32,
+) -> PatchRect {
+    let cw = u32::from(cell_w.max(1));
+    let ch = u32::from(cell_h.max(1));
+    PatchRect {
+        col: pane.cell_rect.col.saturating_add((rect.x / cw) as u16),
+        row: pane.cell_rect.row.saturating_add((rect.y / ch) as u16),
+        off_x: rect.x % cw,
+        off_y: rect.y % ch,
+        img_w: rect.width.max(1),
+        img_h: rect.height.max(1),
+        crop_h: crop_h.max(1),
+        img_id,
+        z,
     }
 }
 

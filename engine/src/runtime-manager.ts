@@ -705,6 +705,7 @@ export class RuntimeManager {
             frame = copyNativeImageToShm(
               image,
               dirtyRect,
+              slot.dpr,
               slot.allowPartial,
               slot.wholeSurfaceNext,
               slot.lastFullSize,

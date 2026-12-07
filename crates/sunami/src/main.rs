@@ -5,11 +5,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use sunami::daemon_client::{DaemonRpcConn, default_socket_path};
+use sunami::daemon_client::{DaemonRpcConn, DaemonRpcWriter, default_socket_path};
 use sunami::input_parser::{InputParser, ParsedTerminalInput};
-use sunami::kitty_gfx::encode_osc52_copy;
+use sunami::kitty_gfx::{encode_osc52_copy, unlink_shm_best_effort};
 use sunami::renderer::TuiRenderer;
-use sunami::terminal::{TerminalGuard, TerminalMetrics, contradicts_cell, spawn_signal_watcher};
+use sunami::terminal::{
+    GraphicsTransport, TerminalGuard, TerminalMetrics, contradicts_cell, spawn_signal_watcher,
+};
 use sunami_proto::{BufferId, ClientRequest, DaemonEvent, StorageContext};
 use tokio::sync::mpsc;
 
@@ -227,6 +229,10 @@ async fn run_interactive_tui(
     let (sig_quit_tx, mut sig_quit_rx) = mpsc::unbounded_channel::<()>();
     spawn_signal_watcher(resize_tx, sig_quit_tx)?;
 
+    let supports_patches = caps.identity.takes_patches()
+        && caps.transport != GraphicsTransport::Inline
+        && !caps.wrapper.relayed();
+
     conn.send(&ClientRequest::AttachWindow {
         cols: metrics.cols,
         rows: metrics.rows,
@@ -236,8 +242,21 @@ async fn run_interactive_tui(
         initial_urls,
         context,
         ssh_host,
+        supports_patches,
     })
     .await?;
+
+    let (mut rpc_reader, mut rpc_writer) = conn.into_split();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Result<Option<DaemonEvent>>>();
+    tokio::spawn(async move {
+        loop {
+            let item = rpc_reader.recv().await;
+            let stop = matches!(item, Ok(None) | Err(_));
+            if ev_tx.send(item).is_err() || stop {
+                break;
+            }
+        }
+    });
 
     // Dedicated polling TTY input thread using a self-pipe so exit never deadlocks
     // XNU close(/dev/tty) against a concurrent blocking read(/dev/tty).
@@ -245,12 +264,19 @@ async fn run_interactive_tui(
 
     let mut parser =
         InputParser::with_capabilities(caps.mouse_pixels, (metrics.cell_w, metrics.cell_h));
-    let mut renderer = TuiRenderer::new(caps);
+    let mut renderer = TuiRenderer::with_cell_size(caps, (metrics.cell_w, metrics.cell_h));
     let mut esc_deadline: Option<tokio::time::Instant> = None;
 
     if !initial_pending.is_empty() {
         for parsed in parser.feed(&initial_pending) {
-            handle_parsed_input(&mut conn, &mut metrics, &mut parser, parsed).await?;
+            handle_parsed_input(
+                &mut rpc_writer,
+                &mut metrics,
+                &mut parser,
+                &mut renderer,
+                parsed,
+            )
+            .await?;
         }
         if parser.has_pending_escape() {
             esc_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(25));
@@ -267,8 +293,9 @@ async fn run_interactive_tui(
         };
 
         tokio::select! {
+            biased;
             _ = sig_quit_rx.recv() => {
-                let _ = conn.send(&ClientRequest::DetachWindow).await;
+                let _ = rpc_writer.send(&ClientRequest::DetachWindow).await;
                 break;
             }
             _ = resize_rx.recv() => {
@@ -277,8 +304,9 @@ async fn run_interactive_tui(
                 {
                     metrics = m;
                     parser.set_cell_size(m.cell_w, m.cell_h);
+                    renderer.set_cell_size(m.cell_w, m.cell_h);
                     render_debug(&format!("sigwinch resize metrics={m:?}"));
-                    let _ = conn.send(&ClientRequest::ResizeWindow {
+                    let _ = rpc_writer.send(&ClientRequest::ResizeWindow {
                         cols: m.cols,
                         rows: m.rows,
                         cell_w: m.cell_w,
@@ -292,7 +320,12 @@ async fn run_interactive_tui(
                     break;
                 };
                 for parsed in parser.feed(&bytes) {
-                    handle_parsed_input(&mut conn, &mut metrics, &mut parser, parsed).await?;
+                    handle_parsed_input(&mut rpc_writer, &mut metrics, &mut parser, &mut renderer, parsed).await?;
+                }
+                while let Ok(more) = tty_rx.try_recv() {
+                    for parsed in parser.feed(&more) {
+                        handle_parsed_input(&mut rpc_writer, &mut metrics, &mut parser, &mut renderer, parsed).await?;
+                    }
                 }
                 esc_deadline = if parser.has_pending_escape() {
                     Some(tokio::time::Instant::now() + Duration::from_millis(25))
@@ -303,56 +336,74 @@ async fn run_interactive_tui(
             _ = esc_sleep => {
                 esc_deadline = None;
                 if let Some(parsed) = parser.flush_pending_escape() {
-                    handle_parsed_input(&mut conn, &mut metrics, &mut parser, parsed).await?;
+                    handle_parsed_input(&mut rpc_writer, &mut metrics, &mut parser, &mut renderer, parsed).await?;
                 }
             }
-            maybe_ev = conn.recv() => {
-                let Some(ev) = maybe_ev? else {
+            maybe_ev_res = ev_rx.recv() => {
+                let Some(first) = maybe_ev_res else {
                     break;
                 };
-                match ev {
-                    DaemonEvent::WindowAttached { snapshot, .. } | DaemonEvent::RenderState(snapshot) => {
-                        let seq = renderer.render(&snapshot);
-                        guard.write_frame(seq.as_bytes())?;
-                        ack_consumed_frames(&mut conn, &mut renderer).await?;
-                    }
-                    DaemonEvent::FrameReady {
-                        buffer_id,
-                        shm_name,
-                        byte_len,
-                        width_px,
-                        height_px,
-                        seq,
-                        ..
-                    } => {
-                        renderer.on_frame_ready(
-                            buffer_id,
-                            shm_name,
-                            byte_len,
-                            width_px,
-                            height_px,
-                            seq,
-                        );
-                        if let Some(out) = renderer.render_frame_update(buffer_id) {
-                            render_debug(&format!(
-                                "frame_update buffer={} size={}x{} seq={seq} out_bytes={}",
-                                buffer_id.0, width_px, height_px, out.len()
-                            ));
-                            guard.write_frame(out.as_bytes())?;
+                let mut batch: Vec<DaemonEvent> = Vec::new();
+                let mut terminal_err: Option<anyhow::Error> = None;
+                let mut eof = false;
+                match first {
+                    Ok(Some(ev)) => batch.push(ev),
+                    Ok(None) => eof = true,
+                    Err(e) => terminal_err = Some(e),
+                }
+                if !eof && terminal_err.is_none() {
+                    while let Ok(next) = ev_rx.try_recv() {
+                        match next {
+                            Ok(Some(ev)) => batch.push(ev),
+                            Ok(None) => {
+                                eof = true;
+                                break;
+                            }
+                            Err(e) => {
+                                terminal_err = Some(e);
+                                break;
+                            }
                         }
-                        ack_consumed_frames(&mut conn, &mut renderer).await?;
                     }
-                    DaemonEvent::ClipboardCopy { text, osc52 } => {
-                        if osc52 {
-                            let seq = encode_osc52_copy(&text, caps.wrapper);
+                }
+
+                let mut frame_run: Vec<DaemonEvent> = Vec::new();
+                let mut should_break = false;
+                for ev in batch {
+                    if matches!(ev, DaemonEvent::FrameReady { .. }) {
+                        frame_run.push(ev);
+                        continue;
+                    }
+                    flush_frame_run(&mut frame_run, &mut renderer, &guard, &mut rpc_writer).await?;
+                    match ev {
+                        DaemonEvent::WindowAttached { snapshot, .. } | DaemonEvent::RenderState(snapshot) => {
+                            let seq = renderer.render(&snapshot);
                             guard.write_frame(seq.as_bytes())?;
+                            ack_consumed_frames(&mut rpc_writer, &mut renderer).await?;
                         }
+                        DaemonEvent::ClipboardCopy { text, osc52 } => {
+                            if osc52 {
+                                let seq = encode_osc52_copy(&text, caps.wrapper);
+                                guard.write_frame(seq.as_bytes())?;
+                            }
+                        }
+                        DaemonEvent::SetMouseCapture { enabled } => {
+                            guard.set_mouse_capture(enabled)?;
+                        }
+                        DaemonEvent::Shutdown { .. } => {
+                            should_break = true;
+                            break;
+                        }
+                        _ => {}
                     }
-                    DaemonEvent::SetMouseCapture { enabled } => {
-                        guard.set_mouse_capture(enabled)?;
-                    }
-                    DaemonEvent::Shutdown { .. } => break,
-                    _ => {}
+                }
+                flush_frame_run(&mut frame_run, &mut renderer, &guard, &mut rpc_writer).await?;
+
+                if should_break || eof {
+                    break;
+                }
+                if let Some(err) = terminal_err {
+                    return Err(err);
                 }
             }
         }
@@ -499,9 +550,121 @@ fn select_read_two(fd_a: libc::c_int, fd_b: libc::c_int) -> std::io::Result<(boo
     }
 }
 
-async fn ack_consumed_frames(conn: &mut DaemonRpcConn, renderer: &mut TuiRenderer) -> Result<()> {
+async fn flush_frame_run(
+    run: &mut Vec<DaemonEvent>,
+    renderer: &mut TuiRenderer,
+    guard: &TerminalGuard,
+    rpc_writer: &mut DaemonRpcWriter,
+) -> Result<()> {
+    if run.is_empty() {
+        return Ok(());
+    }
+    let mut last_full_idx: std::collections::HashMap<BufferId, usize> =
+        std::collections::HashMap::new();
+    for (i, ev) in run.iter().enumerate() {
+        if let DaemonEvent::FrameReady {
+            buffer_id,
+            dirty_rect: None,
+            ..
+        } = ev
+        {
+            last_full_idx.insert(*buffer_id, i);
+        }
+    }
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("\x1b[?2026h");
+    let body_start = out.len();
+    let mut extra_acks: Vec<(BufferId, u64, String)> = Vec::new();
+    let mut rendered_full_bufs: std::collections::HashSet<BufferId> =
+        std::collections::HashSet::new();
+
+    for (i, ev) in run.drain(..).enumerate() {
+        let DaemonEvent::FrameReady {
+            buffer_id,
+            shm_name,
+            byte_len,
+            width_px,
+            height_px,
+            seq,
+            dirty_rect,
+            ..
+        } = ev
+        else {
+            continue;
+        };
+
+        if let Some(&cutoff) = last_full_idx.get(&buffer_id)
+            && i < cutoff
+        {
+            unlink_shm_best_effort(&shm_name);
+            extra_acks.push((buffer_id, seq, shm_name));
+            continue;
+        }
+
+        match dirty_rect {
+            None => {
+                renderer.on_frame_ready(
+                    buffer_id,
+                    shm_name,
+                    byte_len,
+                    width_px,
+                    height_px,
+                    seq,
+                );
+                if !rendered_full_bufs.contains(&buffer_id)
+                    && renderer.render_full_frame_into(buffer_id, &mut out)
+                {
+                    rendered_full_bufs.insert(buffer_id);
+                    render_debug(&format!(
+                        "frame_update buffer={} size={}x{} seq={seq} dirty=full",
+                        buffer_id.0, width_px, height_px
+                    ));
+                }
+            }
+            Some(rect) => {
+                let patched = renderer.render_patch_into(
+                    buffer_id,
+                    shm_name,
+                    byte_len,
+                    width_px,
+                    height_px,
+                    rect,
+                    seq,
+                    &mut out,
+                );
+                render_debug(&format!(
+                    "frame_patch buffer={} size={}x{} seq={seq} dirty_rect={},{} {}x{} applied={patched}",
+                    buffer_id.0, width_px, height_px, rect.x, rect.y, rect.width, rect.height
+                ));
+            }
+        }
+    }
+
+    if out.len() > body_start {
+        out.push_str("\x1b[?2026l");
+        guard.write_frame(out.as_bytes())?;
+    }
+
+    for (buffer_id, seq, shm_name) in extra_acks {
+        let _ = rpc_writer
+            .send(&ClientRequest::AckFrame {
+                buffer_id,
+                seq,
+                shm_name,
+            })
+            .await;
+    }
+    ack_consumed_frames(rpc_writer, renderer).await?;
+    Ok(())
+}
+
+async fn ack_consumed_frames(
+    rpc_writer: &mut DaemonRpcWriter,
+    renderer: &mut TuiRenderer,
+) -> Result<()> {
     for (buffer_id, seq, shm_name) in renderer.take_acked_frames() {
-        let _ = conn
+        let _ = rpc_writer
             .send(&ClientRequest::AckFrame {
                 buffer_id,
                 seq,
@@ -513,19 +676,20 @@ async fn ack_consumed_frames(conn: &mut DaemonRpcConn, renderer: &mut TuiRendere
 }
 
 async fn handle_parsed_input(
-    conn: &mut DaemonRpcConn,
+    rpc_writer: &mut DaemonRpcWriter,
     metrics: &mut TerminalMetrics,
     parser: &mut InputParser,
+    renderer: &mut TuiRenderer,
     parsed: ParsedTerminalInput,
 ) -> Result<()> {
     match parsed {
-        ParsedTerminalInput::Key(k) => conn.send(&ClientRequest::KeyInput(k)).await,
+        ParsedTerminalInput::Key(k) => rpc_writer.send(&ClientRequest::KeyInput(k)).await,
         ParsedTerminalInput::Text(text) | ParsedTerminalInput::Paste(text) => {
-            conn.send(&ClientRequest::TextInput { text }).await
+            rpc_writer.send(&ClientRequest::TextInput { text }).await
         }
-        ParsedTerminalInput::Mouse(m) => conn.send(&ClientRequest::MouseInput(m)).await,
+        ParsedTerminalInput::Mouse(m) => rpc_writer.send(&ClientRequest::MouseInput(m)).await,
         ParsedTerminalInput::Focus(focused) => {
-            conn.send(&ClientRequest::FocusChanged { focused }).await
+            rpc_writer.send(&ClientRequest::FocusChanged { focused }).await
         }
         ParsedTerminalInput::Resize {
             cols,
@@ -562,15 +726,17 @@ async fn handle_parsed_input(
             if next != *metrics {
                 *metrics = next;
                 parser.set_cell_size(cell_w, cell_h);
+                renderer.set_cell_size(cell_w, cell_h);
                 render_debug(&format!("in-band resize metrics={next:?}"));
-                conn.send(&ClientRequest::ResizeWindow {
-                    cols: next.cols,
-                    rows: next.rows,
-                    cell_w: next.cell_w,
-                    cell_h: next.cell_h,
-                    dpr: env_dpr(),
-                })
-                .await?;
+                rpc_writer
+                    .send(&ClientRequest::ResizeWindow {
+                        cols: next.cols,
+                        rows: next.rows,
+                        cell_w: next.cell_w,
+                        cell_h: next.cell_h,
+                        dpr: env_dpr(),
+                    })
+                    .await?;
             }
             Ok(())
         }
@@ -584,15 +750,17 @@ async fn handle_parsed_input(
                 metrics.xpixel = metrics.cols.saturating_mul(cell_w);
                 metrics.ypixel = metrics.rows.saturating_mul(cell_h);
                 parser.set_cell_size(cell_w, cell_h);
+                renderer.set_cell_size(cell_w, cell_h);
                 render_debug(&format!("cell_size report metrics={metrics:?}"));
-                conn.send(&ClientRequest::ResizeWindow {
-                    cols: metrics.cols,
-                    rows: metrics.rows,
-                    cell_w: metrics.cell_w,
-                    cell_h: metrics.cell_h,
-                    dpr: env_dpr(),
-                })
-                .await?;
+                rpc_writer
+                    .send(&ClientRequest::ResizeWindow {
+                        cols: metrics.cols,
+                        rows: metrics.rows,
+                        cell_w: metrics.cell_w,
+                        cell_h: metrics.cell_h,
+                        dpr: env_dpr(),
+                    })
+                    .await?;
             }
             Ok(())
         }
