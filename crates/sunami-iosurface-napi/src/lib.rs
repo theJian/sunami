@@ -8,8 +8,8 @@ pub mod swizzle;
 mod tests {
     use std::ptr;
 
-    use crate::iosurface::copy_bgra_bitmap_to_shm;
-    use crate::shm::{MACOS_SHM_MAX_NAME_LEN, unlink_shm, validate_shm_name};
+    use crate::iosurface::{copy_bgra_bitmap_pooled, copy_bgra_bitmap_to_shm};
+    use crate::shm::{MACOS_SHM_MAX_NAME_LEN, cleanup_shm_pool, unlink_shm, validate_shm_name};
     use crate::swizzle::copy_bgra_to_rgba;
 
     #[test]
@@ -82,5 +82,63 @@ mod tests {
         unlink_shm(&shm_name).unwrap();
 
         assert_eq!(read_back, vec![30, 20, 10, 255, 60, 50, 40, 128]);
+    }
+
+    #[test]
+    fn pooled_bitmap_copies_full_and_sub_rect_and_cleans_pool() {
+        // 4x3 BGRA image where pixel (x, y) is (B=x, G=y, R=x*10+y, A=255).
+        let w = 4u32;
+        let h = 3u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                bgra[off] = x as u8;
+                bgra[off + 1] = y as u8;
+                bgra[off + 2] = (x * 10 + y) as u8;
+                bgra[off + 3] = 255;
+            }
+        }
+
+        // First call warms pool and extracts sub-rect (1, 1, 2, 2).
+        let sub = copy_bgra_bitmap_pooled(&bgra, w, h, None, Some((1, 1, 2, 2))).unwrap();
+        assert_eq!(sub.width, 2);
+        assert_eq!(sub.height, 2);
+        assert_eq!(sub.full_width, 4);
+        assert_eq!(sub.full_height, 3);
+        assert_eq!(sub.dirty_x, 1);
+        assert_eq!(sub.dirty_y, 1);
+        assert_eq!(sub.byte_len, 16);
+
+        let c_name = validate_shm_name(&sub.shm_name).unwrap();
+        let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY, 0) };
+        assert!(fd >= 0);
+        let mapped =
+            unsafe { libc::mmap(ptr::null_mut(), 16, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        let got = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), 16).to_vec() };
+        unsafe {
+            libc::munmap(mapped, 16);
+            libc::close(fd);
+        }
+        unlink_shm(&sub.shm_name).unwrap();
+
+        // Expected RGBA for (1,1), (2,1), (1,2), (2,2):
+        assert_eq!(
+            got,
+            vec![
+                11, 1, 1, 255, // (1,1)
+                21, 1, 2, 255, // (2,1)
+                12, 2, 1, 255, // (1,2)
+                22, 2, 2, 255, // (2,2)
+            ]
+        );
+
+        // Give refill worker a moment and do a pooled full-frame copy, then clean pool.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let full = copy_bgra_bitmap_pooled(&bgra, w, h, None, None).unwrap();
+        assert_eq!(full.byte_len, 48);
+        unlink_shm(&full.shm_name).unwrap();
+        cleanup_shm_pool();
     }
 }

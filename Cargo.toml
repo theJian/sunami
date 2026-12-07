@@ -13,6 +13,12 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[profile.dev.package.sunami-iosurface-napi]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
 [workspace.dependencies]
 anyhow = "1.0"
 arboard = "3.7"

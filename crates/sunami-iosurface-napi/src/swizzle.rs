@@ -6,37 +6,28 @@ pub fn copy_bgra_to_rgba(
     height: usize,
     dst: &mut [u8],
 ) -> Result<(), String> {
-    let row_bytes = width
-        .checked_mul(4)
-        .ok_or_else(|| "image width overflow".to_string())?;
-    let expected_dst = row_bytes
-        .checked_mul(height)
-        .ok_or_else(|| "image byte length overflow".to_string())?;
-    if dst.len() < expected_dst {
-        return Err(format!(
-            "destination buffer too small: {} < {expected_dst}",
-            dst.len()
-        ));
-    }
-    if src_stride < row_bytes {
-        return Err(format!("source stride {src_stride} < row bytes {row_bytes}"));
-    }
-    if height > 0 {
-        let min_src = (height - 1)
-            .checked_mul(src_stride)
-            .and_then(|v| v.checked_add(row_bytes))
-            .ok_or_else(|| "source size overflow".to_string())?;
-        if src.len() < min_src {
-            return Err(format!("source buffer too small: {} < {min_src}", src.len()));
-        }
-    }
+    copy_bgra_rect_to_rgba(src, src_stride, 0, 0, width, height, dst)
+}
 
-    for y in 0..height {
-        let s_off = y * src_stride;
-        let d_off = y * row_bytes;
-        let s_row = &src[s_off..s_off + row_bytes];
-        let d_row = &mut dst[d_off..d_off + row_bytes];
-        swizzle_row_bgra_to_rgba(s_row, d_row);
+/// Swizzles the sub-rectangle `(x..x+width, y..y+height)` from BGRA into packed RGBA.
+pub fn copy_bgra_rect_to_rgba(
+    src: &[u8],
+    src_stride: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let row_bytes = validate_rect_bounds(src.len(), src_stride, x, y, width, height, dst.len())?;
+    let x_off = x * 4;
+    for row in 0..height {
+        let s_off = (y + row) * src_stride + x_off;
+        let d_off = row * row_bytes;
+        swizzle_row_bgra_to_rgba(
+            &src[s_off..s_off + row_bytes],
+            &mut dst[d_off..d_off + row_bytes],
+        );
     }
     Ok(())
 }
@@ -49,37 +40,71 @@ pub fn copy_rgba_rows(
     height: usize,
     dst: &mut [u8],
 ) -> Result<(), String> {
+    copy_rgba_rect_rows(src, src_stride, 0, 0, width, height, dst)
+}
+
+/// Copies the sub-rectangle `(x..x+width, y..y+height)` from RGBA into tightly packed RGBA.
+pub fn copy_rgba_rect_rows(
+    src: &[u8],
+    src_stride: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let row_bytes = validate_rect_bounds(src.len(), src_stride, x, y, width, height, dst.len())?;
+    let x_off = x * 4;
+    for row in 0..height {
+        let s_off = (y + row) * src_stride + x_off;
+        let d_off = row * row_bytes;
+        dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+    }
+    Ok(())
+}
+
+fn validate_rect_bounds(
+    src_len: usize,
+    src_stride: usize,
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    dst_len: usize,
+) -> Result<usize, String> {
     let row_bytes = width
         .checked_mul(4)
         .ok_or_else(|| "image width overflow".to_string())?;
     let expected_dst = row_bytes
         .checked_mul(height)
         .ok_or_else(|| "image byte length overflow".to_string())?;
-    if dst.len() < expected_dst {
+    if dst_len < expected_dst {
         return Err(format!(
-            "destination buffer too small: {} < {expected_dst}",
-            dst.len()
+            "destination buffer too small: {dst_len} < {expected_dst}"
         ));
     }
-    if src_stride < row_bytes {
-        return Err(format!("source stride {src_stride} < row bytes {row_bytes}"));
+    let x_end_bytes = x
+        .checked_add(width)
+        .and_then(|end| end.checked_mul(4))
+        .ok_or_else(|| "source rect overflow".to_string())?;
+    if src_stride < x_end_bytes {
+        return Err(format!(
+            "source stride {src_stride} < row end bytes {x_end_bytes}"
+        ));
     }
     if height > 0 {
-        let min_src = (height - 1)
+        let last_row = y
+            .checked_add(height - 1)
+            .ok_or_else(|| "source row overflow".to_string())?;
+        let min_src = last_row
             .checked_mul(src_stride)
-            .and_then(|v| v.checked_add(row_bytes))
+            .and_then(|v| v.checked_add(x_end_bytes))
             .ok_or_else(|| "source size overflow".to_string())?;
-        if src.len() < min_src {
-            return Err(format!("source buffer too small: {} < {min_src}", src.len()));
+        if src_len < min_src {
+            return Err(format!("source buffer too small: {src_len} < {min_src}"));
         }
     }
-
-    for y in 0..height {
-        let s_off = y * src_stride;
-        let d_off = y * row_bytes;
-        dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
-    }
-    Ok(())
+    Ok(row_bytes)
 }
 
 #[inline]

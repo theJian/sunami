@@ -6,7 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "copy-native": "mkdir -p native && cp ../target/debug/libsunami_iosurface_napi.dylib native/iosurface_shm.node",
+    "copy-native": "mkdir -p native && cp ../target/release/libsunami_iosurface_napi.dylib native/iosurface_shm.node",
     "verify-osr": "node scripts/verify-osr.mjs"
   },
   "dependencies": {

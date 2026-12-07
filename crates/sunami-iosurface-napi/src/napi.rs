@@ -3,8 +3,11 @@
 use std::ffi::{CString, c_char, c_void};
 use std::ptr;
 
-use crate::iosurface::{FrameCopyStats, copy_bgra_bitmap_to_shm, copy_iosurface_buf_to_shm};
-use crate::shm::unlink_shm;
+use crate::iosurface::{
+    FrameCopyStats, PooledFrameCopyStats, copy_bgra_bitmap_pooled, copy_bgra_bitmap_to_shm,
+    copy_iosurface_buf_to_shm, copy_iosurface_pooled,
+};
+use crate::shm::{cleanup_shm_pool, unlink_shm};
 
 type napi_env = *mut c_void;
 type napi_value = *mut c_void;
@@ -56,6 +59,12 @@ unsafe extern "C" {
     fn napi_typeof(env: napi_env, value: napi_value, result: *mut i32) -> napi_status;
     fn napi_create_object(env: napi_env, result: *mut napi_value) -> napi_status;
     fn napi_create_uint32(env: napi_env, value: u32, result: *mut napi_value) -> napi_status;
+    fn napi_create_string_utf8(
+        env: napi_env,
+        str_: *const c_char,
+        length: usize,
+        result: *mut napi_value,
+    ) -> napi_status;
     fn napi_get_undefined(env: napi_env, result: *mut napi_value) -> napi_status;
     fn napi_throw_error(env: napi_env, code: *const c_char, msg: *const c_char) -> napi_status;
 }
@@ -140,6 +149,71 @@ fn stats_to_js_object(env: napi_env, stats: FrameCopyStats) -> napi_value {
         }
     }
     obj
+}
+
+fn pooled_stats_to_js_object(env: napi_env, stats: PooledFrameCopyStats) -> napi_value {
+    let mut obj: napi_value = ptr::null_mut();
+    if unsafe { napi_create_object(env, &mut obj) } != NAPI_OK {
+        return throw_js_error(env, "napi_create_object failed");
+    }
+
+    let mut js_name: napi_value = ptr::null_mut();
+    if unsafe {
+        napi_create_string_utf8(
+            env,
+            stats.shm_name.as_ptr().cast::<c_char>(),
+            stats.shm_name.len(),
+            &mut js_name,
+        )
+    } != NAPI_OK
+    {
+        return throw_js_error(env, "napi_create_string_utf8 failed");
+    }
+    if unsafe { napi_set_named_property(env, obj, c"shmName".as_ptr(), js_name) } != NAPI_OK {
+        return throw_js_error(env, "napi_set_named_property failed");
+    }
+
+    let pairs = [
+        (c"width", stats.width),
+        (c"height", stats.height),
+        (c"fullWidth", stats.full_width),
+        (c"fullHeight", stats.full_height),
+        (c"dirtyX", stats.dirty_x),
+        (c"dirtyY", stats.dirty_y),
+        (c"byteLen", stats.byte_len),
+    ];
+    for (key, value) in pairs {
+        let mut js_num: napi_value = ptr::null_mut();
+        if unsafe { napi_create_uint32(env, value, &mut js_num) } != NAPI_OK {
+            return throw_js_error(env, "napi_create_uint32 failed");
+        }
+        if unsafe { napi_set_named_property(env, obj, key.as_ptr(), js_num) } != NAPI_OK {
+            return throw_js_error(env, "napi_set_named_property failed");
+        }
+    }
+    obj
+}
+
+fn read_optional_rect(
+    env: napi_env,
+    args: &[napi_value],
+) -> Result<Option<(u32, u32, u32, u32)>, String> {
+    if args.is_empty() {
+        return Ok(None);
+    }
+    let Some(x) = read_optional_uint32(env, args[0])? else {
+        return Ok(None);
+    };
+    if args.len() < 4 {
+        return Err("dirty rect requires all 4 args (x, y, w, h)".to_string());
+    }
+    let y = read_optional_uint32(env, args[1])?
+        .ok_or_else(|| "dirty rect y must be a uint32".to_string())?;
+    let w = read_optional_uint32(env, args[2])?
+        .ok_or_else(|| "dirty rect w must be a uint32".to_string())?;
+    let h = read_optional_uint32(env, args[3])?
+        .ok_or_else(|| "dirty rect h must be a uint32".to_string())?;
+    Ok(Some((x, y, w, h)))
 }
 
 unsafe extern "C" fn js_copy_iosurface_to_shm(
@@ -272,15 +346,128 @@ unsafe extern "C" fn js_unlink_shm(env: napi_env, info: napi_callback_info) -> n
     undef
 }
 
+unsafe extern "C" fn js_copy_iosurface_pooled(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let mut argc = 6usize;
+    let mut argv = [ptr::null_mut(); 6];
+    if unsafe {
+        napi_get_cb_info(
+            env,
+            info,
+            &mut argc,
+            argv.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } != NAPI_OK
+        || argc < 1
+    {
+        return throw_js_error(
+            env,
+            "copyIosurfacePooled(ioSurfaceBuf, pixelFormat?, x?, y?, w?, h?) requires at least 1 arg",
+        );
+    }
+
+    let buf = match read_buffer_arg(env, argv[0]) {
+        Ok(b) => b,
+        Err(e) => return throw_js_error(env, &e),
+    };
+    let hint_rgba = if argc >= 2 {
+        read_utf8_arg(env, argv[1])
+            .map(|fmt| fmt.eq_ignore_ascii_case("rgba"))
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let rect = match read_optional_rect(env, &argv[2..argc.min(6)]) {
+        Ok(r) => r,
+        Err(e) => return throw_js_error(env, &e),
+    };
+
+    match copy_iosurface_pooled(buf, hint_rgba, rect) {
+        Ok(stats) => pooled_stats_to_js_object(env, stats),
+        Err(e) => throw_js_error(env, &e),
+    }
+}
+
+unsafe extern "C" fn js_copy_bitmap_pooled(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let mut argc = 8usize;
+    let mut argv = [ptr::null_mut(); 8];
+    if unsafe {
+        napi_get_cb_info(
+            env,
+            info,
+            &mut argc,
+            argv.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } != NAPI_OK
+        || argc < 3
+    {
+        return throw_js_error(
+            env,
+            "copyBitmapPooled(bitmapBuf, width, height, stride?, x?, y?, w?, h?) requires at least 3 args",
+        );
+    }
+
+    let buf = match read_buffer_arg(env, argv[0]) {
+        Ok(b) => b,
+        Err(e) => return throw_js_error(env, &e),
+    };
+    let width = match read_optional_uint32(env, argv[1]) {
+        Ok(Some(v)) => v,
+        _ => return throw_js_error(env, "width must be a uint32"),
+    };
+    let height = match read_optional_uint32(env, argv[2]) {
+        Ok(Some(v)) => v,
+        _ => return throw_js_error(env, "height must be a uint32"),
+    };
+    let stride = if argc >= 4 {
+        match read_optional_uint32(env, argv[3]) {
+            Ok(v) => v,
+            Err(e) => return throw_js_error(env, &e),
+        }
+    } else {
+        None
+    };
+    let rect = match read_optional_rect(env, &argv[4..argc.min(8)]) {
+        Ok(r) => r,
+        Err(e) => return throw_js_error(env, &e),
+    };
+
+    match copy_bgra_bitmap_pooled(buf, width, height, stride, rect) {
+        Ok(stats) => pooled_stats_to_js_object(env, stats),
+        Err(e) => throw_js_error(env, &e),
+    }
+}
+
+unsafe extern "C" fn js_cleanup_shm_pool(env: napi_env, _info: napi_callback_info) -> napi_value {
+    cleanup_shm_pool();
+    let mut undef: napi_value = ptr::null_mut();
+    unsafe {
+        napi_get_undefined(env, &mut undef);
+    }
+    undef
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn napi_register_module_v1(
     env: napi_env,
     exports: napi_value,
 ) -> napi_value {
-    let fns: [(&str, &std::ffi::CStr, napi_callback); 3] = [
+    let fns: [(&str, &std::ffi::CStr, napi_callback); 6] = [
         ("copyIosurfaceToShm", c"copyIosurfaceToShm", js_copy_iosurface_to_shm),
         ("copyBitmapToShm", c"copyBitmapToShm", js_copy_bitmap_to_shm),
+        ("copyIosurfacePooled", c"copyIosurfacePooled", js_copy_iosurface_pooled),
+        ("copyBitmapPooled", c"copyBitmapPooled", js_copy_bitmap_pooled),
         ("unlinkShm", c"unlinkShm", js_unlink_shm),
+        ("cleanupShmPool", c"cleanupShmPool", js_cleanup_shm_pool),
     ];
 
     for (name, c_name, cb) in fns {
