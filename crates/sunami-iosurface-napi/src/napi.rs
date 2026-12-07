@@ -381,7 +381,8 @@ unsafe extern "C" fn js_copy_iosurface_pooled(
     } else {
         false
     };
-    let rect = match read_optional_rect(env, &argv[2..argc.min(6)]) {
+    let rect_args = if argc > 2 { &argv[2..argc.min(6)] } else { &[] };
+    let rect = match read_optional_rect(env, rect_args) {
         Ok(r) => r,
         Err(e) => return throw_js_error(env, &e),
     };
@@ -436,7 +437,8 @@ unsafe extern "C" fn js_copy_bitmap_pooled(
     } else {
         None
     };
-    let rect = match read_optional_rect(env, &argv[4..argc.min(8)]) {
+    let rect_args = if argc > 4 { &argv[4..argc.min(8)] } else { &[] };
+    let rect = match read_optional_rect(env, rect_args) {
         Ok(r) => r,
         Err(e) => return throw_js_error(env, &e),
     };
