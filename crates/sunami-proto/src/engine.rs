@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    BufferId, HeadingItem, HintItem, KeyCode, Modifiers, MouseEvent, ProxyConfig, RuntimeGen,
-    ViewportSpec,
+    BufferId, HeadingItem, HintItem, KeyCode, Modifiers, MouseEvent, PixelRect, ProxyConfig,
+    RuntimeGen, ViewportSpec,
 };
 
 /// Input forwarded to an Electron `WebContents`.
@@ -41,6 +41,8 @@ pub enum EngineRequest {
         max_fps: u32,
         blocker_enabled: bool,
         no_script_enabled: bool,
+        #[serde(default)]
+        allow_partial: bool,
     },
     DestroyRuntime {
         buffer_id: BufferId,
@@ -75,6 +77,8 @@ pub enum EngineRequest {
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
         enabled: bool,
+        #[serde(default)]
+        allow_partial: bool,
     },
     SendInput {
         buffer_id: BufferId,
@@ -272,6 +276,8 @@ pub enum EngineEvent {
         width_px: u32,
         height_px: u32,
         seq: u64,
+        #[serde(default)]
+        dirty_rect: Option<PixelRect>,
     },
     NavigationCommitted {
         buffer_id: BufferId,

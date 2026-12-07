@@ -8,8 +8,8 @@ use sunami_proto::{
     BufferId, BufferLifecycle, Direction, DownloadState, EngineEvent, EngineInputEvent,
     HistoryNodeId, InputMode, InternalBufferKind, JsDialogKind, KeyEvent, KeyEventKind,
     MouseButton, MouseEvent, MouseEventKind, PaneContentSnapshot, PaneId,
-    PaneRenderSnapshot, RuntimeGen, SplitAxis, StatusBarSnapshot, StorageContext, ViewportSpec,
-    WindowId, WindowRenderSnapshot,
+    PaneRenderSnapshot, PixelRect, RuntimeGen, SplitAxis, StatusBarSnapshot, StorageContext,
+    ViewportSpec, WindowId, WindowRenderSnapshot,
 };
 
 use crate::buffer::{FrameMeta, WebBuffer};
@@ -54,6 +54,7 @@ pub struct WindowState {
     pub default_context: StorageContext,
     pub ssh_disconnected: bool,
     pub last_focused_web_buffer: Option<BufferId>,
+    pub supports_patches: bool,
 }
 
 /// Side effects returned from `BrowserApp` to the daemon server loop.
@@ -69,6 +70,7 @@ pub enum AppEffect {
         width_px: u32,
         height_px: u32,
         seq: u64,
+        dirty_rect: Option<PixelRect>,
     },
     ClipboardCopy {
         window_id: WindowId,
@@ -246,6 +248,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         initial_urls: Vec<String>,
         context: StorageContext,
         _ssh_host: Option<String>,
+        supports_patches: bool,
     ) -> Result<(WindowId, WindowRenderSnapshot)> {
         let dpr = resolve_effective_dpr(dpr, self.engine_display_scale, cell_w, cell_h);
         let now = Utc::now().timestamp();
@@ -293,6 +296,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             default_context: context,
             ssh_disconnected: false,
             last_focused_web_buffer: Some(buf_id),
+            supports_patches,
         };
         self.windows.insert(win_id, win);
         self.viewport_owners.set_owner(buf_id, win_id, pane_id);
@@ -444,6 +448,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 height_px: pixel_rect.height.max(240),
                 dpr,
             };
+            let allow_partial = self.allow_partial_for_buffer(buf_id);
             self.engine
                 .create_runtime(CreateRuntimeParams {
                     buffer_id: buf_id,
@@ -456,6 +461,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     max_fps: self.config.general.max_fps,
                     blocker_enabled,
                     no_script_enabled,
+                    allow_partial,
                 })
                 .await?;
         } else if is_owner
@@ -474,28 +480,51 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     },
                 )
                 .await?;
-            self.engine.set_painting(buf_id, runtime_gen, true).await?;
+            let allow_partial = self.allow_partial_for_buffer(buf_id);
+            self.engine
+                .set_painting(buf_id, runtime_gen, true, allow_partial)
+                .await?;
         }
 
         Ok(())
     }
 
-    async fn reconcile_visibility_and_painting(&mut self) -> Result<()> {
-        let mut visible: std::collections::HashSet<BufferId> = std::collections::HashSet::new();
+    fn allow_partial_for_buffer(&self, buffer_id: BufferId) -> bool {
+        let mut visible_pane_count = 0usize;
+        let mut all_support_patches = true;
         for win in self.windows.values() {
             for leaf in win.pane_tree.root.leaves() {
-                if let PaneTarget::WebBuffer(bid) = leaf.target {
-                    visible.insert(bid);
+                if leaf.target == PaneTarget::WebBuffer(buffer_id) {
+                    visible_pane_count += 1;
+                    all_support_patches &= win.supports_patches;
                 }
             }
         }
-        let pairs: Vec<(BufferId, RuntimeGen, bool)> = self
+        visible_pane_count == 1 && all_support_patches
+    }
+
+    async fn reconcile_visibility_and_painting(&mut self) -> Result<()> {
+        let pairs: Vec<(BufferId, RuntimeGen, bool, bool)> = self
             .buffers
             .iter()
-            .filter_map(|(&id, b)| b.active_runtime.map(|rg| (id, rg, visible.contains(&id))))
+            .filter_map(|(&id, b)| {
+                b.active_runtime.map(|rg| {
+                    let mut visible_count = 0usize;
+                    let mut all_support = true;
+                    for win in self.windows.values() {
+                        for leaf in win.pane_tree.root.leaves() {
+                            if leaf.target == PaneTarget::WebBuffer(id) {
+                                visible_count += 1;
+                                all_support &= win.supports_patches;
+                            }
+                        }
+                    }
+                    (id, rg, visible_count > 0, visible_count == 1 && all_support)
+                })
+            })
             .collect();
-        for (id, rg, en) in pairs {
-            let _ = self.engine.set_painting(id, rg, en).await;
+        for (id, rg, en, allow_partial) in pairs {
+            let _ = self.engine.set_painting(id, rg, en, allow_partial).await;
         }
         Ok(())
     }
@@ -2095,6 +2124,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 width_px,
                 height_px,
                 seq,
+                dirty_rect,
             } => {
                 let Some(buf) = self.buffers.get_mut(&buffer_id) else {
                     return Ok(effects);
@@ -2102,14 +2132,16 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 if !buf.accept_event(runtime_gen) {
                     return Ok(effects);
                 }
-                buf.last_frame = Some(FrameMeta {
-                    runtime_gen,
-                    shm_name: shm_name.clone(),
-                    byte_len,
-                    width_px,
-                    height_px,
-                    seq,
-                });
+                if dirty_rect.is_none() {
+                    buf.last_frame = Some(FrameMeta {
+                        runtime_gen,
+                        shm_name: shm_name.clone(),
+                        byte_len,
+                        width_px,
+                        height_px,
+                        seq,
+                    });
+                }
                 for (&wid, win) in &self.windows {
                     if win
                         .pane_tree
@@ -2127,6 +2159,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                             width_px,
                             height_px,
                             seq,
+                            dirty_rect,
                         });
                     }
                 }

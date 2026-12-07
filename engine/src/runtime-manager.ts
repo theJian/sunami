@@ -12,7 +12,7 @@ import {
   type Modifiers,
 } from "./protocol";
 import { applyPartitionProxy } from "./proxy";
-import { copyNativeImageToShm, copySharedTextureToShm } from "./shm";
+import { cleanupShmPool, copyNativeImageToShm, copySharedTextureToShm } from "./shm";
 
 interface RuntimeSlot {
   bufferId: number;
@@ -21,8 +21,12 @@ interface RuntimeSlot {
   win: BrowserWindow;
   gpuOsr: boolean;
   painting: boolean;
+  allowPartial: boolean;
+  focused: boolean;
   dpr: number;
   wholeSurfaceNext: boolean;
+  lastFullSize: { width: number; height: number } | null;
+  patchesSinceFull: number;
   lastMouseX: number;
   lastMouseY: number;
   cssCounter: number;
@@ -190,6 +194,8 @@ export class RuntimeManager {
           const size = cssSize(req.viewport.width_px, req.viewport.height_px, slot.dpr);
           slot.win.setContentSize(size.width, size.height, false);
           slot.wholeSurfaceNext = true;
+          slot.patchesSinceFull = 0;
+          slot.lastFullSize = null;
           slot.win.webContents.invalidate();
         }
         break;
@@ -197,14 +203,22 @@ export class RuntimeManager {
       case "set_painting": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
         if (slot) {
+          const wasPainting = slot.painting;
+          const wasPartial = slot.allowPartial;
           slot.painting = req.enabled;
+          slot.allowPartial = Boolean(req.allow_partial);
           if (req.enabled) {
-            slot.wholeSurfaceNext = true;
-            slot.win.focus();
-            slot.win.webContents.focus();
-            slot.win.webContents.startPainting();
-            slot.win.webContents.invalidate();
+            if (!wasPainting || (wasPartial && !slot.allowPartial)) {
+              slot.wholeSurfaceNext = true;
+              slot.patchesSinceFull = 0;
+              if (!wasPainting) {
+                this.focusSlot(slot);
+                slot.win.webContents.startPainting();
+              }
+              slot.win.webContents.invalidate();
+            }
           } else {
+            slot.focused = false;
             slot.win.webContents.stopPainting();
           }
         }
@@ -498,6 +512,7 @@ export class RuntimeManager {
           const slot = this.runtimes.get(bid);
           if (slot) await this.destroyRuntime(bid, slot.runtimeGen, false);
         }
+        cleanupShmPool();
         process.exit(0);
     }
   }
@@ -638,8 +653,12 @@ export class RuntimeManager {
       win,
       gpuOsr: req.gpu_osr,
       painting: true,
+      allowPartial: Boolean(req.allow_partial),
+      focused: false,
       dpr,
       wholeSurfaceNext: true,
+      lastFullSize: null,
+      patchesSinceFull: 0,
       lastMouseX: 0,
       lastMouseY: 0,
       cssCounter: 0,
@@ -666,7 +685,7 @@ export class RuntimeManager {
 
     win.webContents.on(
       "paint",
-      (event: Event & { texture?: OffscreenSharedTexture }, _dirtyRect, image: NativeImage) => {
+      (event: Event & { texture?: OffscreenSharedTexture }, dirtyRect, image: NativeImage) => {
         if (!slot.painting) {
           if (event.texture) event.texture.release();
           return;
@@ -675,12 +694,31 @@ export class RuntimeManager {
         try {
           let frame = null;
           if (slot.gpuOsr && event.texture) {
-            frame = copySharedTextureToShm(event.texture, slot.wholeSurfaceNext);
+            frame = copySharedTextureToShm(
+              event.texture,
+              slot.allowPartial,
+              slot.wholeSurfaceNext,
+              slot.lastFullSize,
+              slot.patchesSinceFull
+            );
           } else {
-            frame = copyNativeImageToShm(image);
+            frame = copyNativeImageToShm(
+              image,
+              dirtyRect,
+              slot.allowPartial,
+              slot.wholeSurfaceNext,
+              slot.lastFullSize,
+              slot.patchesSinceFull
+            );
           }
           if (frame) {
             slot.wholeSurfaceNext = false;
+            if (frame.dirtyRect) {
+              slot.patchesSinceFull += 1;
+            } else {
+              slot.lastFullSize = { width: frame.widthPx, height: frame.heightPx };
+              slot.patchesSinceFull = 0;
+            }
             emitEvent({
               type: "frame_ready",
               buffer_id: slot.bufferId,
@@ -690,6 +728,7 @@ export class RuntimeManager {
               width_px: frame.widthPx,
               height_px: frame.heightPx,
               seq: frame.seq,
+              dirty_rect: frame.dirtyRect,
             });
           }
         } catch (err) {
@@ -818,8 +857,7 @@ export class RuntimeManager {
 
     const initialUrl = req.url || "about:blank";
     void win.loadURL(initialUrl).catch(() => {});
-    win.focus();
-    win.webContents.focus();
+    this.focusSlot(slot);
     void this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, initialUrl).catch((err) => {
       process.stderr.write(`[sunami-engine] CDP attach warning: ${String(err)}\n`);
     });
@@ -889,10 +927,19 @@ export class RuntimeManager {
     });
   }
 
-  private dispatchInput(slot: RuntimeSlot, input: EngineInputEvent): void {
+  private focusSlot(slot: RuntimeSlot): void {
+    if (slot.focused) return;
+    for (const s of this.runtimes.values()) {
+      if (s !== slot) s.focused = false;
+    }
     slot.win.focus();
+    slot.win.webContents.focus();
+    slot.focused = true;
+  }
+
+  private dispatchInput(slot: RuntimeSlot, input: EngineInputEvent): void {
+    this.focusSlot(slot);
     const wc = slot.win.webContents;
-    wc.focus();
     if (input.type === "key_down" || input.type === "key_up") {
       const keyCode = mapKeyCode(input.code);
       const modifiers = mapModifiers(input.modifiers);

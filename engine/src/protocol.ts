@@ -76,6 +76,7 @@ export type EngineRequest =
       max_fps: number;
       blocker_enabled: boolean;
       no_script_enabled: boolean;
+      allow_partial?: boolean;
     }
   | {
       type: "destroy_runtime";
@@ -88,7 +89,13 @@ export type EngineRequest =
   | { type: "reload"; buffer_id: number; runtime_gen: number; ignore_cache: boolean }
   | { type: "stop"; buffer_id: number; runtime_gen: number }
   | { type: "resize_viewport"; buffer_id: number; runtime_gen: number; viewport: ViewportSpec }
-  | { type: "set_painting"; buffer_id: number; runtime_gen: number; enabled: boolean }
+  | {
+      type: "set_painting";
+      buffer_id: number;
+      runtime_gen: number;
+      enabled: boolean;
+      allow_partial?: boolean;
+    }
   | { type: "send_input"; buffer_id: number; runtime_gen: number; input: EngineInputEvent }
   | { type: "insert_text"; buffer_id: number; runtime_gen: number; text: string }
   | { type: "query_hints"; req_id: number; buffer_id: number; runtime_gen: number; chars: string }
@@ -142,6 +149,7 @@ export type EngineEvent =
       width_px: number;
       height_px: number;
       seq: number;
+      dirty_rect: { x: number; y: number; width: number; height: number } | null;
     }
   | {
       type: "navigation_committed";

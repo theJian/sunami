@@ -21,6 +21,7 @@ pub struct CreateRuntimeParams {
     pub max_fps: u32,
     pub blocker_enabled: bool,
     pub no_script_enabled: bool,
+    pub allow_partial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,7 @@ pub trait EngineAdapter: Send + Sync {
         id: BufferId,
         runtime_gen: RuntimeGen,
         enabled: bool,
+        allow_partial: bool,
     ) -> Result<()>;
     async fn send_input(
         &self,
@@ -179,6 +181,7 @@ pub enum MockCall {
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
         enabled: bool,
+        allow_partial: bool,
     },
     SendInput {
         buffer_id: BufferId,
@@ -363,11 +366,13 @@ impl EngineAdapter for MockEngineAdapter {
         id: BufferId,
         runtime_gen: RuntimeGen,
         enabled: bool,
+        allow_partial: bool,
     ) -> Result<()> {
         self.state.lock().unwrap().calls.push(MockCall::SetPainting {
             buffer_id: id,
             runtime_gen,
             enabled,
+            allow_partial,
         });
         Ok(())
     }

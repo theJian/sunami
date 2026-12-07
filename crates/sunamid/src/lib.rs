@@ -78,6 +78,7 @@ mod tests {
                     name: "default".to_string(),
                 },
                 ssh_host: None,
+                supports_patches: false,
             },
         )
         .await

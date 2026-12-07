@@ -427,6 +427,7 @@ mod tests {
                     name: "default".to_string(),
                 },
                 None,
+                true,
             )
             .await
             .unwrap();

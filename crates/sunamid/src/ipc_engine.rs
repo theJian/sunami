@@ -424,6 +424,7 @@ impl EngineAdapter for ElectronEngineAdapter {
             max_fps: req.max_fps,
             blocker_enabled: req.blocker_enabled,
             no_script_enabled: req.no_script_enabled,
+            allow_partial: req.allow_partial,
         })
         .await?;
         Ok(())
@@ -502,11 +503,13 @@ impl EngineAdapter for ElectronEngineAdapter {
         id: BufferId,
         runtime_gen: RuntimeGen,
         enabled: bool,
+        allow_partial: bool,
     ) -> Result<()> {
         self.send_only(&EngineRequest::SetPainting {
             buffer_id: id,
             runtime_gen,
             enabled,
+            allow_partial,
         })
         .await
     }

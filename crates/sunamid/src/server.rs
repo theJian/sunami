@@ -198,6 +198,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     initial_urls,
                     context,
                     ssh_host,
+                    supports_patches,
                 } => {
                     if let Some(host) = ssh_host.as_deref() {
                         let part = context.partition_name();
@@ -229,6 +230,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                             initial_urls,
                             context,
                             ssh_host,
+                            supports_patches,
                         )
                         .await
                     {
@@ -592,6 +594,7 @@ fn dispatch_effects<E: EngineAdapter>(
                 width_px,
                 height_px,
                 seq,
+                dirty_rect,
             } => {
                 if let Some(ch) = window_to_conn.get(&window_id).and_then(|c| clients.get(c)) {
                     let target_shm = if !frame_primary_used {
@@ -609,6 +612,7 @@ fn dispatch_effects<E: EngineAdapter>(
                             width_px,
                             height_px,
                             seq,
+                            dirty_rect,
                         });
                     }
                 }

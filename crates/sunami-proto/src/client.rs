@@ -5,7 +5,7 @@ use crate::types::{
     PaneId, PixelRect, RuntimeGen, StorageContext, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Requests sent from a `sunami` TTY/CLI client to `sunamid`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,8 @@ pub enum ClientRequest {
         initial_urls: Vec<String>,
         context: StorageContext,
         ssh_host: Option<String>,
+        #[serde(default)]
+        supports_patches: bool,
     },
     DetachWindow,
     ResizeWindow {
@@ -80,6 +82,8 @@ pub enum DaemonEvent {
         width_px: u32,
         height_px: u32,
         seq: u64,
+        #[serde(default)]
+        dirty_rect: Option<PixelRect>,
     },
     ClipboardCopy {
         text: String,
