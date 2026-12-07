@@ -193,18 +193,12 @@ async fn handle_subcommand(
                 }
             }
             DaemonAction::Stop => {
-                let mut conn = DaemonRpcConn::connect_existing(socket_path).await?;
-                conn.send(&ClientRequest::DaemonStop).await?;
-                if let Some(reply) = conn.recv().await? {
+                if let Some(reply) = DaemonRpcConn::stop_daemon(socket_path).await? {
                     println!("{}", serde_json::to_string_pretty(&reply)?);
                 }
             }
             DaemonAction::Restart => {
-                if let Ok(mut conn) = DaemonRpcConn::connect_existing(socket_path).await {
-                    let _ = conn.send(&ClientRequest::DaemonStop).await;
-                    let _ = conn.recv().await;
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
+                let _ = DaemonRpcConn::stop_daemon(socket_path).await;
                 let _ =
                     DaemonRpcConn::connect_or_autostart(socket_path, disable_gpu_osr).await?;
                 println!("sunamid restarted");

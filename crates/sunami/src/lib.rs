@@ -471,4 +471,104 @@ mod tests {
         assert_eq!(mirror_out.matches("a=T,").count(), 1);
         assert_eq!(mirror_out.matches("a=p,").count(), 1);
     }
+
+    #[tokio::test]
+    async fn daemon_client_stops_stale_daemon_on_protocol_mismatch() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use sunami_proto::{ClientRequest, DaemonEvent, read_frame, write_frame};
+        use tokio::io::BufReader;
+        use tokio::net::UnixListener;
+
+        let dir = std::path::PathBuf::from(format!("/tmp/smm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        struct DirCleanup(std::path::PathBuf);
+        impl Drop for DirCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = DirCleanup(dir.clone());
+
+        // 1. connect_or_autostart detects ProtocolMismatch after Hello and sends DaemonStop.
+        let sock_mismatch = dir.join("m.sock");
+        let listener = UnixListener::bind(&sock_mismatch).unwrap();
+        let saw_stop = Arc::new(AtomicBool::new(false));
+        let saw_stop_srv = Arc::clone(&saw_stop);
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(stream);
+            let mut reader = BufReader::new(r);
+            let mut scratch = String::new();
+            let first: Option<ClientRequest> = read_frame(&mut reader, &mut scratch).await.unwrap();
+            assert!(matches!(first, Some(ClientRequest::Hello { .. })));
+
+            write_frame(
+                &mut w,
+                &DaemonEvent::Error {
+                    message: "protocol mismatch: client 2, daemon 1".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+            let next: Option<ClientRequest> = read_frame(&mut reader, &mut scratch).await.unwrap();
+            if matches!(next, Some(ClientRequest::DaemonStop)) {
+                saw_stop_srv.store(true, Ordering::SeqCst);
+            }
+            write_frame(
+                &mut w,
+                &DaemonEvent::CommandResult {
+                    ok: true,
+                    message: "Stopping sunamid".to_string(),
+                    data: None,
+                },
+            )
+            .await
+            .unwrap();
+        });
+
+        let _ =
+            crate::daemon_client::DaemonRpcConn::connect_or_autostart(&sock_mismatch, false).await;
+        srv.await.unwrap();
+        assert!(
+            saw_stop.load(Ordering::SeqCst),
+            "expected ClientRequest::DaemonStop after protocol mismatch"
+        );
+
+        // 2. stop_daemon sends DaemonStop directly without requiring matching Hello version.
+        let sock_stop = dir.join("s.sock");
+        let stop_listener = UnixListener::bind(&sock_stop).unwrap();
+        let stop_srv = tokio::spawn(async move {
+            let (stream, _) = stop_listener.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(stream);
+            let mut reader = BufReader::new(r);
+            let mut scratch = String::new();
+            let req: Option<ClientRequest> = read_frame(&mut reader, &mut scratch).await.unwrap();
+            assert!(matches!(req, Some(ClientRequest::DaemonStop)));
+            write_frame(
+                &mut w,
+                &DaemonEvent::CommandResult {
+                    ok: true,
+                    message: "Stopping sunamid".to_string(),
+                    data: None,
+                },
+            )
+            .await
+            .unwrap();
+        });
+        let reply = crate::daemon_client::DaemonRpcConn::stop_daemon(&sock_stop)
+            .await
+            .unwrap();
+        stop_srv.await.unwrap();
+        assert!(matches!(
+            reply,
+            Some(DaemonEvent::CommandResult { ok: true, .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

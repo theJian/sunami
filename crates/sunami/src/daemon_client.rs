@@ -26,20 +26,64 @@ pub struct DaemonRpcConn {
     pub scratch: String,
 }
 
+enum HandshakeOutcome {
+    Connected(DaemonRpcConn),
+    ProtocolMismatch {
+        reader: BufReader<ReadHalf<UnixStream>>,
+        writer: WriteHalf<UnixStream>,
+        scratch: String,
+        message: String,
+    },
+}
+
+const MISMATCH_REBUILD_HINT: &str =
+    "Rebuild both binaries with 'cargo build --workspace' and run 'sunami daemon restart'.";
+
 impl DaemonRpcConn {
     pub async fn connect_existing(socket_path: &Path) -> Result<Self> {
         let stream = UnixStream::connect(socket_path)
             .await
             .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
-        Self::handshake(stream).await
+        match Self::try_handshake(stream).await? {
+            HandshakeOutcome::Connected(conn) => Ok(conn),
+            HandshakeOutcome::ProtocolMismatch { message, .. } => {
+                anyhow::bail!("{message}. Run `sunami daemon restart` to upgrade sunamid.")
+            }
+        }
+    }
+
+    pub async fn stop_daemon(socket_path: &Path) -> Result<Option<DaemonEvent>> {
+        let stream = UnixStream::connect(socket_path)
+            .await
+            .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
+        let (r, writer) = tokio::io::split(stream);
+        Self::send_stop_and_wait_teardown(socket_path, BufReader::new(r), writer, String::new())
+            .await
     }
 
     pub async fn connect_or_autostart(
         socket_path: &Path,
         disable_gpu_osr: bool,
     ) -> Result<Self> {
-        if let Ok(conn) = Self::connect_existing(socket_path).await {
-            return Ok(conn);
+        if let Ok(stream) = UnixStream::connect(socket_path).await {
+            match Self::try_handshake(stream).await {
+                Ok(HandshakeOutcome::Connected(conn)) => return Ok(conn),
+                Ok(HandshakeOutcome::ProtocolMismatch {
+                    reader,
+                    writer,
+                    scratch,
+                    ..
+                }) => {
+                    let _ = Self::send_stop_and_wait_teardown(
+                        socket_path,
+                        reader,
+                        writer,
+                        scratch,
+                    )
+                    .await;
+                }
+                Err(_) => {}
+            }
         }
 
         if let Some(dir) = socket_path.parent() {
@@ -57,8 +101,14 @@ impl DaemonRpcConn {
         }
 
         // Another client might have finished launching `sunamid` while waiting on lock.
-        if let Ok(conn) = Self::connect_existing(socket_path).await {
-            return Ok(conn);
+        if let Ok(stream) = UnixStream::connect(socket_path).await {
+            match Self::try_handshake(stream).await {
+                Ok(HandshakeOutcome::Connected(conn)) => return Ok(conn),
+                Ok(HandshakeOutcome::ProtocolMismatch { message, .. }) => {
+                    anyhow::bail!("{message}. {MISMATCH_REBUILD_HINT}");
+                }
+                Err(_) => {}
+            }
         }
 
         spawn_sunamid_detached(socket_path, disable_gpu_osr)?;
@@ -66,8 +116,14 @@ impl DaemonRpcConn {
         let mut wait_ms = 25u64;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(5000);
         loop {
-            if let Ok(conn) = Self::connect_existing(socket_path).await {
-                return Ok(conn);
+            if let Ok(stream) = UnixStream::connect(socket_path).await {
+                match Self::try_handshake(stream).await {
+                    Ok(HandshakeOutcome::Connected(conn)) => return Ok(conn),
+                    Ok(HandshakeOutcome::ProtocolMismatch { message, .. }) => {
+                        anyhow::bail!("{message}. {MISMATCH_REBUILD_HINT}");
+                    }
+                    Err(_) => {}
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 anyhow::bail!("timed out waiting for sunamid at {}", socket_path.display());
@@ -77,7 +133,7 @@ impl DaemonRpcConn {
         }
     }
 
-    async fn handshake(stream: UnixStream) -> Result<Self> {
+    async fn try_handshake(stream: UnixStream) -> Result<HandshakeOutcome> {
         let (r, mut w) = tokio::io::split(stream);
         let mut reader = BufReader::new(r);
         write_frame(
@@ -91,14 +147,68 @@ impl DaemonRpcConn {
         match read_frame::<_, DaemonEvent>(&mut reader, &mut scratch).await? {
             Some(DaemonEvent::HelloAck {
                 protocol_version, ..
-            }) if protocol_version == PROTOCOL_VERSION => Ok(Self {
+            }) if protocol_version == PROTOCOL_VERSION => Ok(HandshakeOutcome::Connected(Self {
                 reader,
                 writer: w,
                 scratch,
+            })),
+            Some(DaemonEvent::HelloAck {
+                protocol_version, ..
+            }) => Ok(HandshakeOutcome::ProtocolMismatch {
+                reader,
+                writer: w,
+                scratch,
+                message: format!(
+                    "protocol mismatch: client {PROTOCOL_VERSION}, daemon {protocol_version}"
+                ),
             }),
+            Some(DaemonEvent::Error { message }) if message.starts_with("protocol mismatch") => {
+                Ok(HandshakeOutcome::ProtocolMismatch {
+                    reader,
+                    writer: w,
+                    scratch,
+                    message,
+                })
+            }
             Some(DaemonEvent::Error { message }) => anyhow::bail!("{message}"),
             other => anyhow::bail!("unexpected handshake reply from sunamid: {other:?}"),
         }
+    }
+
+    async fn send_stop_and_wait_teardown(
+        socket_path: &Path,
+        mut reader: BufReader<ReadHalf<UnixStream>>,
+        mut writer: WriteHalf<UnixStream>,
+        mut scratch: String,
+    ) -> Result<Option<DaemonEvent>> {
+        write_frame(&mut writer, &ClientRequest::DaemonStop).await?;
+        drop(writer);
+
+        let reply = match tokio::time::timeout(
+            Duration::from_secs(2),
+            read_frame::<_, DaemonEvent>(&mut reader, &mut scratch),
+        )
+        .await
+        {
+            Ok(Ok(ev)) => ev,
+            Ok(Err(_)) | Err(_) => None,
+        };
+
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(Some(_)) = read_frame::<_, DaemonEvent>(&mut reader, &mut scratch).await {}
+        })
+        .await;
+
+        let teardown_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < teardown_deadline {
+            if UnixStream::connect(socket_path).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        Ok(reply)
     }
 
     pub async fn send(&mut self, req: &ClientRequest) -> Result<()> {
