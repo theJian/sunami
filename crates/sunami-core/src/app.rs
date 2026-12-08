@@ -1982,10 +1982,17 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     pub async fn delete_buffer(&mut self, buffer_id: BufferId) -> Result<()> {
-        let Some(mut buf) = self.buffers.remove(&buffer_id) else {
+        let Some(buf) = self.buffers.get(&buffer_id) else {
             return Ok(());
         };
-        let clear_ephemeral = buf.context.is_ephemeral();
+        let context = buf.context.clone();
+        let final_owner = context.is_ephemeral() && self.buffers.values()
+            .all(|other| other.id == buffer_id || other.context != context);
+        self.suspend_buffer(buffer_id).await?;
+        if final_owner {
+            self.engine.release_partition(&context.partition_name()).await?;
+        }
+        let buf = self.buffers.remove(&buffer_id).unwrap();
         if !buf.context.is_ephemeral() {
             self.closed_stack.push(ClosedBufferRecord {
                 context: buf.context.clone(),
@@ -1993,12 +2000,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 modes: buf.modes.clone(),
                 is_pinned: buf.is_pinned,
             });
-        }
-        if let Some(rg) = buf.begin_close() {
-            let _ = self
-                .engine
-                .destroy_runtime(buffer_id, rg, clear_ephemeral)
-                .await;
         }
         self.viewport_owners.remove_buffer(buffer_id);
 
@@ -2041,9 +2042,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let Some(buf) = self.buffers.get_mut(&buffer_id) else {
             return Ok(());
         };
-        let clear = buf.context.is_ephemeral();
-        if let Some(rg) = buf.suspend() {
-            self.engine.destroy_runtime(buffer_id, rg, clear).await?;
+        if let Some(rg) = buf.active_runtime {
+            self.engine.destroy_runtime(buffer_id, rg).await?;
+            buf.suspend();
         }
         Ok(())
     }

@@ -436,14 +436,19 @@ impl EngineAdapter for ElectronEngineAdapter {
         &self,
         id: BufferId,
         runtime_gen: RuntimeGen,
-        clear_ephemeral: bool,
     ) -> Result<()> {
-        self.send_only(&EngineRequest::DestroyRuntime {
+        self.send_rpc(|req_id| EngineRequest::DestroyRuntime {
+            req_id,
             buffer_id: id,
             runtime_gen,
-            clear_ephemeral,
         })
-        .await
+        .await?;
+        Ok(())
+    }
+
+    async fn release_partition(&self, partition: &str) -> Result<()> {
+        self.send_rpc(|req_id| EngineRequest::ReleasePartition { req_id, partition: partition.into() }).await?;
+        Ok(())
     }
 
     async fn navigate(&self, id: BufferId, runtime_gen: RuntimeGen, url: &str) -> Result<()> {

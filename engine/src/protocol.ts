@@ -84,8 +84,9 @@ export type EngineRequest =
       type: "destroy_runtime";
       buffer_id: number;
       runtime_gen: number;
-      clear_ephemeral: boolean;
+      req_id: number;
     }
+  | { type: "release_partition"; req_id: number; partition: string }
   | { type: "navigate"; buffer_id: number; runtime_gen: number; url: string }
   | { type: "history_step"; buffer_id: number; runtime_gen: number; delta: number }
   | { type: "reload"; buffer_id: number; runtime_gen: number; ignore_cache: boolean }

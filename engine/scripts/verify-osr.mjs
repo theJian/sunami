@@ -447,6 +447,29 @@ async function main() {
     } finally {
       embedded.server.close();
     }
+    const partition = "verify_duplicate";
+    const marker = (buffer_id, js) => rpc({ type: "execute_script", buffer_id, runtime_gen: 1, js }, "private marker");
+    const openPrivate = async buffer_id => {
+      const prior = events.length;
+      await rpc({ type: "create_runtime", buffer_id, runtime_gen: 1, partition,
+        url: `http://127.0.0.1:${httpPort}/`, viewport: { width_px: 320, height_px: 240, dpr: 1 },
+        gpu_osr: false, max_fps: 10, clean_user_agent: true, blocker_enabled: false, no_script_enabled: false
+      }, "open shared private partition");
+      await waitFor(e => events.indexOf(e) >= prior && e.type === "load_state_changed" &&
+        e.buffer_id === buffer_id && !e.loading, "private page loaded");
+    };
+    await marker(5, "localStorage.setItem('marker', 'shared')");
+    await openPrivate(6);
+    assert.equal(await marker(6, "localStorage.marker"), "shared");
+    await rpc({ type: "destroy_runtime", buffer_id: 6, runtime_gen: 1 }, "suspend sibling");
+    await openPrivate(6);
+    assert.equal(await marker(6, "localStorage.marker"), "shared");
+    await rpc({ type: "destroy_runtime", buffer_id: 6, runtime_gen: 1 }, "close sibling");
+    assert.equal(await marker(5, "localStorage.marker"), "shared");
+    await rpc({ type: "destroy_runtime", buffer_id: 5, runtime_gen: 1 }, "close last runtime");
+    await rpc({ type: "release_partition", partition }, "release final owner");
+    await openPrivate(6);
+    assert.equal(await marker(6, "localStorage.getItem('marker')"), null);
     console.log("[5/6] CDP JS confirm(), file chooser upload, and DevTools /json/list verified");
 
     // Gate 6: SSH SOCKS5 proxy with <-loopback> reaching 127.0.0.1:<httpPort>.

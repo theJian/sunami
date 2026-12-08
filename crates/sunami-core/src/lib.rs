@@ -415,6 +415,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_storage_outlives_suspended_and_shared_runtimes() {
+        use std::sync::Arc;
+        use crate::app::BrowserApp;
+        use crate::engine::{MockCall, MockEngineAdapter};
+        use crate::storage::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockEngineAdapter::new());
+        let mut app = BrowserApp::new(mock.clone(), dir.path().into(), dir.path().into(),
+            SqliteStore::open_in_memory().unwrap()).unwrap();
+        let ctx = StorageContext::Private { id: "parent".into() };
+        let (win, _) = app.attach_window(80, 24, 8, 16, 1.0, vec![], ctx.clone(), None, true).await.unwrap();
+        let parent = app.windows[&win].last_focused_web_buffer.unwrap();
+        let (ids, _) = app.open_urls(vec!["about:blank".into()], ctx.clone(), false).await.unwrap();
+        app.suspend_buffer(ids[0]).await.unwrap();
+        app.focus_buffer_in_window(win, ids[0]).await.unwrap();
+        app.delete_buffer(ids[0]).await.unwrap();
+        app.suspend_buffer(parent).await.unwrap();
+        assert!(!mock.calls().iter().any(|c| matches!(c, MockCall::ReleasePartition(_))));
+        app.delete_buffer(parent).await.unwrap();
+        let releases: Vec<_> = mock.calls().into_iter().filter_map(|c| match c {
+            MockCall::ReleasePartition(partition) => Some(partition),
+            _ => None,
+        }).collect();
+        assert_eq!(releases, [ctx.partition_name()]);
+    }
+
+    #[tokio::test]
     async fn automatic_buffer_selection_respects_each_window_context() {
         use std::sync::Arc;
         use crate::app::BrowserApp;

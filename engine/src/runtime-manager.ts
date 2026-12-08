@@ -156,7 +156,26 @@ export class RuntimeManager {
         break;
       }
       case "destroy_runtime":
-        await this.destroyRuntime(req.buffer_id, req.runtime_gen, req.clear_ephemeral);
+        try {
+          await this.destroyRuntime(req.buffer_id, req.runtime_gen);
+          this.replyOk(req.req_id, {});
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      case "release_partition":
+        try {
+          if (!req.partition || req.partition.startsWith("persist:") ||
+              [...this.runtimes.values()].some(slot => slot.partition === req.partition)) {
+            throw new Error("Partition must be ephemeral and unused");
+          }
+          const sess = session.fromPartition(req.partition);
+          await sess.clearStorageData();
+          await sess.clearCache();
+          this.replyOk(req.req_id, {});
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
         break;
       case "navigate": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
@@ -512,7 +531,7 @@ export class RuntimeManager {
       case "shutdown":
         for (const bid of Array.from(this.runtimes.keys())) {
           const slot = this.runtimes.get(bid);
-          if (slot) await this.destroyRuntime(bid, slot.runtimeGen, false);
+          if (slot) await this.destroyRuntime(bid, slot.runtimeGen);
         }
         cleanupShmPool();
         process.exit(0);
@@ -524,7 +543,7 @@ export class RuntimeManager {
   ): Promise<void> {
     const existing = this.runtimes.get(req.buffer_id);
     if (existing) {
-      await this.destroyRuntime(req.buffer_id, existing.runtimeGen, false);
+      await this.destroyRuntime(req.buffer_id, existing.runtimeGen);
     }
 
     const sess = session.fromPartition(req.partition);
@@ -886,7 +905,7 @@ export class RuntimeManager {
     try {
       await this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.id);
     } catch (err) {
-      await this.destroyRuntime(slot.bufferId, slot.runtimeGen, false);
+      await this.destroyRuntime(slot.bufferId, slot.runtimeGen);
       throw err;
     }
     void win.loadURL(initialUrl).catch(() => {});
@@ -895,8 +914,7 @@ export class RuntimeManager {
 
   private async destroyRuntime(
     bufferId: number,
-    runtimeGen: number,
-    clearEphemeral: boolean
+    runtimeGen: number
   ): Promise<void> {
     const slot = this.runtimes.get(bufferId);
     if (!slot || slot.runtimeGen !== runtimeGen) return;
@@ -909,12 +927,6 @@ export class RuntimeManager {
 
     if (!slot.win.isDestroyed()) {
       slot.win.destroy();
-    }
-
-    if (clearEphemeral) {
-      const sess = session.fromPartition(slot.partition);
-      await sess.clearStorageData().catch(() => {});
-      await sess.clearCache().catch(() => {});
     }
 
     emitEvent({

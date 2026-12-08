@@ -43,8 +43,8 @@ pub trait EngineAdapter: Send + Sync {
         &self,
         id: BufferId,
         runtime_gen: RuntimeGen,
-        clear_ephemeral: bool,
     ) -> Result<()>;
+    async fn release_partition(&self, partition: &str) -> Result<()>;
     async fn navigate(&self, id: BufferId, runtime_gen: RuntimeGen, url: &str) -> Result<()>;
     async fn history_step(&self, id: BufferId, runtime_gen: RuntimeGen, delta: i32) -> Result<()>;
     async fn reload(
@@ -147,6 +147,7 @@ pub trait EngineAdapter: Send + Sync {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MockCall {
+    ReleasePartition(String),
     CreateRuntime {
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
@@ -156,7 +157,6 @@ pub enum MockCall {
     DestroyRuntime {
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
-        clear_ephemeral: bool,
     },
     Navigate {
         buffer_id: BufferId,
@@ -302,13 +302,16 @@ impl EngineAdapter for MockEngineAdapter {
         &self,
         id: BufferId,
         runtime_gen: RuntimeGen,
-        clear_ephemeral: bool,
     ) -> Result<()> {
         self.state.lock().unwrap().calls.push(MockCall::DestroyRuntime {
             buffer_id: id,
             runtime_gen,
-            clear_ephemeral,
         });
+        Ok(())
+    }
+
+    async fn release_partition(&self, partition: &str) -> Result<()> {
+        self.state.lock().unwrap().calls.push(MockCall::ReleasePartition(partition.to_owned()));
         Ok(())
     }
 

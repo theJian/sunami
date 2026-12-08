@@ -46,10 +46,11 @@ pub enum EngineRequest {
         #[serde(default)]
         allow_partial: bool,
     },
+    ReleasePartition { req_id: u64, partition: String },
     DestroyRuntime {
+        req_id: u64,
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
-        clear_ephemeral: bool,
     },
     Navigate {
         buffer_id: BufferId,
