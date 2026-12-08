@@ -394,6 +394,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_buffer_selection_respects_each_window_context() {
+        use std::sync::Arc;
+        use crate::app::BrowserApp;
+        use crate::engine::{MockCall, MockEngineAdapter};
+        use crate::storage::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockEngineAdapter::new());
+        let mut app = BrowserApp::new(mock.clone(), dir.path().into(), dir.path().into(),
+            SqliteStore::open_in_memory().unwrap()).unwrap();
+        let mut windows = Vec::new();
+        for context in [
+            StorageContext::Profile { name: "personal".into() },
+            StorageContext::Profile { name: "work".into() },
+            StorageContext::Private { id: "private".into() },
+            StorageContext::Ssh { host: "host".into(), session_id: "session".into() },
+        ] {
+            let (wid, _) = app.attach_window(80, 24, 8, 16, 1.0, vec![], context.clone(), None, true)
+                .await.unwrap();
+            let bid = app.windows[&wid].last_focused_web_buffer.unwrap();
+            assert_eq!(app.buffers[&bid].context, context);
+            assert!(mock.calls().iter().any(|call| matches!(call, MockCall::CreateRuntime {
+                buffer_id, partition, ..
+            } if *buffer_id == bid && *partition == context.partition_name())));
+            windows.push((wid, bid));
+        }
+        let (personal_window, personal) = windows[0];
+        let (work_window, work) = windows[1];
+        app.focus_buffer_in_window(personal_window, work).await.unwrap();
+        app.delete_buffer(work).await.unwrap();
+        assert_eq!(app.windows[&personal_window].pane_tree.focused_leaf().target, PaneTarget::WebBuffer(personal));
+        assert!(matches!(app.windows[&work_window].pane_tree.focused_leaf().target, PaneTarget::InternalBuffer(_)));
+    }
+
+    #[tokio::test]
     async fn permission_prompt_honors_keyboard_selection() {
         use std::sync::Arc;
         use crate::app::BrowserApp;

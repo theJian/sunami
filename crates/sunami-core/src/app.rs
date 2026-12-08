@@ -266,7 +266,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         }
 
         if target_buf_id.is_none() {
-            if let Some((&existing_id, _)) = self.buffers.iter().next() {
+            if let Some((&existing_id, _)) = self.buffers.iter().find(|(_, b)| b.context == context) {
                 target_buf_id = Some(existing_id);
             } else {
                 let id = self.create_buffer_record(context.clone(), self.config.general.homepage.clone());
@@ -1999,9 +1999,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
         self.viewport_owners.remove_buffer(buffer_id);
 
         // Reassign any panes that were showing the deleted buffer.
-        let replacement = self.buffers.keys().next().copied();
         let mut panes_to_wake = Vec::new();
         for (&wid, win) in &mut self.windows {
+            let replacement = self.buffers.values().find(|b| b.context == win.default_context).map(|b| b.id);
+            if win.last_focused_web_buffer == Some(buffer_id) {
+                win.last_focused_web_buffer = replacement;
+            }
             let leaf_ids: Vec<(PaneId, bool)> = win
                 .pane_tree
                 .root

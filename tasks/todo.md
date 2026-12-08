@@ -3,7 +3,7 @@
 Source spec: SPEC-v1-implementation-review.md
 
 - [x] T1 Honor the selected permission action
-- [ ] T2 Select buffers within the requested context
+- [x] T2 Select buffers within the requested context
 - [ ] T3 Bind page requests to web contents and origin
 - [ ] T4 Release private storage after the last buffer closes
 - [ ] T5 Preserve the opener when adopting a popup
