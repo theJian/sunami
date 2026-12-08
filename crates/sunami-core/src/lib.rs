@@ -394,6 +394,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn permission_prompt_honors_keyboard_selection() {
+        use std::sync::Arc;
+        use crate::app::BrowserApp;
+        use crate::engine::{MockCall, MockEngineAdapter};
+        use crate::storage::SqliteStore;
+        use sunami_proto::{EngineEvent, KeyCode, KeyEvent, KeyEventKind, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockEngineAdapter::new());
+        let mut app = BrowserApp::new(mock.clone(), dir.path().into(), dir.path().into(),
+            SqliteStore::open_in_memory().unwrap()).unwrap();
+        let context = StorageContext::Profile { name: "work".into() };
+        let (wid, _) = app.attach_window(80, 24, 8, 16, 1.0, vec![], context.clone(), None, true)
+            .await.unwrap();
+        let (&bid, buf) = app.buffers.iter().next().unwrap();
+        let generation = buf.active_runtime.unwrap();
+        let key = |code| KeyEvent { code, modifiers: Modifiers::none(), kind: KeyEventKind::Press, text: None };
+        for (index, (row, submit, allowed, saved)) in [
+            (2, KeyCode::Enter, false, None),
+            (0, KeyCode::Enter, true, None),
+            (1, KeyCode::Enter, true, Some(true)),
+            (0, KeyCode::Escape, false, None),
+        ].into_iter().enumerate() {
+            let origin = format!("https://site{index}.test");
+            let request = |req_id| EngineEvent::PermissionRequested { req_id, buffer_id: bid,
+                runtime_gen: generation, origin: origin.clone(), permission: "location".into() };
+            let id = index as u64 * 2;
+            app.handle_engine_event(request(id)).await.unwrap();
+            for _ in 0..row {
+                app.handle_key_input(wid, key(KeyCode::Down)).await.unwrap();
+            }
+            app.handle_key_input(wid, key(submit)).await.unwrap();
+            let answers = |id| mock.calls().into_iter().filter_map(|call| match call {
+                MockCall::RespondPermission { req_id, allow } if req_id == id => Some(allow),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(answers(id), vec![allowed]);
+            assert_eq!(app.sqlite.get_permission(&context, &origin, "location").unwrap(), saved);
+            app.handle_engine_event(request(id + 1)).await.unwrap();
+            assert_eq!(answers(id + 1), saved.into_iter().collect::<Vec<_>>());
+            if saved.is_none() {
+                assert!(app.windows[&wid].prompt.is_some());
+                app.handle_key_input(wid, key(KeyCode::Escape)).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn browser_app_session_privacy_recovery_and_idle_sleep() {
         use std::sync::Arc;
         use sunami_proto::{EngineEvent, HintItem, PixelRect, SleepReadiness};

@@ -1036,48 +1036,22 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     self.engine.respond_file_chooser(req_id, paths).await?;
                 }
             }
-            PromptActionKind::PermissionAllow { persist } => {
-                if let PromptKind::PermissionPrompt {
-                    req_id,
-                    buffer_id,
-                    origin,
-                    permission,
-                } = kind
-                {
-                    if persist
-                        && let Some(ctx) = self.buffers.get(&buffer_id).map(|b| b.context.clone())
-                    {
+            PromptActionKind::SubmitPermission | PromptActionKind::RememberPermission { .. } => {
+                if let PromptKind::PermissionPrompt { req_id, buffer_id, origin, permission } = kind {
+                    let (allow, persist) = match action {
+                        PromptActionKind::RememberPermission { allow } => (allow, true),
+                        _ => match targets.first().map(|target| target.id.as_str()) {
+                            Some("allow_once") => (true, false),
+                            Some("allow_always") => (true, true),
+                            _ => (false, false),
+                        },
+                    };
+                    if persist && let Some(buf) = self.buffers.get(&buffer_id) {
                         let _ = self.sqlite.set_permission(
-                            &ctx,
-                            &origin,
-                            &permission,
-                            true,
-                            Utc::now().timestamp(),
+                            &buf.context, &origin, &permission, allow, Utc::now().timestamp(),
                         );
                     }
-                    self.engine.respond_permission(req_id, true).await?;
-                }
-            }
-            PromptActionKind::PermissionDeny { persist } => {
-                if let PromptKind::PermissionPrompt {
-                    req_id,
-                    buffer_id,
-                    origin,
-                    permission,
-                } = kind
-                {
-                    if persist
-                        && let Some(ctx) = self.buffers.get(&buffer_id).map(|b| b.context.clone())
-                    {
-                        let _ = self.sqlite.set_permission(
-                            &ctx,
-                            &origin,
-                            &permission,
-                            false,
-                            Utc::now().timestamp(),
-                        );
-                    }
-                    self.engine.respond_permission(req_id, false).await?;
+                    self.engine.respond_permission(req_id, allow).await?;
                 }
             }
             PromptActionKind::JsDialogAccept => {
@@ -2391,14 +2365,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         "Permission Request",
                         "",
                         cands,
-                        PromptActionKind::PermissionAllow { persist: false },
+                        PromptActionKind::SubmitPermission,
                         vec![
                             PromptActionEntry {
-                                kind: PromptActionKind::PermissionAllow { persist: true },
+                                kind: PromptActionKind::RememberPermission { allow: true },
                                 label: "Allow Always".to_string(),
                             },
                             PromptActionEntry {
-                                kind: PromptActionKind::PermissionDeny { persist: true },
+                                kind: PromptActionKind::RememberPermission { allow: false },
                                 label: "Deny Always".to_string(),
                             },
                         ],
