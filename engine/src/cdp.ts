@@ -1,3 +1,5 @@
+import { webContents } from "electron";
+
 export interface DevToolsTargetInfo {
   id: string;
   title: string;
@@ -42,6 +44,7 @@ export interface CdpFileChooserEvent {
  */
 export class CdpBridge {
   private ws: WebSocket | null = null;
+  private connecting?: Promise<void>;
   private rpcId = 1;
   private pending = new Map<number, PendingRpc>();
   private targetsBySession = new Map<string, AttachedTargetSession>();
@@ -61,6 +64,11 @@ export class CdpBridge {
 
   async connect(): Promise<void> {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    this.connecting ??= this.openSocket().finally(() => { this.connecting = undefined; });
+    await this.connecting;
+  }
+
+  private async openSocket(): Promise<void> {
     const res = await fetch(`http://127.0.0.1:${this.debugPort}/json/version`);
     const info = (await res.json()) as { webSocketDebuggerUrl?: string };
     if (!info.webSocketDebuggerUrl) {
@@ -102,7 +110,7 @@ export class CdpBridge {
   async attachForBuffer(
     bufferId: number,
     runtimeGen: number,
-    matchUrl: string
+    contentsId: number
   ): Promise<void> {
     if (this.sessionByBuffer.has(bufferId)) {
       return;
@@ -112,15 +120,8 @@ export class CdpBridge {
       return;
     }
     const targets = await this.listPageTargets();
-    const attachedTargets = new Set(
-      Array.from(this.targetsBySession.values()).map((t) => t.targetId)
-    );
-    const target =
-      targets.find((t) => !attachedTargets.has(t.id) && t.url === matchUrl) ??
-      targets.find((t) => !attachedTargets.has(t.id));
-    if (!target) {
-      return;
-    }
+    const target = targets.find((page) => webContents.fromDevToolsTargetId(page.id)?.id === contentsId);
+    if (!target) throw new Error("No DevTools target for web contents " + contentsId);
 
     const res = (await this.send("Target.attachToTarget", {
       targetId: target.id,

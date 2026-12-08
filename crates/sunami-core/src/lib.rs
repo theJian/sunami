@@ -393,6 +393,27 @@ mod tests {
         assert_eq!(dis_loc, vec!["blocker-mode"]);
     }
 
+    #[test]
+    fn legacy_permission_rows_gain_first_party_embedder() {
+        use crate::storage::SqliteStore;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sunami.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE permissions (profile_id TEXT, origin TEXT, permission TEXT,
+            decision TEXT, updated_at INTEGER, PRIMARY KEY(profile_id, origin, permission));
+            INSERT INTO permissions VALUES ('work','https://first.test','media','allow',1);").unwrap();
+        drop(conn);
+        let store = SqliteStore::open(&path).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let embedder: String = conn.query_row("SELECT embedder FROM permissions", [], |row| row.get(0)).unwrap();
+        assert_eq!(embedder, "https://first.test");
+        let work = StorageContext::Profile { name: "work".into() };
+        let home = StorageContext::Profile { name: "home".into() };
+        assert_eq!(store.get_permission(&work, &embedder, &embedder, "media").unwrap(), Some(true));
+        assert_eq!(store.get_permission(&work, &embedder, "https://other.test", "media").unwrap(), None);
+        assert_eq!(store.get_permission(&home, &embedder, &embedder, "media").unwrap(), None);
+    }
+
     #[tokio::test]
     async fn automatic_buffer_selection_respects_each_window_context() {
         use std::sync::Arc;
@@ -454,7 +475,7 @@ mod tests {
         ].into_iter().enumerate() {
             let origin = format!("https://site{index}.test");
             let request = |req_id| EngineEvent::PermissionRequested { req_id, buffer_id: bid,
-                runtime_gen: generation, origin: origin.clone(), permission: "location".into() };
+                runtime_gen: generation, origin: origin.clone(), embedder: origin.clone(), permission: "location".into() };
             let id = index as u64 * 2;
             app.handle_engine_event(request(id)).await.unwrap();
             for _ in 0..row {
@@ -466,7 +487,7 @@ mod tests {
                 _ => None,
             }).collect::<Vec<_>>();
             assert_eq!(answers(id), vec![allowed]);
-            assert_eq!(app.sqlite.get_permission(&context, &origin, "location").unwrap(), saved);
+            assert_eq!(app.sqlite.get_permission(&context, &origin, &origin, "location").unwrap(), saved);
             app.handle_engine_event(request(id + 1)).await.unwrap();
             assert_eq!(answers(id + 1), saved.into_iter().collect::<Vec<_>>());
             if saved.is_none() {

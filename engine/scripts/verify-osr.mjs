@@ -33,6 +33,11 @@ function startTestHttpServer() {
       res.end("window.__AD_LOADED = true;");
       return;
     }
+    if (req.url === "/request-location") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<script>navigator.geolocation.getCurrentPosition(() => {}, () => {})</script>");
+      return;
+    }
     if (req.url === "/plain") {
       res.writeHead(200, { "content-type": "text/html" });
       res.end("<!doctype html><html><body style='margin:0;background:#22aa44'><h1>CPU Fallback</h1></body></html>");
@@ -402,6 +407,46 @@ async function main() {
       "check uploaded filename"
     );
     assert.equal(uploadedName, path.basename(tempUpload));
+    // Two views of the same URL must retain independent page and chooser ownership.
+    await rpc({
+      type: "create_runtime", buffer_id: 5, runtime_gen: 1, partition: "verify_duplicate",
+      url: `http://127.0.0.1:${httpPort}/`,
+      viewport: { width_px: 640, height_px: 480, dpr: 1 },
+      clean_user_agent: true, gpu_osr: false, max_fps: 10,
+      blocker_enabled: false, no_script_enabled: false,
+    }, "open duplicate URL");
+    await waitFor(e => e.type === "load_state_changed" && e.buffer_id === 5 && !e.loading, "duplicate ready");
+    for (const buffer_id of [1, 5]) {
+      const scriptId = reqId++;
+      const message = `Confirm view ${buffer_id}`;
+      send({ type: "execute_script", req_id: scriptId, buffer_id, runtime_gen: 1,
+        js: `confirm(${JSON.stringify(message)})` });
+      const dialog = await waitFor(e => e.type === "dialog_requested" && e.message === message, message);
+      assert.equal(dialog.buffer_id, buffer_id);
+      send({ type: "respond_dialog", req_id: dialog.req_id, accept: false, prompt_text: null });
+      const result = await waitFor(e => e.type === "command_response" && e.req_id === scriptId, "dialog closed");
+      assert.equal(result.payload, false);
+      const prior = events.length;
+      await rpc({ type: "execute_script", buffer_id, runtime_gen: 1,
+        js: "document.querySelector('input[type=file]').click()" }, "open file picker");
+      const chooser = await waitFor(e => events.indexOf(e) >= prior && e.type === "file_chooser_requested", "picker");
+      assert.equal(chooser.buffer_id, buffer_id);
+      send({ type: "respond_file_chooser", req_id: chooser.req_id, files: [] });
+    }
+    const embedded = await startTestHttpServer();
+    try {
+      const origin = `http://127.0.0.1:${embedded.port}`;
+      await rpc({ type: "execute_script", buffer_id: 5, runtime_gen: 1,
+        js: `const frame = document.createElement("iframe"); frame.allow = "geolocation";
+             frame.src = "${origin}/request-location"; document.body.append(frame); true` }, "embed local frame");
+      const permission = await waitFor(e => e.type === "permission_requested" && e.buffer_id === 5,
+        "embedded permission");
+      assert.equal(permission.origin, origin);
+      assert.equal(permission.embedder, `http://127.0.0.1:${httpPort}`);
+      send({ type: "respond_permission", req_id: permission.req_id, allow: false, remember: false });
+    } finally {
+      embedded.server.close();
+    }
     console.log("[5/6] CDP JS confirm(), file chooser upload, and DevTools /json/list verified");
 
     // Gate 6: SSH SOCKS5 proxy with <-loopback> reaching 127.0.0.1:<httpPort>.

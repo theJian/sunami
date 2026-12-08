@@ -50,6 +50,7 @@ pub enum PromptKind {
         req_id: u64,
         buffer_id: BufferId,
         origin: String,
+        embedder: String,
         permission: String,
     },
     JsDialogPrompt {

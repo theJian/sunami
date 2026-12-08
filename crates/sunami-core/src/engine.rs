@@ -14,6 +14,8 @@ pub struct CreateRuntimeParams {
     pub buffer_id: BufferId,
     pub runtime_gen: RuntimeGen,
     pub partition: String,
+    pub permission_profile: Option<String>,
+    pub allowed_permissions: Vec<(String, String, String)>,
     pub url: String,
     pub viewport: ViewportSpec,
     pub clean_user_agent: bool,
@@ -125,7 +127,7 @@ pub trait EngineAdapter: Send + Sync {
     async fn set_no_script(&self, id: BufferId, runtime_gen: RuntimeGen, enabled: bool) -> Result<()>;
     async fn update_blocker_rules(&self, rules: Vec<String>) -> Result<()>;
     async fn set_blocker_enabled(&self, partition: &str, enabled: bool) -> Result<()>;
-    async fn respond_permission(&self, req_id: u64, allow: bool) -> Result<()>;
+    async fn respond_permission(&self, req_id: u64, allow: bool, remember: bool) -> Result<()>;
     async fn respond_dialog(
         &self,
         req_id: u64,
@@ -561,7 +563,7 @@ impl EngineAdapter for MockEngineAdapter {
         Ok(())
     }
 
-    async fn respond_permission(&self, req_id: u64, allow: bool) -> Result<()> {
+    async fn respond_permission(&self, req_id: u64, allow: bool, _remember: bool) -> Result<()> {
         self.state
             .lock()
             .unwrap()

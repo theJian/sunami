@@ -71,6 +71,8 @@ export type EngineRequest =
       partition: string;
       url: string;
       viewport: ViewportSpec;
+      permission_profile?: string | null;
+      allowed_permissions?: [string, string, string][];
       clean_user_agent: boolean;
       gpu_osr: boolean;
       max_fps: number;
@@ -124,7 +126,7 @@ export type EngineRequest =
   | { type: "set_no_script"; buffer_id: number; runtime_gen: number; enabled: boolean }
   | { type: "update_blocker_rules"; rules: string[] }
   | { type: "set_blocker_enabled"; partition: string; enabled: boolean }
-  | { type: "respond_permission"; req_id: number; allow: boolean }
+  | { type: "respond_permission"; req_id: number; allow: boolean; remember: boolean }
   | { type: "respond_dialog"; req_id: number; accept: boolean; prompt_text: string | null }
   | { type: "respond_file_chooser"; req_id: number; files: string[] }
   | { type: "list_devtools_targets"; req_id: number }
@@ -188,6 +190,7 @@ export type EngineEvent =
       buffer_id: number;
       runtime_gen: number;
       origin: string;
+      embedder: string;
       permission: string;
     }
   | {

@@ -438,6 +438,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
             let Some(buf) = self.buffers.get_mut(&buf_id) else {
                 return Ok(());
             };
+            let permission_profile = buf.context.profile_id().map(str::to_owned);
+            let allowed_permissions = self.sqlite.allowed_permissions(&buf.context)?;
             let runtime_gen = buf.begin_load();
             let partition = buf.context.partition_name();
             let url = buf.url.clone();
@@ -456,6 +458,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     partition,
                     url,
                     viewport: vp,
+                    permission_profile,
+                    allowed_permissions,
                     clean_user_agent: self.config.general.clean_user_agent,
                     gpu_osr: self.config.general.gpu_osr,
                     max_fps: self.config.general.max_fps,
@@ -818,7 +822,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 {
                     let _ = self.engine.clear_hints(buffer_id, rg).await;
                 } else if let Some(PromptKind::PermissionPrompt { req_id, .. }) = kind {
-                    let _ = self.engine.respond_permission(req_id, false).await;
+                    let _ = self.engine.respond_permission(req_id, false, false).await;
                 } else if let Some(PromptKind::JsDialogPrompt { req_id, .. }) = kind {
                     let _ = self.engine.respond_dialog(req_id, false, None).await;
                 } else if let Some(PromptKind::FileChooser { req_id, .. }) = kind {
@@ -1037,7 +1041,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             PromptActionKind::SubmitPermission | PromptActionKind::RememberPermission { .. } => {
-                if let PromptKind::PermissionPrompt { req_id, buffer_id, origin, permission } = kind {
+                if let PromptKind::PermissionPrompt { req_id, buffer_id, origin, embedder, permission } = kind {
                     let (allow, persist) = match action {
                         PromptActionKind::RememberPermission { allow } => (allow, true),
                         _ => match targets.first().map(|target| target.id.as_str()) {
@@ -1048,10 +1052,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     };
                     if persist && let Some(buf) = self.buffers.get(&buffer_id) {
                         let _ = self.sqlite.set_permission(
-                            &buf.context, &origin, &permission, allow, Utc::now().timestamp(),
+                            &buf.context, &origin, &embedder, &permission, allow, Utc::now().timestamp(),
                         );
                     }
-                    self.engine.respond_permission(req_id, allow).await?;
+                    self.engine.respond_permission(req_id, allow, persist).await?;
                 }
             }
             PromptActionKind::JsDialogAccept => {
@@ -2312,6 +2316,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 buffer_id,
                 runtime_gen,
                 origin,
+                embedder,
                 permission,
             } => {
                 let Some(ctx) = self
@@ -2320,11 +2325,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     .filter(|b| b.accept_event(runtime_gen))
                     .map(|b| b.context.clone())
                 else {
-                    let _ = self.engine.respond_permission(req_id, false).await;
+                    let _ = self.engine.respond_permission(req_id, false, false).await;
                     return Ok(effects);
                 };
-                if let Ok(Some(saved)) = self.sqlite.get_permission(&ctx, &origin, &permission) {
-                    self.engine.respond_permission(req_id, saved).await?;
+                if let Ok(Some(saved)) = self.sqlite.get_permission(&ctx, &origin, &embedder, &permission) {
+                    self.engine.respond_permission(req_id, saved, true).await?;
                     return Ok(effects);
                 }
                 self.pending_permissions.insert(
@@ -2336,7 +2341,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         PromptCandidate {
                             id: "allow_once".to_string(),
                             primary: "Allow Once".to_string(),
-                            secondary: format!("{permission} on {origin}"),
+                            secondary: format!("{permission} from {origin} on {embedder}"),
                             source_label: "Permission".to_string(),
                             hint_code: None,
                             payload: serde_json::json!({}),
@@ -2363,6 +2368,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                             req_id,
                             buffer_id,
                             origin,
+                            embedder,
                             permission,
                         },
                         "Permission Request",
@@ -2383,7 +2389,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     self.install_prompt(wid, session);
                     effects.push(AppEffect::RenderWindow(wid));
                 } else {
-                    self.engine.respond_permission(req_id, false).await?;
+                    self.engine.respond_permission(req_id, false, false).await?;
                 }
             }
             EngineEvent::DialogRequested {

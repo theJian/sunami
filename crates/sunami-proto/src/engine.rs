@@ -34,6 +34,8 @@ pub enum EngineRequest {
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
         partition: String,
+        permission_profile: Option<String>,
+        allowed_permissions: Vec<(String, String, String)>,
         url: String,
         viewport: ViewportSpec,
         clean_user_agent: bool,
@@ -184,6 +186,7 @@ pub enum EngineRequest {
     RespondPermission {
         req_id: u64,
         allow: bool,
+        remember: bool,
     },
     RespondDialog {
         req_id: u64,
@@ -315,6 +318,7 @@ pub enum EngineEvent {
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
         origin: String,
+        embedder: String,
         permission: String,
     },
     DialogRequested {

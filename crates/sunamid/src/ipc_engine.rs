@@ -417,6 +417,8 @@ impl EngineAdapter for ElectronEngineAdapter {
             buffer_id: req.buffer_id,
             runtime_gen: req.runtime_gen,
             partition: req.partition,
+            permission_profile: req.permission_profile,
+            allowed_permissions: req.allowed_permissions,
             url: req.url,
             viewport: req.viewport,
             clean_user_agent: req.clean_user_agent,
@@ -746,8 +748,8 @@ impl EngineAdapter for ElectronEngineAdapter {
         .await
     }
 
-    async fn respond_permission(&self, req_id: u64, allow: bool) -> Result<()> {
-        self.send_only(&EngineRequest::RespondPermission { req_id, allow })
+    async fn respond_permission(&self, req_id: u64, allow: bool, remember: bool) -> Result<()> {
+        self.send_only(&EngineRequest::RespondPermission { req_id, allow, remember })
             .await
     }
 

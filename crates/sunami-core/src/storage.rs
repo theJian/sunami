@@ -54,7 +54,7 @@ impl SqliteStore {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
@@ -95,15 +95,6 @@ impl SqliteStore {
                 UNIQUE(profile_id, url)
             );
 
-            CREATE TABLE IF NOT EXISTS permissions (
-                profile_id TEXT NOT NULL,
-                origin TEXT NOT NULL,
-                permission TEXT NOT NULL,
-                decision TEXT NOT NULL,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY(profile_id, origin, permission)
-            );
-
             CREATE TABLE IF NOT EXISTS downloads (
                 id TEXT PRIMARY KEY,
                 profile_id TEXT NOT NULL,
@@ -116,6 +107,30 @@ impl SqliteStore {
             );
             "#,
         )?;
+        let tx = conn.transaction()?;
+        let legacy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('permissions') WHERE name='origin')
+             AND NOT EXISTS(SELECT 1 FROM pragma_table_info('permissions') WHERE name='embedder')",
+            [], |row| row.get(0),
+        )?;
+        if legacy {
+            tx.execute_batch("ALTER TABLE permissions RENAME TO permissions_legacy")?;
+        }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS permissions (
+                profile_id TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                embedder TEXT NOT NULL,
+                permission TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(profile_id, origin, embedder, permission)
+            );")?;
+        if legacy {
+            tx.execute_batch("INSERT INTO permissions (profile_id, origin, embedder, permission, decision, updated_at)
+                SELECT profile_id, origin, origin, permission, decision, updated_at FROM permissions_legacy;
+                DROP TABLE permissions_legacy")?;
+        }
+        tx.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -258,10 +273,20 @@ impl SqliteStore {
         Ok(rows.filter_map(Result::ok).collect())
     }
 
+    pub fn allowed_permissions(&self, ctx: &StorageContext) -> Result<Vec<(String, String, String)>> {
+        let Some(profile) = ctx.profile_id() else { return Ok(Vec::new()) };
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT origin, embedder, permission FROM permissions
+            WHERE profile_id = ?1 AND decision = 'allow'")?;
+        Ok(stmt.query_map([profile], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn get_permission(
         &self,
         context: &StorageContext,
         origin: &str,
+        embedder: &str,
         permission: &str,
     ) -> Result<Option<bool>> {
         let Some(profile_id) = context.profile_id() else {
@@ -271,8 +296,8 @@ impl SqliteStore {
         let decision: Option<String> = conn
             .query_row(
                 "SELECT decision FROM permissions
-                 WHERE profile_id = ?1 AND origin = ?2 AND permission = ?3",
-                params![profile_id, origin, permission],
+                 WHERE profile_id = ?1 AND origin = ?2 AND embedder = ?3 AND permission = ?4",
+                params![profile_id, origin, embedder, permission],
                 |r| r.get(0),
             )
             .optional()?;
@@ -283,6 +308,7 @@ impl SqliteStore {
         &self,
         context: &StorageContext,
         origin: &str,
+        embedder: &str,
         permission: &str,
         allow: bool,
         now: i64,
@@ -293,12 +319,12 @@ impl SqliteStore {
         let decision = if allow { "allow" } else { "deny" };
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO permissions (profile_id, origin, permission, decision, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(profile_id, origin, permission) DO UPDATE SET
+            "INSERT INTO permissions (profile_id, origin, embedder, permission, decision, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(profile_id, origin, embedder, permission) DO UPDATE SET
                decision = excluded.decision,
                updated_at = excluded.updated_at",
-            params![profile_id, origin, permission, decision, now],
+            params![profile_id, origin, embedder, permission, decision, now],
         )?;
         Ok(())
     }

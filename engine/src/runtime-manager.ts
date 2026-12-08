@@ -19,6 +19,8 @@ interface RuntimeSlot {
   runtimeGen: number;
   partition: string;
   win: BrowserWindow;
+  permissionProfile: string | null;
+  allowedPermissions: Set<string>;
   gpuOsr: boolean;
   painting: boolean;
   allowPartial: boolean;
@@ -63,7 +65,7 @@ export class RuntimeManager {
     number,
     { resolve: (payload: unknown) => void; reject: (err: Error) => void }
   >();
-  private pendingPermissions = new Map<number, (allow: boolean) => void>();
+  private pendingPermissions = new Map<number, (allow: boolean, remember: boolean) => void>();
   private nextPreloadReqId = 1;
   private nextPermReqId = 1;
 
@@ -441,7 +443,7 @@ export class RuntimeManager {
         const cb = this.pendingPermissions.get(req.req_id);
         if (cb) {
           this.pendingPermissions.delete(req.req_id);
-          cb(req.allow);
+          cb(req.allow, req.remember);
         }
         break;
       }
@@ -537,26 +539,54 @@ export class RuntimeManager {
     this.blocker.setBlockerEnabled(req.partition, req.blocker_enabled);
     this.blocker.ensureAttached(sess, req.partition);
 
-    sess.setPermissionRequestHandler((wc, permission, callback) => {
+    sess.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
+      const slot = wc && this.byWebContentsId.get(wc.id);
+      if (!slot) return false;
+      try {
+        const origin = new URL(details.securityOrigin ?? requestingOrigin).origin;
+        const embedder = new URL(wc.getURL()).origin;
+        return slot.allowedPermissions.has(JSON.stringify([origin, embedder, permission]));
+      } catch {
+        return false;
+      }
+    });
+
+    sess.setPermissionRequestHandler((wc, permission, callback, details) => {
       const slot = this.byWebContentsId.get(wc.id);
       if (!slot) {
         callback(false);
         return;
       }
       const reqId = this.nextPermReqId++;
-      this.pendingPermissions.set(reqId, callback);
-      let origin = "";
+      let origin: string;
+      let embedder: string;
       try {
-        origin = new URL(wc.getURL()).origin;
+        const source = "securityOrigin" in details ? details.securityOrigin ?? details.requestingUrl : details.requestingUrl;
+        origin = new URL(source).origin;
+        embedder = new URL(wc.getURL()).origin;
+        if (origin === "null" || embedder === "null") throw new Error("opaque origin");
       } catch {
-        origin = wc.getURL();
+        callback(false);
+        return;
       }
+      this.pendingPermissions.set(reqId, (allow, remember) => {
+        if (remember && slot.permissionProfile !== null) {
+          const key = JSON.stringify([origin, embedder, permission]);
+          for (const page of this.runtimes.values()) {
+            if (page.permissionProfile !== slot.permissionProfile) continue;
+            if (allow) page.allowedPermissions.add(key);
+            else page.allowedPermissions.delete(key);
+          }
+        }
+        callback(allow);
+      });
       emitEvent({
         type: "permission_requested",
         req_id: reqId,
         buffer_id: slot.bufferId,
         runtime_gen: slot.runtimeGen,
         origin,
+        embedder,
         permission,
       });
     });
@@ -646,11 +676,14 @@ export class RuntimeManager {
       },
     });
 
+    await win.loadURL("about:blank");
     const slot: RuntimeSlot = {
       bufferId: req.buffer_id,
       runtimeGen: req.runtime_gen,
       partition: req.partition,
       win,
+      permissionProfile: req.permission_profile ?? null,
+      allowedPermissions: new Set((req.allowed_permissions ?? []).map(tuple => JSON.stringify(tuple))),
       gpuOsr: req.gpu_osr,
       painting: true,
       allowPartial: Boolean(req.allow_partial),
@@ -804,13 +837,6 @@ export class RuntimeManager {
         progress: 100,
         error: null,
       });
-      if (!this.cdp.hasSession(slot.bufferId)) {
-        void this.cdp
-          .attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.getURL())
-          .catch((err) => {
-            process.stderr.write(`[sunami-engine] CDP retry attach warning: ${String(err)}\n`);
-          });
-      }
       scheduleRenderedInvalidate();
     });
 
@@ -857,11 +883,14 @@ export class RuntimeManager {
     });
 
     const initialUrl = req.url || "about:blank";
+    try {
+      await this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.id);
+    } catch (err) {
+      await this.destroyRuntime(slot.bufferId, slot.runtimeGen, false);
+      throw err;
+    }
     void win.loadURL(initialUrl).catch(() => {});
     this.focusSlot(slot);
-    void this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, initialUrl).catch((err) => {
-      process.stderr.write(`[sunami-engine] CDP attach warning: ${String(err)}\n`);
-    });
   }
 
   private async destroyRuntime(
