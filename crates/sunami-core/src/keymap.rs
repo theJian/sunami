@@ -322,6 +322,8 @@ impl KeymapManager {
             ("G", "internal-bottom"),
             ("Enter", "internal-activate"),
             ("d", "internal-delete"),
+            ("x", "internal-cancel-download"),
+            ("r", "internal-retry-download"),
             ("y", "internal-yank"),
             ("q", "delete-current-buffer"),
         ] {

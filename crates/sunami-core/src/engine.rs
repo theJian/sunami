@@ -44,6 +44,7 @@ pub trait EngineAdapter: Send + Sync {
         id: BufferId,
         runtime_gen: RuntimeGen,
     ) -> Result<()>;
+    async fn control_download(&self, action: sunami_proto::DownloadAction) -> Result<()>;
     async fn adopt_popup(&self, popup_id: u64, buffer_id: Option<BufferId>, runtime_gen: RuntimeGen) -> Result<()>;
     async fn release_partition(&self, partition: &str) -> Result<()>;
     async fn navigate(&self, id: BufferId, runtime_gen: RuntimeGen, url: &str) -> Result<()>;
@@ -148,6 +149,7 @@ pub trait EngineAdapter: Send + Sync {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MockCall {
+    ControlDownload(sunami_proto::DownloadAction),
     ReleasePartition(String),
     CreateRuntime {
         buffer_id: BufferId,
@@ -311,6 +313,10 @@ impl EngineAdapter for MockEngineAdapter {
         Ok(())
     }
 
+    async fn control_download(&self, action: sunami_proto::DownloadAction) -> Result<()> {
+        self.state.lock().unwrap().calls.push(MockCall::ControlDownload(action));
+        Ok(())
+    }
     async fn adopt_popup(&self, _popup_id: u64, _buffer_id: Option<BufferId>, _runtime_gen: RuntimeGen) -> Result<()> { Ok(()) }
 
     async fn release_partition(&self, partition: &str) -> Result<()> {

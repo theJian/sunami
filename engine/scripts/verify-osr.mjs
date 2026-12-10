@@ -33,6 +33,13 @@ function startTestHttpServer() {
       res.end("window.__AD_LOADED = true;");
       return;
     }
+    if (req.url === "/fixture-download") {
+      res.writeHead(200, { "content-type": "application/octet-stream", "content-length": 12,
+        "content-disposition": 'attachment; filename="sunami-fixture.txt"' });
+      res.write("hello ");
+      setTimeout(() => res.end("world!"), 600);
+      return;
+    }
     if (req.url?.startsWith("/sign-in?")) {
       res.writeHead(200, { "content-type": "text/html" });
       res.end("<script>opener.postMessage({id: location.search, cookie: document.cookie}, location.origin)</script>");
@@ -148,6 +155,8 @@ async function main() {
     engineDir,
     "node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
   );
+  const fixtureHome = fs.mkdtempSync(path.join(os.tmpdir(), "sunami-download-"));
+  fs.mkdirSync(path.join(fixtureHome, "Downloads"));
   const worker = spawn(
     electronBin,
     [
@@ -157,6 +166,7 @@ async function main() {
     ],
     {
       cwd: engineDir,
+      env: { ...process.env, HOME: fixtureHome },
       stdio: ["pipe", "pipe", "pipe"],
     }
   );
@@ -501,6 +511,19 @@ async function main() {
     await rpc({ type: "release_partition", partition }, "release final owner");
     await openPrivate(6);
     assert.equal(await marker(6, "localStorage.getItem('marker')"), null);
+    await rpc({ type: "execute_script", buffer_id: 6, runtime_gen: 1,
+      js: "location.assign('/fixture-download'); true" }, "start download");
+    const transfer = await waitFor(e => e.type === "download_started" && e.buffer_id === 6, "transfer started");
+    await rpc({ type: "control_download", action: { kind: "cancel", id: transfer.download_id } }, "cancel transfer");
+    await waitFor(e => e.type === "download_progress" && e.download_id === transfer.download_id &&
+      e.state === "cancelled", "cancelled row");
+    assert.equal(events.filter(e => e.type === "download_started" && e.url === transfer.url).length, 1);
+    await rpc({ type: "control_download", action: { kind: "retry", id: transfer.download_id,
+      partition, url: transfer.url, source: 6 } }, "retry in original context");
+    const retry = await waitFor(e => e.type === "download_started" && e.retry_of === transfer.download_id, "retry row");
+    await waitFor(e => e.type === "download_progress" && e.download_id === retry.download_id &&
+      e.state === "completed", "retry complete");
+    assert.equal(fs.readFileSync(retry.save_path, "utf8"), "hello world!");
     console.log("[5/6] CDP JS confirm(), file chooser upload, and DevTools /json/list verified");
 
     // Gate 6: SSH SOCKS5 proxy with <-loopback> reaching 127.0.0.1:<httpPort>.
@@ -550,6 +573,7 @@ async function main() {
     worker.kill();
     httpSrv.close();
     socksSrv.close();
+    fs.rmSync(fixtureHome, { recursive: true, force: true });
     fs.rmSync(tempUpload, { force: true });
   }
 }

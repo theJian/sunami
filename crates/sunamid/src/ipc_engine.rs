@@ -446,6 +446,11 @@ impl EngineAdapter for ElectronEngineAdapter {
         Ok(())
     }
 
+    async fn control_download(&self, action: sunami_proto::DownloadAction) -> Result<()> {
+        self.send_rpc(|req_id| EngineRequest::ControlDownload { req_id, action }).await?;
+        Ok(())
+    }
+
     async fn adopt_popup(&self, popup_id: u64, buffer_id: Option<BufferId>, runtime_gen: RuntimeGen) -> Result<()> {
         self.send_rpc(|req_id| EngineRequest::AdoptPopup { req_id, popup_id, buffer_id, runtime_gen }).await?;
         Ok(())

@@ -25,6 +25,14 @@ pub enum EngineInputEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DownloadAction {
+    Reveal { path: String },
+    Cancel { id: String },
+    Retry { id: String, partition: String, url: String, source: Option<BufferId> },
+}
+
 /// Commands sent from `sunamid` to `sunami-engine` over framed stdio IPC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -46,6 +54,7 @@ pub enum EngineRequest {
         #[serde(default)]
         allow_partial: bool,
     },
+    ControlDownload { req_id: u64, action: DownloadAction },
     AdoptPopup { req_id: u64, popup_id: u64, buffer_id: Option<BufferId>, runtime_gen: RuntimeGen },
     ReleasePartition { req_id: u64, partition: String },
     DestroyRuntime {
@@ -341,6 +350,7 @@ pub enum EngineEvent {
         accept: Vec<String>,
     },
     DownloadStarted {
+        retry_of: Option<String>,
         download_id: String,
         buffer_id: BufferId,
         url: String,

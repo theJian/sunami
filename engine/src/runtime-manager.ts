@@ -1,11 +1,12 @@
 import * as path from "node:path";
-import { BrowserWindow, ipcMain, screen, session } from "electron";
+import { BrowserWindow, ipcMain, screen, session, shell } from "electron";
 import type { Event, OffscreenSharedTexture, NativeImage } from "electron";
 
 import { BlockerManager } from "./blocker";
 import { CdpBridge } from "./cdp";
 import {
   emitEvent,
+  type DownloadAction,
   type EngineInputEvent,
   type EngineRequest,
   type KeyCode,
@@ -59,6 +60,9 @@ function currentDisplayScale(): number {
 }
 
 export class RuntimeManager {
+  private downloadSessions = new WeakSet<Electron.Session>();
+  private transfers = new Map<string, { item: Electron.DownloadItem; bufferId: number }>();
+  private retries = new Map<number, { id: string; source: number | null; started: () => void }>();
   private pendingPopups = new Map<number, { win: BrowserWindow; parent: RuntimeSlot; req: RuntimeRequest }>();
   private runtimes = new Map<number, RuntimeSlot>();
   private byWebContentsId = new Map<number, RuntimeSlot>();
@@ -158,6 +162,14 @@ export class RuntimeManager {
         }
         break;
       }
+      case "control_download":
+        try {
+          await this.controlDownload(req.action);
+          this.replyOk(req.req_id, {});
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
       case "adopt_popup": {
         const popup = this.pendingPopups.get(req.popup_id);
         this.pendingPopups.delete(req.popup_id);
@@ -558,6 +570,88 @@ export class RuntimeManager {
     }
   }
 
+  private configureDownloads(sess: Electron.Session): void {
+    if (this.downloadSessions.has(sess)) return;
+    this.downloadSessions.add(sess);
+    sess.on("will-download", (_ev, item, wc) => {
+      const retry = this.retries.get(wc?.id);
+      const slot = this.byWebContentsId.get(wc?.id);
+      if (!retry && !slot) return;
+      const bufferId = retry?.source ?? slot?.bufferId ?? 0;
+      const downloadId = `dl_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      this.transfers.set(downloadId, { item, bufferId });
+      retry?.started();
+      const filename = item.getFilename();
+      const downloadsDir = path.join(process.env.HOME || "/tmp", "Downloads");
+      const savePath = path.join(downloadsDir, filename);
+      item.setSavePath(savePath);
+      emitEvent({
+        type: "download_started",
+        retry_of: retry?.id,
+        download_id: downloadId,
+        buffer_id: bufferId,
+        url: item.getURL(),
+        filename,
+        total_bytes: item.getTotalBytes() || null,
+        save_path: savePath,
+      });
+      item.on("updated", (_uev, state) => {
+        emitEvent({
+          type: "download_progress",
+          download_id: downloadId,
+          received_bytes: item.getReceivedBytes(),
+          total_bytes: item.getTotalBytes() || null,
+          state: state === "interrupted" ? "interrupted" : "in_progress",
+        });
+      });
+      item.once("done", (_dev, state) => {
+        this.transfers.delete(downloadId);
+        emitEvent({
+          type: "download_progress",
+          download_id: downloadId,
+          received_bytes: item.getReceivedBytes(),
+          total_bytes: item.getTotalBytes() || null,
+          state:
+            state === "completed"
+              ? "completed"
+              : state === "cancelled"
+                ? "cancelled"
+                : "interrupted",
+        });
+      });
+    });
+
+  }
+
+  private async controlDownload(action: DownloadAction): Promise<void> {
+    if (action.kind === "reveal") {
+      shell.showItemInFolder(action.path);
+      return;
+    }
+    if (action.kind === "cancel") {
+      const transfer = this.transfers.get(action.id);
+      if (!transfer) throw new Error("Download is no longer active");
+      transfer.item.cancel();
+      return;
+    }
+    const sess = session.fromPartition(action.partition);
+    this.configureDownloads(sess);
+    const win = new BrowserWindow({ show: false, webPreferences: { session: sess, sandbox: true } });
+    const id = win.webContents.id;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("Download did not start")), 10000);
+        this.retries.set(id, { id: action.id, source: action.source, started: resolve });
+        win.webContents.downloadURL(action.url);
+      });
+    } finally {
+      clearTimeout(timer);
+      this.retries.delete(id);
+      win.destroy();
+    }
+  }
+
   private async createRuntime(
     req: RuntimeRequest, adopted?: BrowserWindow
   ): Promise<void> {
@@ -641,47 +735,7 @@ export class RuntimeManager {
       });
     });
 
-    sess.on("will-download", (_ev, item, wc) => {
-      const slot = this.byWebContentsId.get(wc.id);
-      const bufferId = slot ? slot.bufferId : 0;
-      const downloadId = `dl_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
-      const filename = item.getFilename();
-      const downloadsDir = path.join(process.env.HOME || "/tmp", "Downloads");
-      const savePath = path.join(downloadsDir, filename);
-      item.setSavePath(savePath);
-      emitEvent({
-        type: "download_started",
-        download_id: downloadId,
-        buffer_id: bufferId,
-        url: item.getURL(),
-        filename,
-        total_bytes: item.getTotalBytes() || null,
-        save_path: savePath,
-      });
-      item.on("updated", (_uev, state) => {
-        emitEvent({
-          type: "download_progress",
-          download_id: downloadId,
-          received_bytes: item.getReceivedBytes(),
-          total_bytes: item.getTotalBytes() || null,
-          state: state === "interrupted" ? "interrupted" : "in_progress",
-        });
-      });
-      item.once("done", (_dev, state) => {
-        emitEvent({
-          type: "download_progress",
-          download_id: downloadId,
-          received_bytes: item.getReceivedBytes(),
-          total_bytes: item.getTotalBytes() || null,
-          state:
-            state === "completed"
-              ? "completed"
-              : state === "cancelled"
-                ? "cancelled"
-                : "interrupted",
-        });
-      });
-    });
+    this.configureDownloads(sess);
 
     const dpr =
       req.viewport.dpr > 0 && Number.isFinite(req.viewport.dpr)

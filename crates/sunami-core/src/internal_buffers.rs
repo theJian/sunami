@@ -13,6 +13,7 @@ pub enum InternalRowAction {
     DeleteBuffer(BufferId),
     JumpHistoryNode(BufferId, HistoryNodeId),
     YankText(String),
+    Download(String),
     None,
 }
 
@@ -155,7 +156,7 @@ pub fn build_internal_buffer_view(
                         "{:<12?}  {:<18}  {:<29}  {}",
                         d.state, pct, d.save_path, d.url
                     ));
-                    row_actions.push(InternalRowAction::YankText(d.save_path.clone()));
+                    row_actions.push(InternalRowAction::Download(d.id.clone()));
                 }
             }
             let delete_actions = vec![InternalRowAction::None; lines.len()];

@@ -1730,14 +1730,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             "internal-bottom" => self.move_internal_selection(window_id, 10_000),
-            "internal-activate" => {
-                self.activate_internal_row(window_id, false, &mut effects).await?;
-            }
-            "internal-delete" => {
-                self.activate_internal_row(window_id, true, &mut effects).await?;
-            }
-            "internal-yank" => {
-                self.activate_internal_row(window_id, false, &mut effects).await?;
+            "internal-activate" | "internal-delete" | "internal-yank"
+            | "internal-cancel-download" | "internal-retry-download" => {
+                self.activate_internal_row(window_id, command, &mut effects).await?;
             }
             "quit-client" => {
                 self.detach_window(window_id).await?;
@@ -2493,6 +2488,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             EngineEvent::DownloadStarted {
+                retry_of,
                 download_id,
                 buffer_id,
                 url,
@@ -2500,14 +2496,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 total_bytes,
                 save_path,
             } => {
-                let profile_id = self
-                    .buffers
-                    .get(&buffer_id)
-                    .and_then(|b| b.context.profile_id().map(str::to_string))
-                    .unwrap_or_else(|| "PRIVATE".to_string());
+                let context = retry_of.as_ref().and_then(|id| self.downloads.iter().find(|d| &d.id == id))
+                    .map(|d| &d.context).or_else(|| self.buffers.get(&buffer_id).map(|b| &b.context));
+                let Some(context) = context.cloned() else { return Ok(effects); };
                 let rec = DownloadRecord {
                     id: download_id,
-                    profile_id,
+                    context,
+                    source: (buffer_id.0 != 0).then_some(buffer_id),
                     url,
                     save_path: save_path.clone(),
                     total_bytes,
@@ -2518,6 +2513,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 let _ = self.sqlite.upsert_download(&rec);
                 self.downloads.insert(0, rec);
                 self.push_message(format!("Downloading -> {save_path}"));
+                effects.extend(self.windows.keys().copied().map(AppEffect::RenderWindow));
             }
             EngineEvent::DownloadProgress {
                 download_id,
@@ -2532,6 +2528,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     }
                     rec.state = state;
                     let _ = self.sqlite.upsert_download(rec);
+                    effects.extend(self.windows.keys().copied().map(AppEffect::RenderWindow));
                 }
             }
             EngineEvent::FindResult {
@@ -3019,7 +3016,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
     async fn activate_internal_row(
         &mut self,
         window_id: WindowId,
-        is_delete: bool,
+        command: &str,
         effects: &mut Vec<AppEffect>,
     ) -> Result<()> {
         let action = {
@@ -3042,13 +3039,36 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 &self.messages,
             );
             let idx = leaf.internal_selected;
-            if is_delete {
+            if command == "internal-delete" {
                 view.delete_actions.get(idx).cloned()
             } else {
                 view.row_actions.get(idx).cloned()
             }
         };
         match action {
+            Some(InternalRowAction::Download(id)) => {
+                let Some(record) = self.downloads.iter().find(|d| d.id == id) else { return Ok(()); };
+                use sunami_proto::DownloadAction;
+                let action = match command {
+                    "internal-activate" => DownloadAction::Reveal { path: record.save_path.clone() },
+                    "internal-cancel-download" if record.state == DownloadState::InProgress => DownloadAction::Cancel { id },
+                    "internal-retry-download" if matches!(record.state, DownloadState::Cancelled | DownloadState::Interrupted) => {
+                        if record.context.is_ephemeral() && !self.buffers.values().any(|b| b.context == record.context) {
+                            self.set_echo(window_id, "Original download context has closed".to_string());
+                            return Ok(());
+                        }
+                        DownloadAction::Retry { id, partition: record.context.partition_name(),
+                            source: record.source, url: record.url.clone() }
+                    }
+                    "internal-yank" => {
+                        self.copy_text_effect(window_id, record.save_path.clone(), effects);
+                        return Ok(());
+                    }
+                    _ => return Ok(()),
+                };
+                self.engine.control_download(action).await?;
+            }
+            _ if matches!(command, "internal-cancel-download" | "internal-retry-download") => {}
             Some(InternalRowAction::FocusBuffer(bid)) => {
                 self.focus_buffer_in_window(window_id, bid).await?;
             }

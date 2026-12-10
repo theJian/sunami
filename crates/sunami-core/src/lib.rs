@@ -453,6 +453,37 @@ mod tests {
         assert_eq!(answers, vec![(1, false), (2, false), (3, false), (4, false)]);
     }
 
+    #[tokio::test]
+    async fn private_download_row_routes_actions_without_persisting_history() {
+        use crate::{app::BrowserApp, engine::{MockEngineAdapter, MockCall}, storage::SqliteStore};
+        use std::sync::Arc;
+        use sunami_proto::{EngineEvent, DownloadAction, DownloadState};
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockEngineAdapter::new());
+        let mut app = BrowserApp::new(mock.clone(), dir.path().into(), dir.path().into(),
+            SqliteStore::open_in_memory().unwrap()).unwrap();
+        let (wid, _) = app.attach_window(80, 24, 8, 16, 1.0, vec![],
+            StorageContext::Private { id: "download".into() }, None, true).await.unwrap();
+        let bid = app.windows[&wid].last_focused_web_buffer.unwrap();
+        app.handle_engine_event(EngineEvent::DownloadStarted { download_id: "one".into(), retry_of: None,
+            buffer_id: bid, url: "https://fixture.test/file".into(), filename: "file".into(),
+            total_bytes: None, save_path: "/tmp/file".into() }).await.unwrap();
+        for cmd in ["list-downloads", "internal-bottom", "internal-activate", "internal-cancel-download"] {
+            app.run_named_command(Some(wid), None, cmd, &[]).await.unwrap();
+        }
+        app.handle_engine_event(EngineEvent::DownloadProgress { download_id: "one".into(), received_bytes: 0,
+            total_bytes: None, state: DownloadState::Cancelled }).await.unwrap();
+        app.run_named_command(Some(wid), None, "internal-retry-download", &[]).await.unwrap();
+        let actions: Vec<_> = mock.calls().into_iter().filter_map(|c| match c {
+            MockCall::ControlDownload(a) => Some(a), _ => None,
+        }).collect();
+        assert_eq!(actions, [DownloadAction::Reveal { path: "/tmp/file".into() },
+            DownloadAction::Cancel { id: "one".into() },
+            DownloadAction::Retry { id: "one".into(), partition: "private_download".into(),
+                url: "https://fixture.test/file".into(), source: Some(bid) }]);
+        assert!(app.sqlite.list_downloads().unwrap().is_empty());
+    }
+
     #[test]
     fn legacy_permission_rows_gain_first_party_embedder() {
         use crate::storage::SqliteStore;

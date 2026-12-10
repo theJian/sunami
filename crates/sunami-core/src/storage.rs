@@ -26,7 +26,8 @@ pub struct VisitRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRecord {
     pub id: String,
-    pub profile_id: String,
+    pub context: StorageContext,
+    pub source: Option<sunami_proto::BufferId>,
     pub url: String,
     pub save_path: String,
     pub total_bytes: Option<u64>,
@@ -330,9 +331,7 @@ impl SqliteStore {
     }
 
     pub fn upsert_download(&self, rec: &DownloadRecord) -> Result<()> {
-        if rec.profile_id == "PRIVATE" {
-            return Ok(());
-        }
+        let Some(profile) = rec.context.profile_id() else { return Ok(()); };
         let state_str = match rec.state {
             DownloadState::InProgress => "in_progress",
             DownloadState::Completed => "completed",
@@ -349,7 +348,7 @@ impl SqliteStore {
                state = excluded.state",
             params![
                 rec.id,
-                rec.profile_id,
+                profile,
                 rec.url,
                 rec.save_path,
                 rec.total_bytes.map(|v| v as i64),
@@ -380,7 +379,8 @@ impl SqliteStore {
             let total: Option<i64> = r.get(4)?;
             Ok(DownloadRecord {
                 id: r.get(0)?,
-                profile_id: r.get(1)?,
+                context: StorageContext::Profile { name: r.get(1)? },
+                source: None,
                 url: r.get(2)?,
                 save_path: r.get(3)?,
                 total_bytes: total.map(|v| v.max(0) as u64),

@@ -62,7 +62,13 @@ export interface ProxyConfig {
   proxy_bypass_rules: string;
 }
 
+export type DownloadAction =
+  | { kind: "reveal"; path: string }
+  | { kind: "cancel"; id: string }
+  | { kind: "retry"; id: string; partition: string; url: string; source: number | null };
+
 export type EngineRequest =
+  | { type: "control_download"; req_id: number; action: DownloadAction }
   | {
       type: "create_runtime";
       req_id: number;
@@ -215,6 +221,7 @@ export type EngineEvent =
     }
   | {
       type: "download_started";
+      retry_of?: string;
       download_id: string;
       buffer_id: number;
       url: string;
