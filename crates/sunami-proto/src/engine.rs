@@ -191,7 +191,8 @@ pub enum EngineRequest {
         rules: Vec<String>,
     },
     SetBlockerEnabled {
-        partition: String,
+        buffer_id: BufferId,
+        runtime_gen: RuntimeGen,
         enabled: bool,
     },
     RespondPermission {

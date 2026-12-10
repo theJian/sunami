@@ -487,9 +487,11 @@ export class RuntimeManager {
       case "update_blocker_rules":
         this.blocker.setRules(req.rules);
         break;
-      case "set_blocker_enabled":
-        this.blocker.setBlockerEnabled(req.partition, req.enabled);
+      case "set_blocker_enabled": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot) this.blocker.setBlockerEnabled(slot.win.webContents.id, req.enabled);
         break;
+      }
       case "respond_permission": {
         const cb = this.pendingPermissions.get(req.req_id);
         if (cb) {
@@ -669,8 +671,7 @@ export class RuntimeManager {
       sess.setUserAgent(cleanUa);
     }
 
-    this.blocker.setBlockerEnabled(req.partition, req.blocker_enabled);
-    this.blocker.ensureAttached(sess, req.partition);
+    this.blocker.ensureAttached(sess);
 
     sess.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
       const slot = wc && this.byWebContentsId.get(wc.id);
@@ -805,6 +806,7 @@ export class RuntimeManager {
 
     this.runtimes.set(req.buffer_id, slot);
     this.byWebContentsId.set(win.webContents.id, slot);
+    this.blocker.setBlockerEnabled(win.webContents.id, req.blocker_enabled);
     this.blocker.setNoScript(win.webContents.id, req.no_script_enabled);
 
     win.webContents.setFrameRate(Math.max(1, Math.min(240, req.max_fps || 60)));
@@ -817,6 +819,7 @@ export class RuntimeManager {
         const popupId = contents.id;
         // Chromium can run the child's scripts before the daemon assigns a buffer.
         contents.setWindowOpenHandler(() => ({ action: "deny" }));
+        this.blocker.setBlockerEnabled(popupId, req.blocker_enabled);
         this.blocker.setNoScript(popupId, req.no_script_enabled);
         this.pendingPopups.set(popupId, { win: child, parent: slot, req });
         child.once("closed", () => {

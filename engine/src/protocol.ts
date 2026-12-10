@@ -133,7 +133,7 @@ export type EngineRequest =
   | { type: "set_partition_proxy"; req_id: number; partition: string; config: ProxyConfig }
   | { type: "set_no_script"; buffer_id: number; runtime_gen: number; enabled: boolean }
   | { type: "update_blocker_rules"; rules: string[] }
-  | { type: "set_blocker_enabled"; partition: string; enabled: boolean }
+  | { type: "set_blocker_enabled"; buffer_id: number; runtime_gen: number; enabled: boolean }
   | { type: "respond_permission"; req_id: number; allow: boolean; remember: boolean }
   | { type: "respond_dialog"; req_id: number; accept: boolean; prompt_text: string | null }
   | { type: "respond_file_chooser"; req_id: number; files: string[] }

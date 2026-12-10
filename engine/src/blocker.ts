@@ -23,7 +23,7 @@ export class BlockerManager {
   private blockedDomains = new Set<string>(DEFAULT_BLOCKED_DOMAINS);
   private customSubstrings: string[] = [];
   private hookedSessions = new WeakSet<Session>();
-  private enabledPartitions = new Set<string>();
+  private enabledContents = new Set<number>();
   private noScriptWebContents = new Set<number>();
 
   setRules(rules: string[]): void {
@@ -41,11 +41,11 @@ export class BlockerManager {
     }
   }
 
-  setBlockerEnabled(partition: string, enabled: boolean): void {
+  setBlockerEnabled(webContentsId: number, enabled: boolean): void {
     if (enabled) {
-      this.enabledPartitions.add(partition);
+      this.enabledContents.add(webContentsId);
     } else {
-      this.enabledPartitions.delete(partition);
+      this.enabledContents.delete(webContentsId);
     }
   }
 
@@ -58,10 +58,11 @@ export class BlockerManager {
   }
 
   clearWebContents(webContentsId: number): void {
+    this.enabledContents.delete(webContentsId);
     this.noScriptWebContents.delete(webContentsId);
   }
 
-  ensureAttached(sess: Session, partition: string): void {
+  ensureAttached(sess: Session): void {
     if (this.hookedSessions.has(sess)) return;
     this.hookedSessions.add(sess);
 
@@ -75,7 +76,7 @@ export class BlockerManager {
         return;
       }
 
-      if (this.enabledPartitions.has(partition) && this.matchesBlocker(details.url)) {
+      if (details.webContentsId !== undefined && this.enabledContents.has(details.webContentsId) && this.matchesBlocker(details.url)) {
         callback({ cancel: true });
         return;
       }

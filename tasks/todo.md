@@ -9,7 +9,7 @@ Source spec: SPEC-v1-implementation-review.md
 - [x] T5 Preserve the opener when adopting a popup
 - [x] T6 Own and settle pending page prompts
 - [x] T7 Register downloads once and wire their controls
-- [ ] T8 Apply blocker mode per buffer
+- [x] T8 Apply blocker mode per buffer
 - [ ] T9 Protect active work from idle suspension
 - [ ] T10 Close only the terminal that invokes quit-client
 - [ ] T11 Reconnect a dropped SSH tunnel

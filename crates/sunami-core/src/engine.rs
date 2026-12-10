@@ -128,7 +128,7 @@ pub trait EngineAdapter: Send + Sync {
     async fn set_partition_proxy(&self, partition: &str, config: ProxyConfig) -> Result<()>;
     async fn set_no_script(&self, id: BufferId, runtime_gen: RuntimeGen, enabled: bool) -> Result<()>;
     async fn update_blocker_rules(&self, rules: Vec<String>) -> Result<()>;
-    async fn set_blocker_enabled(&self, partition: &str, enabled: bool) -> Result<()>;
+    async fn set_blocker_enabled(&self, buffer_id: BufferId, runtime_gen: RuntimeGen, enabled: bool) -> Result<()>;
     async fn respond_permission(&self, req_id: u64, allow: bool, remember: bool) -> Result<()>;
     async fn respond_dialog(
         &self,
@@ -233,7 +233,8 @@ pub enum MockCall {
         enabled: bool,
     },
     SetBlockerEnabled {
-        partition: String,
+        buffer_id: BufferId,
+        runtime_gen: RuntimeGen,
         enabled: bool,
     },
     RespondPermission {
@@ -567,9 +568,10 @@ impl EngineAdapter for MockEngineAdapter {
         Ok(())
     }
 
-    async fn set_blocker_enabled(&self, partition: &str, enabled: bool) -> Result<()> {
+    async fn set_blocker_enabled(&self, buffer_id: BufferId, runtime_gen: RuntimeGen, enabled: bool) -> Result<()> {
         self.state.lock().unwrap().calls.push(MockCall::SetBlockerEnabled {
-            partition: partition.to_string(),
+            buffer_id,
+            runtime_gen,
             enabled,
         });
         Ok(())

@@ -755,9 +755,10 @@ impl EngineAdapter for ElectronEngineAdapter {
             .await
     }
 
-    async fn set_blocker_enabled(&self, partition: &str, enabled: bool) -> Result<()> {
+    async fn set_blocker_enabled(&self, buffer_id: BufferId, runtime_gen: RuntimeGen, enabled: bool) -> Result<()> {
         self.send_only(&EngineRequest::SetBlockerEnabled {
-            partition: partition.to_string(),
+            buffer_id,
+            runtime_gen,
             enabled,
         })
         .await

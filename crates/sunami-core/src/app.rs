@@ -1757,7 +1757,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             self.set_echo(window_id, format!("Unknown mode: {mode_name}"));
             return Ok(());
         }
-        let (enabled, runtime_gen, partition, prev_css_key) = {
+        let (enabled, runtime_gen, prev_css_key) = {
             let Some(buf) = self.buffers.get_mut(&buffer_id) else {
                 return Ok(());
             };
@@ -1769,7 +1769,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 true
             };
             let key = buf.css_keys.remove(mode_name);
-            (enabled, buf.active_runtime, buf.context.partition_name(), key)
+            (enabled, buf.active_runtime, key)
         };
 
         self.hooks.emit(&HookEvent::ModeToggled {
@@ -1780,7 +1780,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
 
         match mode_name {
             "blocker-mode" => {
-                self.engine.set_blocker_enabled(&partition, enabled).await?;
+                if let Some(rg) = runtime_gen {
+                    self.engine.set_blocker_enabled(buffer_id, rg, enabled).await?;
+                }
             }
             "no-script-mode" => {
                 if let Some(rg) = runtime_gen {
@@ -2185,7 +2187,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 if !self.buffers.get(&buffer_id).is_some_and(|b| b.is_devtools) {
                     let (desired, _disabled) = self.auto_mode.evaluate(&url, &default_modes);
                     if desired != old_modes {
-                        self.apply_mode_set(buffer_id, runtime_gen, &context, desired)
+                        self.apply_mode_set(buffer_id, runtime_gen, desired)
                             .await?;
                     }
                 }
@@ -2587,7 +2589,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
         &mut self,
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
-        context: &StorageContext,
         desired: Vec<String>,
     ) -> Result<()> {
         let prev = self
@@ -2598,9 +2599,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
         if let Some(buf) = self.buffers.get_mut(&buffer_id) {
             buf.modes = desired.clone();
         }
-        let partition = context.partition_name();
         let blk = desired.iter().any(|m| m == "blocker-mode");
-        let _ = self.engine.set_blocker_enabled(&partition, blk).await;
+        let _ = self.engine.set_blocker_enabled(buffer_id, runtime_gen, blk).await;
         let ns = desired.iter().any(|m| m == "no-script-mode");
         let _ = self.engine.set_no_script(buffer_id, runtime_gen, ns).await;
 
