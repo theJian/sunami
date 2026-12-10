@@ -143,23 +143,22 @@ export class CdpBridge {
     await this.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
   }
 
+  forgetDocument(bufferId: number): void {
+    const session = this.sessionByBuffer.get(bufferId);
+    for (const [id, sid] of this.openDialogSessions) {
+      if (sid === session) this.openDialogSessions.delete(id);
+    }
+    for (const [id, chooser] of this.openFileChoosers) {
+      if (chooser.sessionId === session) this.openFileChoosers.delete(id);
+    }
+  }
+
   async detachBuffer(bufferId: number): Promise<void> {
     const sessionId = this.sessionByBuffer.get(bufferId);
     if (!sessionId) return;
+    this.forgetDocument(bufferId);
     this.sessionByBuffer.delete(bufferId);
     this.targetsBySession.delete(sessionId);
-
-    // Auto-dismiss any open dialogs tied to this session so page teardown does not hang.
-    for (const [reqId, sid] of Array.from(this.openDialogSessions.entries())) {
-      if (sid === sessionId) {
-        this.openDialogSessions.delete(reqId);
-        void this.send(
-          "Page.handleJavaScriptDialog",
-          { accept: false },
-          sessionId
-        ).catch(() => {});
-      }
-    }
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       await this.send("Target.detachFromTarget", { sessionId }).catch(() => {});

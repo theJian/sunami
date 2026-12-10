@@ -608,7 +608,18 @@ export class RuntimeManager {
         callback(false);
         return;
       }
+      const cancel = () => {
+        const answer = this.pendingPermissions.get(reqId);
+        this.pendingPermissions.delete(reqId);
+        answer?.(false, false);
+      };
+      wc.once("did-navigate", cancel);
+      wc.once("destroyed", cancel);
+      wc.once("render-process-gone", cancel);
       this.pendingPermissions.set(reqId, (allow, remember) => {
+        wc.off("did-navigate", cancel);
+        wc.off("destroyed", cancel);
+        wc.off("render-process-gone", cancel);
         if (remember && slot.permissionProfile !== null) {
           const key = JSON.stringify([origin, embedder, permission]);
           for (const page of this.runtimes.values()) {
@@ -855,6 +866,7 @@ export class RuntimeManager {
     };
 
     win.webContents.on("did-navigate", (_e, url) => {
+      this.cdp.forgetDocument(slot.bufferId);
       emitEvent({
         type: "navigation_committed",
         buffer_id: slot.bufferId,

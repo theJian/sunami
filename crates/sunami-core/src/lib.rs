@@ -420,6 +420,39 @@ mod tests {
         assert!(app.buffers.contains_key(&parent));
     }
 
+    #[tokio::test]
+    async fn overlapping_prompts_keep_the_first_request_until_answered() {
+        use crate::{app::BrowserApp, engine::{MockCall, MockEngineAdapter}, prompt::PromptKind, storage::SqliteStore};
+        use std::sync::Arc;
+        use sunami_proto::{EngineEvent, KeyCode, KeyEvent, KeyEventKind, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockEngineAdapter::new());
+        let mut app = BrowserApp::new(mock.clone(), dir.path().into(), dir.path().into(),
+            SqliteStore::open_in_memory().unwrap()).unwrap();
+        let (wid, _) = app.attach_window(80, 24, 8, 16, 1.0, vec![],
+            StorageContext::Private { id: "queue".into() }, None, true).await.unwrap();
+        let bid = app.windows[&wid].last_focused_web_buffer.unwrap();
+        let generation = app.buffers[&bid].active_runtime.unwrap();
+        let dialog = |id| EngineEvent::DialogRequested { req_id: id, buffer_id: bid, runtime_gen: generation,
+            kind: sunami_proto::JsDialogKind::Confirm, message: "Confirm".into(), default_text: None };
+        app.handle_engine_event(dialog(1)).await.unwrap();
+        app.handle_engine_event(dialog(2)).await.unwrap();
+        assert!(matches!(app.windows[&wid].prompt.as_ref().unwrap().kind, PromptKind::JsDialogPrompt { req_id: 1, .. }));
+        app.handle_key_input(wid, KeyEvent { code: KeyCode::Escape, kind: KeyEventKind::Press,
+            modifiers: Modifiers::none(), text: None }).await.unwrap();
+        assert!(matches!(app.windows[&wid].prompt.as_ref().unwrap().kind, PromptKind::JsDialogPrompt { req_id: 2, .. }));
+        app.handle_engine_event(dialog(3)).await.unwrap();
+        app.handle_engine_event(EngineEvent::NavigationCommitted { buffer_id: bid, runtime_gen: generation,
+            url: "https://new.test".into(), is_in_page: false }).await.unwrap();
+        assert!(app.windows[&wid].prompt.is_none());
+        app.handle_engine_event(dialog(4)).await.unwrap();
+        app.detach_window(wid).await.unwrap();
+        let answers: Vec<_> = mock.calls().into_iter().filter_map(|c| match c {
+            MockCall::RespondDialog { req_id, accept, .. } => Some((req_id, accept)), _ => None,
+        }).collect();
+        assert_eq!(answers, vec![(1, false), (2, false), (3, false), (4, false)]);
+    }
+
     #[test]
     fn legacy_permission_rows_gain_first_party_embedder() {
         use crate::storage::SqliteStore;

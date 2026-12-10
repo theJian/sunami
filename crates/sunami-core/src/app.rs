@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -47,6 +47,7 @@ pub struct WindowState {
     pub cell_h: u16,
     pub dpr: f64,
     pub prompt: Option<PromptSession>,
+    queued_prompts: VecDeque<PromptSession>,
     pub pending_chord: Vec<KeyStroke>,
     pub mouse_enabled: bool,
     pub echo_message: Option<String>,
@@ -113,9 +114,6 @@ pub struct BrowserApp<E: EngineAdapter> {
     next_buffer_id: u64,
     next_window_id: u64,
     next_pane_id: u64,
-    pending_permissions: HashMap<u64, (BufferId, RuntimeGen, String, String)>,
-    pending_dialogs: HashMap<u64, (BufferId, RuntimeGen, JsDialogKind, String, Option<String>)>,
-    pending_file_choosers: HashMap<u64, (BufferId, RuntimeGen, bool)>,
     clipboard_fallback: String,
 }
 
@@ -162,9 +160,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
             next_buffer_id: 1,
             next_window_id: 1,
             next_pane_id: 1,
-            pending_permissions: HashMap::new(),
-            pending_dialogs: HashMap::new(),
-            pending_file_choosers: HashMap::new(),
             clipboard_fallback: String::new(),
         };
 
@@ -289,6 +284,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             cell_h,
             dpr,
             prompt: None,
+            queued_prompts: VecDeque::new(),
             pending_chord: Vec::new(),
             mouse_enabled: self.config.mouse.enabled_on_start,
             echo_message: None,
@@ -307,6 +303,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     pub async fn detach_window(&mut self, window_id: WindowId) -> Result<()> {
+        self.cancel_page_requests(Some(window_id), None, true).await;
         self.windows.remove(&window_id);
         self.viewport_owners.remove_window(window_id);
         self.reconcile_visibility_and_painting().await?;
@@ -812,21 +809,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 Ok(vec![AppEffect::RenderWindow(window_id)])
             }
             PromptOutcome::Cancelled => {
-                let kind = self
-                    .windows
-                    .get_mut(&window_id)
-                    .and_then(|w| w.prompt.take())
+                let kind = self.take_prompt(window_id)
                     .map(|p| p.kind);
                 if let Some(PromptKind::FollowHint { buffer_id, .. }) = kind
                     && let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
                 {
                     let _ = self.engine.clear_hints(buffer_id, rg).await;
-                } else if let Some(PromptKind::PermissionPrompt { req_id, .. }) = kind {
-                    let _ = self.engine.respond_permission(req_id, false, false).await;
-                } else if let Some(PromptKind::JsDialogPrompt { req_id, .. }) = kind {
-                    let _ = self.engine.respond_dialog(req_id, false, None).await;
-                } else if let Some(PromptKind::FileChooser { req_id, .. }) = kind {
-                    let _ = self.engine.respond_file_chooser(req_id, vec![]).await;
+                } else if let Some(kind) = kind {
+                    self.dismiss_page_request(kind).await;
                 }
                 self.recompute_window_layout(window_id);
                 Ok(vec![AppEffect::RenderWindow(window_id)])
@@ -836,7 +826,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 input,
                 targets,
             } => {
-                let session = self.windows.get_mut(&window_id).and_then(|w| w.prompt.take());
+                let session = self.take_prompt(window_id);
                 self.recompute_window_layout(window_id);
                 let Some(session) = session else {
                     return Ok(vec![]);
@@ -1041,7 +1031,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             PromptActionKind::SubmitPermission | PromptActionKind::RememberPermission { .. } => {
-                if let PromptKind::PermissionPrompt { req_id, buffer_id, origin, embedder, permission } = kind {
+                if let PromptKind::PermissionPrompt { req_id, buffer_id, origin, embedder, permission, .. } = kind {
                     let (allow, persist) = match action {
                         PromptActionKind::RememberPermission { allow } => (allow, true),
                         _ => match targets.first().map(|target| target.id.as_str()) {
@@ -2039,6 +2029,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     pub async fn suspend_buffer(&mut self, buffer_id: BufferId) -> Result<()> {
+        if let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime) {
+            self.cancel_page_requests(None, Some((buffer_id, rg)), true).await;
+        }
         let Some(buf) = self.buffers.get_mut(&buffer_id) else {
             return Ok(());
         };
@@ -2150,8 +2143,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 buffer_id,
                 runtime_gen,
                 url,
-                is_in_page: _,
+                is_in_page,
             } => {
+                if !is_in_page { effects.extend(self.cancel_page_requests(None, Some((buffer_id, runtime_gen)), true).await); }
                 let now = Utc::now().timestamp();
                 let (context, title, default_modes, parent_node_id, old_modes) = {
                     let Some(buf) = self.buffers.get_mut(&buffer_id) else {
@@ -2351,10 +2345,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     self.engine.respond_permission(req_id, saved, true).await?;
                     return Ok(effects);
                 }
-                self.pending_permissions.insert(
-                    req_id,
-                    (buffer_id, runtime_gen, origin.clone(), permission.clone()),
-                );
                 if let Some(wid) = self.window_showing_buffer(buffer_id) {
                     let cands = vec![
                         PromptCandidate {
@@ -2384,6 +2374,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     ];
                     let session = PromptSession::new(
                         PromptKind::PermissionPrompt {
+                            runtime_gen,
                             req_id,
                             buffer_id,
                             origin,
@@ -2427,14 +2418,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     let _ = self.engine.respond_dialog(req_id, false, None).await;
                     return Ok(effects);
                 }
-                self.pending_dialogs.insert(
-                    req_id,
-                    (buffer_id, runtime_gen, kind.clone(), message.clone(), default_text.clone()),
-                );
                 if let Some(wid) = self.window_showing_buffer(buffer_id) {
                     let label = format!("{kind:?}: {message}");
                     let session = PromptSession::new(
                         PromptKind::JsDialogPrompt {
+                            runtime_gen,
                             req_id,
                             buffer_id,
                             kind,
@@ -2479,12 +2467,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     let _ = self.engine.respond_file_chooser(req_id, vec![]).await;
                     return Ok(effects);
                 }
-                self.pending_file_choosers
-                    .insert(req_id, (buffer_id, runtime_gen, multiple));
                 if let Some(wid) = self.window_showing_buffer(buffer_id) {
                     let cands = list_home_files_candidates();
                     let session = PromptSession::new(
                         PromptKind::FileChooser {
+                            runtime_gen,
                             req_id,
                             buffer_id,
                             multiple,
@@ -2570,6 +2557,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 reason,
                 exit_code,
             } => {
+                effects.extend(self.cancel_page_requests(None, Some((buffer_id, runtime_gen)), true).await);
                 if let Some(buf) = self.buffers.get_mut(&buffer_id)
                     && buf.mark_crashed(runtime_gen, format!("{reason} (exit {exit_code})"))
                 {
@@ -2643,7 +2631,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     pub async fn handle_engine_worker_exit(&mut self) -> Vec<AppEffect> {
-        let mut effects = Vec::new();
+        let mut effects = self.cancel_page_requests(None, None, false).await;
         for buf in self.buffers.values_mut() {
             if buf.active_runtime.is_some() {
                 buf.suspend();
@@ -2929,12 +2917,57 @@ impl<E: EngineAdapter> BrowserApp<E> {
         }
     }
 
+    fn take_prompt(&mut self, wid: WindowId) -> Option<PromptSession> {
+        let win = self.windows.get_mut(&wid)?;
+        std::mem::replace(&mut win.prompt, win.queued_prompts.pop_front())
+    }
+
+    async fn dismiss_page_request(&self, kind: PromptKind) {
+        let _ = match kind {
+            PromptKind::PermissionPrompt { req_id, .. } => self.engine.respond_permission(req_id, false, false).await,
+            PromptKind::JsDialogPrompt { req_id, .. } => self.engine.respond_dialog(req_id, false, None).await,
+            PromptKind::FileChooser { req_id, .. } => self.engine.respond_file_chooser(req_id, vec![]).await,
+            _ => Ok(()),
+        };
+    }
+
+    async fn cancel_page_requests(&mut self, window: Option<WindowId>, owner: Option<(BufferId, RuntimeGen)>,
+        worker_alive: bool) -> Vec<AppEffect> {
+        let mut cancelled = Vec::new();
+        let mut affected = Vec::new();
+        for (&wid, win) in &mut self.windows {
+            if window.is_some_and(|target| target != wid) { continue; }
+            let previous_count = cancelled.len();
+            let mut keep = VecDeque::new();
+            for prompt in win.prompt.take().into_iter().chain(win.queued_prompts.drain(..)) {
+                if prompt.kind.page_owner().is_some_and(|page| owner.is_none_or(|target| page == target)) {
+                    cancelled.push(prompt.kind);
+                } else {
+                    keep.push_back(prompt);
+                }
+            }
+            win.prompt = keep.pop_front();
+            win.queued_prompts = keep;
+            if cancelled.len() != previous_count { affected.push(wid); }
+        }
+        if worker_alive {
+            for kind in cancelled { self.dismiss_page_request(kind).await; }
+        }
+        for &wid in &affected { self.recompute_window_layout(wid); }
+        affected.into_iter().map(AppEffect::RenderWindow).collect()
+    }
+
     fn install_prompt(&mut self, window_id: WindowId, session: PromptSession) {
         if let Some(win) = self.windows.get_mut(&window_id) {
             let max_rows = ((win.rows as f32 * 0.45).floor() as u16).clamp(4, 14);
             let mut s = session;
             s.max_rows = max_rows;
-            win.prompt = Some(s);
+            if win.prompt.as_ref().is_some_and(|p| p.kind.page_owner().is_some()) ||
+                (s.kind.page_owner().is_some() && win.prompt.is_some()) {
+                win.queued_prompts.push_back(s);
+            } else {
+                win.prompt = Some(s);
+            }
             let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
             win.pane_tree
                 .compute_layout(win.cols, win.rows, win.cell_w, win.cell_h, prompt_rows);

@@ -42,11 +42,13 @@ pub enum PromptKind {
         buffer_id: BufferId,
     },
     FileChooser {
+        runtime_gen: sunami_proto::RuntimeGen,
         req_id: u64,
         buffer_id: BufferId,
         multiple: bool,
     },
     PermissionPrompt {
+        runtime_gen: sunami_proto::RuntimeGen,
         req_id: u64,
         buffer_id: BufferId,
         origin: String,
@@ -54,11 +56,23 @@ pub enum PromptKind {
         permission: String,
     },
     JsDialogPrompt {
+        runtime_gen: sunami_proto::RuntimeGen,
         req_id: u64,
         buffer_id: BufferId,
         kind: JsDialogKind,
         message: String,
     },
+}
+
+impl PromptKind {
+    pub fn page_owner(&self) -> Option<(BufferId, sunami_proto::RuntimeGen)> {
+        match self {
+            Self::FileChooser { buffer_id, runtime_gen, .. }
+            | Self::JsDialogPrompt { buffer_id, runtime_gen, .. }
+            | Self::PermissionPrompt { buffer_id, runtime_gen, .. } => Some((*buffer_id, *runtime_gen)),
+            _ => None,
+        }
+    }
 }
 
 /// Actions selectable via `Enter` (default) or `M-o` (alternate actions).
