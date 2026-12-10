@@ -446,6 +446,11 @@ impl EngineAdapter for ElectronEngineAdapter {
         Ok(())
     }
 
+    async fn adopt_popup(&self, popup_id: u64, buffer_id: Option<BufferId>, runtime_gen: RuntimeGen) -> Result<()> {
+        self.send_rpc(|req_id| EngineRequest::AdoptPopup { req_id, popup_id, buffer_id, runtime_gen }).await?;
+        Ok(())
+    }
+
     async fn release_partition(&self, partition: &str) -> Result<()> {
         self.send_rpc(|req_id| EngineRequest::ReleasePartition { req_id, partition: partition.into() }).await?;
         Ok(())

@@ -6,7 +6,7 @@ Source spec: SPEC-v1-implementation-review.md
 - [x] T2 Select buffers within the requested context
 - [x] T3 Bind page requests to web contents and origin
 - [x] T4 Release private storage after the last buffer closes
-- [ ] T5 Preserve the opener when adopting a popup
+- [x] T5 Preserve the opener when adopting a popup
 - [ ] T6 Own and settle pending page prompts
 - [ ] T7 Register downloads once and wire their controls
 - [ ] T8 Apply blocker mode per buffer

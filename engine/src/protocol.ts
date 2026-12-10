@@ -86,6 +86,7 @@ export type EngineRequest =
       runtime_gen: number;
       req_id: number;
     }
+  | { type: "adopt_popup"; req_id: number; popup_id: number; buffer_id: number | null; runtime_gen: number }
   | { type: "release_partition"; req_id: number; partition: string }
   | { type: "navigate"; buffer_id: number; runtime_gen: number; url: string }
   | { type: "history_step"; buffer_id: number; runtime_gen: number; delta: number }
@@ -172,6 +173,7 @@ export type EngineEvent =
   | { type: "title_updated"; buffer_id: number; runtime_gen: number; title: string }
   | {
       type: "open_popup_requested";
+      popup_id?: number;
       parent_buffer_id: number;
       runtime_gen: number;
       url: string;
@@ -242,6 +244,7 @@ export type EngineEvent =
       reason: string;
       exit_code: number;
     }
+  | { type: "popup_closed"; buffer_id: number; runtime_gen: number }
   | { type: "runtime_destroyed"; buffer_id: number; runtime_gen: number };
 
 export function emitEvent(event: EngineEvent): void {

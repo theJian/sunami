@@ -44,6 +44,7 @@ pub trait EngineAdapter: Send + Sync {
         id: BufferId,
         runtime_gen: RuntimeGen,
     ) -> Result<()>;
+    async fn adopt_popup(&self, popup_id: u64, buffer_id: Option<BufferId>, runtime_gen: RuntimeGen) -> Result<()>;
     async fn release_partition(&self, partition: &str) -> Result<()>;
     async fn navigate(&self, id: BufferId, runtime_gen: RuntimeGen, url: &str) -> Result<()>;
     async fn history_step(&self, id: BufferId, runtime_gen: RuntimeGen, delta: i32) -> Result<()>;
@@ -309,6 +310,8 @@ impl EngineAdapter for MockEngineAdapter {
         });
         Ok(())
     }
+
+    async fn adopt_popup(&self, _popup_id: u64, _buffer_id: Option<BufferId>, _runtime_gen: RuntimeGen) -> Result<()> { Ok(()) }
 
     async fn release_partition(&self, partition: &str) -> Result<()> {
         self.state.lock().unwrap().calls.push(MockCall::ReleasePartition(partition.to_owned()));

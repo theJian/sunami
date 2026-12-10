@@ -2269,24 +2269,42 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 self.mark_windows_showing_buffer(buffer_id, &mut effects);
             }
             EngineEvent::OpenPopupRequested {
-                parent_buffer_id,
-                runtime_gen,
-                url,
-                disposition,
-                partition: _,
+                parent_buffer_id, runtime_gen, popup_id, url, disposition, ..
             } => {
-                let Some(parent) = self.buffers.get(&parent_buffer_id) else {
+                let parent = self.buffers.get(&parent_buffer_id).filter(|b| b.accept_event(runtime_gen));
+                let Some(parent) = parent else {
+                    if let Some(id) = popup_id {
+                        self.engine.adopt_popup(id, None, runtime_gen).await?;
+                    }
                     return Ok(effects);
                 };
-                if !parent.accept_event(runtime_gen) {
-                    return Ok(effects);
-                }
-                // Popups strictly inherit parent StorageContext!
                 let ctx = parent.context.clone();
-                let background = self.config.general.open_popup_in_background
-                    && disposition == "background-tab";
-                let (_, mut open_eff) = self.open_urls(vec![url], ctx, background).await?;
-                effects.append(&mut open_eff);
+                let background = self.config.general.open_popup_in_background && disposition == "background-tab";
+                if let Some(id) = popup_id {
+                    let child = self.create_buffer_record(ctx, url);
+                    let generation = self.buffers.get_mut(&child).unwrap().begin_load();
+                    if self.engine.adopt_popup(id, Some(child), generation).await.is_err() {
+                        self.buffers.remove(&child);
+                        return Ok(effects);
+                    }
+                    if !background && let Some(wid) = self.window_showing_buffer(parent_buffer_id) {
+                        self.focus_buffer_in_window(wid, child).await?;
+                        effects.push(AppEffect::RenderWindow(wid));
+                    } else {
+                        self.reconcile_visibility_and_painting().await?;
+                    }
+                    effects.push(AppEffect::SaveSession);
+                } else {
+                    let (_, mut open_eff) = self.open_urls(vec![url], ctx, background).await?;
+                    effects.append(&mut open_eff);
+                }
+            }
+            EngineEvent::PopupClosed { buffer_id, runtime_gen } => {
+                if self.buffers.get(&buffer_id).is_some_and(|b| b.accept_event(runtime_gen)) {
+                    self.mark_windows_showing_buffer(buffer_id, &mut effects);
+                    self.delete_buffer(buffer_id).await?;
+                    effects.push(AppEffect::SaveSession);
+                }
             }
             EngineEvent::EditableFocusChanged {
                 buffer_id,

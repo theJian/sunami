@@ -14,6 +14,8 @@ import {
 import { applyPartitionProxy } from "./proxy";
 import { cleanupShmPool, copyNativeImageToShm, copySharedTextureToShm } from "./shm";
 
+type RuntimeRequest = Extract<EngineRequest, { type: "create_runtime" }>;
+
 interface RuntimeSlot {
   bufferId: number;
   runtimeGen: number;
@@ -57,6 +59,7 @@ function currentDisplayScale(): number {
 }
 
 export class RuntimeManager {
+  private pendingPopups = new Map<number, { win: BrowserWindow; parent: RuntimeSlot; req: RuntimeRequest }>();
   private runtimes = new Map<number, RuntimeSlot>();
   private byWebContentsId = new Map<number, RuntimeSlot>();
   private blocker = new BlockerManager();
@@ -151,6 +154,23 @@ export class RuntimeManager {
           await this.createRuntime(req);
           this.replyOk(req.req_id, {});
         } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "adopt_popup": {
+        const popup = this.pendingPopups.get(req.popup_id);
+        this.pendingPopups.delete(req.popup_id);
+        try {
+          if (!popup || popup.win.isDestroyed()) throw new Error("Popup already closed");
+          if (req.buffer_id === null || !this.getSlot(popup.parent.bufferId, popup.parent.runtimeGen)) {
+            popup.win.destroy();
+          } else {
+            await this.createRuntime({ ...popup.req, buffer_id: req.buffer_id, runtime_gen: req.runtime_gen }, popup.win);
+          }
+          this.replyOk(req.req_id, {});
+        } catch (err) {
+          if (popup && !popup.win.isDestroyed()) popup.win.destroy();
           this.replyErr(req.req_id, err);
         }
         break;
@@ -539,7 +559,7 @@ export class RuntimeManager {
   }
 
   private async createRuntime(
-    req: Extract<EngineRequest, { type: "create_runtime" }>
+    req: RuntimeRequest, adopted?: BrowserWindow
   ): Promise<void> {
     const existing = this.runtimes.get(req.buffer_id);
     if (existing) {
@@ -669,7 +689,7 @@ export class RuntimeManager {
           deviceScaleFactor: dpr,
         };
 
-    const win = new BrowserWindow({
+    const windowOptions: Electron.BrowserWindowConstructorOptions = {
       frame: false,
       skipTaskbar: true,
       fullscreenable: false,
@@ -693,9 +713,9 @@ export class RuntimeManager {
         backgroundThrottling: false,
         offscreen,
       },
-    });
-
-    await win.loadURL("about:blank");
+    };
+    const win = adopted ?? new BrowserWindow(windowOptions);
+    if (!adopted) await win.loadURL("about:blank");
     const slot: RuntimeSlot = {
       bufferId: req.buffer_id,
       runtimeGen: req.runtime_gen,
@@ -723,17 +743,36 @@ export class RuntimeManager {
     this.blocker.setNoScript(win.webContents.id, req.no_script_enabled);
 
     win.webContents.setFrameRate(Math.max(1, Math.min(240, req.max_fps || 60)));
-    win.webContents.setWindowOpenHandler((details) => {
-      emitEvent({
-        type: "open_popup_requested",
-        parent_buffer_id: slot.bufferId,
-        runtime_gen: slot.runtimeGen,
-        url: details.url,
-        disposition: details.disposition,
-        partition: slot.partition,
+    win.webContents.setWindowOpenHandler((details) => ({
+      action: "allow",
+      overrideBrowserWindowOptions: windowOptions,
+      createWindow: (options) => {
+        const child = new BrowserWindow(options);
+        const contents = child.webContents;
+        const popupId = contents.id;
+        // Chromium can run the child's scripts before the daemon assigns a buffer.
+        contents.setWindowOpenHandler(() => ({ action: "deny" }));
+        this.blocker.setNoScript(popupId, req.no_script_enabled);
+        this.pendingPopups.set(popupId, { win: child, parent: slot, req });
+        child.once("closed", () => {
+          this.pendingPopups.delete(popupId);
+          this.blocker.clearWebContents(popupId);
+        });
+        emitEvent({ type: "open_popup_requested", popup_id: popupId, parent_buffer_id: slot.bufferId,
+          runtime_gen: slot.runtimeGen, url: details.url, disposition: details.disposition, partition: slot.partition });
+        return contents;
+      },
+    }));
+    if (adopted) {
+      const contentsId = win.webContents.id;
+      win.once("closed", () => {
+        if (this.runtimes.get(slot.bufferId) !== slot) return;
+        this.runtimes.delete(slot.bufferId);
+        this.byWebContentsId.delete(contentsId);
+        void this.cdp.detachBuffer(slot.bufferId).catch(() => {});
+        emitEvent({ type: "popup_closed", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen });
       });
-      return { action: "deny" };
-    });
+    }
 
     win.webContents.on(
       "paint",
@@ -908,7 +947,18 @@ export class RuntimeManager {
       await this.destroyRuntime(slot.bufferId, slot.runtimeGen);
       throw err;
     }
-    void win.loadURL(initialUrl).catch(() => {});
+    if (adopted) {
+      const contents = win.webContents;
+      emitEvent({ type: "navigation_committed", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen,
+        url: contents.getURL() || initialUrl, is_in_page: false });
+      emitEvent({ type: "title_updated", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen, title: contents.getTitle() });
+      const loading = contents.isLoadingMainFrame();
+      emitEvent({ type: "load_state_changed", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen,
+        loading, progress: loading ? 25 : 100, error: null });
+      contents.invalidate();
+    } else {
+      void win.loadURL(initialUrl).catch(() => {});
+    }
     this.focusSlot(slot);
   }
 
@@ -919,6 +969,9 @@ export class RuntimeManager {
     const slot = this.runtimes.get(bufferId);
     if (!slot || slot.runtimeGen !== runtimeGen) return;
 
+    for (const popup of this.pendingPopups.values()) {
+      if (popup.parent === slot && !popup.win.isDestroyed()) popup.win.destroy();
+    }
     this.runtimes.delete(bufferId);
     this.byWebContentsId.delete(slot.win.webContents.id);
     this.blocker.clearWebContents(slot.win.webContents.id);

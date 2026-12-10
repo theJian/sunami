@@ -393,6 +393,33 @@ mod tests {
         assert_eq!(dis_loc, vec!["blocker-mode"]);
     }
 
+    #[tokio::test]
+    async fn adopted_popup_close_removes_only_its_generation() {
+        use crate::{app::BrowserApp, engine::MockEngineAdapter, storage::SqliteStore};
+        use std::sync::Arc;
+        use sunami_proto::EngineEvent;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = StorageContext::Private { id: "signin".into() };
+        let mut app = BrowserApp::new(Arc::new(MockEngineAdapter::new()), dir.path().into(),
+            dir.path().into(), SqliteStore::open_in_memory().unwrap()).unwrap();
+        let (wid, _) = app.attach_window(80, 24, 8, 16, 1.0, vec![], ctx.clone(), None, true).await.unwrap();
+        let parent = app.windows[&wid].last_focused_web_buffer.unwrap();
+        app.handle_engine_event(EngineEvent::OpenPopupRequested { popup_id: Some(42),
+            parent_buffer_id: parent, runtime_gen: app.buffers[&parent].active_runtime.unwrap(),
+            url: "https://signin.test".into(), disposition: "foreground-tab".into(),
+            partition: ctx.partition_name() }).await.unwrap();
+        let child = app.windows[&wid].last_focused_web_buffer.unwrap();
+        assert_ne!(child, parent);
+        assert_eq!(app.buffers[&child].context, ctx);
+        for generation in [0, 1] {
+            app.handle_engine_event(EngineEvent::PopupClosed { buffer_id: child, runtime_gen: RuntimeGen(generation) })
+                .await.unwrap();
+            assert_eq!(app.buffers.contains_key(&child), generation == 0);
+        }
+        assert!(app.buffers.contains_key(&parent));
+    }
+
     #[test]
     fn legacy_permission_rows_gain_first_party_embedder() {
         use crate::storage::SqliteStore;

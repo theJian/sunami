@@ -46,6 +46,7 @@ pub enum EngineRequest {
         #[serde(default)]
         allow_partial: bool,
     },
+    AdoptPopup { req_id: u64, popup_id: u64, buffer_id: Option<BufferId>, runtime_gen: RuntimeGen },
     ReleasePartition { req_id: u64, partition: String },
     DestroyRuntime {
         req_id: u64,
@@ -301,7 +302,9 @@ pub enum EngineEvent {
         runtime_gen: RuntimeGen,
         title: String,
     },
+    PopupClosed { buffer_id: BufferId, runtime_gen: RuntimeGen },
     OpenPopupRequested {
+        popup_id: Option<u64>,
         parent_buffer_id: BufferId,
         runtime_gen: RuntimeGen,
         url: String,

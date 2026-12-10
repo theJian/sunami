@@ -33,6 +33,11 @@ function startTestHttpServer() {
       res.end("window.__AD_LOADED = true;");
       return;
     }
+    if (req.url?.startsWith("/sign-in?")) {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<script>opener.postMessage({id: location.search, cookie: document.cookie}, location.origin)</script>");
+      return;
+    }
     if (req.url === "/request-location") {
       res.writeHead(200, { "content-type": "text/html" });
       res.end("<script>navigator.geolocation.getCurrentPosition(() => {}, () => {})</script>");
@@ -433,6 +438,32 @@ async function main() {
       assert.equal(chooser.buffer_id, buffer_id);
       send({ type: "respond_file_chooser", req_id: chooser.req_id, files: [] });
     }
+    const popupSetup = await rpc({ type: "execute_script", buffer_id: 5, runtime_gen: 1, js:
+      "document.cookie='fixture=shared'; window.completions=[]; addEventListener('message', e => completions.push(e.data));" +
+      "window.childrenForTest = [window.open('/sign-in?first'), window.open('/sign-in?second')]; childrenForTest.every(Boolean)"
+    }, "open simultaneous sign-in windows");
+    assert.equal(popupSetup, true, "parent receives live window handles");
+
+    for (const [index, name] of ["first", "second"].entries()) {
+      const event = await waitFor(e => e.type === "open_popup_requested" && e.url.endsWith("?" + name), name);
+      const child = 20 + index;
+      await rpc({ type: "adopt_popup", popup_id: event.popup_id, buffer_id: child, runtime_gen: 1 }, "adopt child");
+      const check = await rpc({ type: "execute_script", buffer_id: child, runtime_gen: 1,
+        js: "[location.search,document.cookie,!!opener]" }, "inspect child");
+      assert.deepEqual(check, ["?" + name, "fixture=shared", true]);
+      await rpc({ type: "execute_script", buffer_id: child, runtime_gen: 1,
+        js: "setTimeout(() => window.close(), 10); true" }, "child closes itself");
+      await waitFor(e => e.type === "popup_closed" && e.buffer_id === child, "closed child");
+    }
+    const completions = await rpc({ type: "execute_script", buffer_id: 5, runtime_gen: 1,
+      js: "completions.map(e=>e.id).sort()" }, "check parent completions");
+    assert.deepEqual(completions, ["?first", "?second"]);
+    await rpc({ type: "execute_script", buffer_id: 5, runtime_gen: 1,
+      js: "window.open('/sign-in?early').close(); true" }, "early close");
+    const early = await waitFor(e => e.type === "open_popup_requested" && e.url.endsWith("?early"), "early popup");
+    await assert.rejects(() => rpc({ type: "adopt_popup", popup_id: early.popup_id, buffer_id: 22,
+      runtime_gen: 1 }, "adopt closed child"), /closed/);
+
     const embedded = await startTestHttpServer();
     try {
       const origin = `http://127.0.0.1:${embedded.port}`;
