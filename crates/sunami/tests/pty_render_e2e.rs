@@ -594,39 +594,42 @@ fn pty_live_electron_rendering_and_nyxt_ux_e2e() {
     let html_url = "data:text/html,<body style=\"margin:0;background:%23e6321e\"><a href=\"https://example.com\">Link</a></body>";
     let sunami_bin = PathBuf::from(env!("CARGO_BIN_EXE_sunami"));
 
-    let slave_in = unsafe { libc::dup(pty.slave) };
-    let slave_out = unsafe { libc::dup(pty.slave) };
-    let slave_err = unsafe { libc::dup(pty.slave) };
-    assert!(slave_in >= 0 && slave_out >= 0 && slave_err >= 0);
+    let spawn_client = |pty: &PtyPair, html_url: &str| {
+        let slave_in = unsafe { libc::dup(pty.slave) };
+        let slave_out = unsafe { libc::dup(pty.slave) };
+        let slave_err = unsafe { libc::dup(pty.slave) };
+        assert!(slave_in >= 0 && slave_out >= 0 && slave_err >= 0);
 
-    let slave_for_tty = pty.slave;
-    let mut client_cmd = Command::new(&sunami_bin);
-    client_cmd
-        .arg("--socket")
-        .arg(&sock_path)
-        .arg(html_url)
-        .env_remove("TERM_PROGRAM")
-        .env_remove("TERM_PROGRAM_VERSION")
-        .env_remove("TMUX")
-        .env_remove("SUNAMI_FRAMES")
-        .stdin(Stdio::from(unsafe { std::fs::File::from_raw_fd(slave_in) }))
-        .stdout(Stdio::from(unsafe { std::fs::File::from_raw_fd(slave_out) }))
-        .stderr(Stdio::from(unsafe { std::fs::File::from_raw_fd(slave_err) }));
-    unsafe {
-        client_cmd.pre_exec(move || {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::ioctl(slave_for_tty, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if slave_for_tty > 2 {
-                let _ = libc::close(slave_for_tty);
-            }
-            Ok(())
-        });
-    }
-    let mut client_guard = ChildGuard::new(client_cmd.spawn().expect("spawn sunami"));
+        let slave_for_tty = pty.slave;
+        let mut client_cmd = Command::new(&sunami_bin);
+        client_cmd
+            .arg("--socket")
+            .arg(&sock_path)
+            .arg(html_url)
+            .env_remove("TERM_PROGRAM")
+            .env_remove("TERM_PROGRAM_VERSION")
+            .env_remove("TMUX")
+            .env_remove("SUNAMI_FRAMES")
+            .stdin(Stdio::from(unsafe { std::fs::File::from_raw_fd(slave_in) }))
+            .stdout(Stdio::from(unsafe { std::fs::File::from_raw_fd(slave_out) }))
+            .stderr(Stdio::from(unsafe { std::fs::File::from_raw_fd(slave_err) }));
+        unsafe {
+            client_cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(slave_for_tty, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if slave_for_tty > 2 {
+                    let _ = libc::close(slave_for_tty);
+                }
+                Ok(())
+            });
+        }
+        ChildGuard::new(client_cmd.spawn().expect("spawn sunami"))
+    };
+    let mut client_guard = spawn_client(&pty, html_url);
 
     let transcript_len = || transcript.lock().unwrap().len();
     let transcript_since = |offset: usize| -> String {
@@ -720,6 +723,36 @@ fn pty_live_electron_rendering_and_nyxt_ux_e2e() {
         transcript_since(mark_back),
         std::fs::read_to_string(&log_path).unwrap_or_default()
     );
+
+    let second = PtyPair::open(80, 25, 800, 500);
+    let (_second_guard, second_output, second_frames) = spawn_fake_terminal(
+        second.master,
+        FakeTermProfile {
+            cell_reply: "\x1b[6;20;10t",
+            xtversion: "\x1bP>|ghostty 1.3.1\x1b\\",
+            allow_shm: true,
+            allow_file: true,
+            allow_inline: true,
+            kitty_keyboard: true,
+            mouse_pixels: true,
+            inject_on_graphics_ok: b"",
+        },
+    );
+
+    let mut second_client = spawn_client(&second, "data:text/html,second");
+    assert!(wait_for_cond(Duration::from_secs(8), || !second_frames.lock().unwrap().is_empty()));
+    write_all_raw(second.master, b"ZZ");
+    let mut child = second_client.take().unwrap();
+    let exited = wait_for_cond(Duration::from_secs(4), || child.try_wait().unwrap().is_some());
+    if !exited {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert!(exited, "ZZ must exit the invoking terminal");
+    assert!(child.wait().unwrap().success());
+    assert!(wait_for_cond(Duration::from_secs(2), || {
+        String::from_utf8_lossy(&second_output.lock().unwrap()).contains("\x1b[?1049l")
+    }));
 
     // 6. Press C-w v -> vertical split pane with divider '│' and second placement.
     let mark_split = transcript_len();

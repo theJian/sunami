@@ -269,8 +269,8 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                         dispatch_effects(
                             eff,
                             &mut app,
-                            &clients,
-                            &window_to_conn,
+                            &mut clients,
+                            &mut window_to_conn,
                             &shm_tracker,
                             &mut save_pending,
                             &msg_tx,
@@ -284,8 +284,8 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                                 if dispatch_effects(
                                     eff,
                                     &mut app,
-                                    &clients,
-                                    &window_to_conn,
+                                    &mut clients,
+                                    &mut window_to_conn,
                                     &shm_tracker,
                                     &mut save_pending,
                                     &msg_tx,
@@ -304,8 +304,8 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                                 if dispatch_effects(
                                     eff,
                                     &mut app,
-                                    &clients,
-                                    &window_to_conn,
+                                    &mut clients,
+                                    &mut window_to_conn,
                                     &shm_tracker,
                                     &mut save_pending,
                                     &msg_tx,
@@ -324,8 +324,8 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                         dispatch_effects(
                             eff,
                             &mut app,
-                            &clients,
-                            &window_to_conn,
+                            &mut clients,
+                            &mut window_to_conn,
                             &shm_tracker,
                             &mut save_pending,
                             &msg_tx,
@@ -357,8 +357,8 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                         dispatch_effects(
                             eff,
                             &mut app,
-                            &clients,
-                            &window_to_conn,
+                            &mut clients,
+                            &mut window_to_conn,
                             &shm_tracker,
                             &mut save_pending,
                             &msg_tx,
@@ -384,8 +384,8 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                             if dispatch_effects(
                                 eff,
                                 &mut app,
-                                &clients,
-                                &window_to_conn,
+                                &mut clients,
+                                &mut window_to_conn,
                                 &shm_tracker,
                                 &mut save_pending,
                                 &msg_tx,
@@ -441,8 +441,8 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     dispatch_effects(
                         eff,
                         &mut app,
-                        &clients,
-                        &window_to_conn,
+                        &mut clients,
+                        &mut window_to_conn,
                         &shm_tracker,
                         &mut save_pending,
                         &msg_tx,
@@ -455,8 +455,8 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                 dispatch_effects(
                     eff,
                     &mut app,
-                    &clients,
-                    &window_to_conn,
+                    &mut clients,
+                    &mut window_to_conn,
                     &shm_tracker,
                     &mut save_pending,
                     &msg_tx,
@@ -473,8 +473,8 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                             dispatch_effects(
                                 reload_eff,
                                 &mut app,
-                                &clients,
-                                &window_to_conn,
+                                &mut clients,
+                                &mut window_to_conn,
                                 &shm_tracker,
                                 &mut save_pending,
                                 &msg_tx,
@@ -568,8 +568,8 @@ fn spawn_client_connection(
 fn dispatch_effects<E: EngineAdapter>(
     effects: Vec<AppEffect>,
     app: &mut BrowserApp<E>,
-    clients: &HashMap<u64, ClientHandle>,
-    window_to_conn: &HashMap<WindowId, u64>,
+    clients: &mut HashMap<u64, ClientHandle>,
+    window_to_conn: &mut HashMap<WindowId, u64>,
     shm_tracker: &ShmTracker,
     save_pending: &mut bool,
     msg_tx: &mpsc::UnboundedSender<ServerMsg>,
@@ -634,6 +634,16 @@ fn dispatch_effects<E: EngineAdapter>(
             AppEffect::ReconnectSsh { .. } => {}
             AppEffect::SaveSession => {
                 schedule_debounced_save(save_pending, msg_tx);
+            }
+            AppEffect::ClientDetached(wid) => {
+                if let Some(conn) = window_to_conn.remove(&wid)
+                    && let Some(client) = clients.get_mut(&conn)
+                {
+                    client.window_id = None;
+                    let _ = client.tx.send(DaemonEvent::Shutdown {
+                        reason: "Terminal detached".to_string(),
+                    });
+                }
             }
             AppEffect::ShutdownDaemon => {
                 should_shutdown = true;

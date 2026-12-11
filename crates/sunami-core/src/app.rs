@@ -86,6 +86,7 @@ pub enum AppEffect {
         window_id: WindowId,
     },
     SaveSession,
+    ClientDetached(WindowId),
     ShutdownDaemon,
 }
 
@@ -1736,6 +1737,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             }
             "quit-client" => {
                 self.detach_window(window_id).await?;
+                effects.push(AppEffect::ClientDetached(window_id));
             }
             "quit" => {
                 effects.push(AppEffect::SaveSession);

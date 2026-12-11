@@ -11,7 +11,7 @@ Source spec: SPEC-v1-implementation-review.md
 - [x] T7 Register downloads once and wire their controls
 - [x] T8 Apply blocker mode per buffer
 - [x] T9 Protect active work from idle suspension
-- [ ] T10 Close only the terminal that invokes quit-client
+- [x] T10 Close only the terminal that invokes quit-client
 - [ ] T11 Reconnect a dropped SSH tunnel
 - [ ] T12 Restore pane layout and focus within context
 - [ ] T13 Bound worker retries and support manual recovery
