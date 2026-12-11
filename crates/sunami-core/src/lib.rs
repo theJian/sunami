@@ -778,14 +778,27 @@ mod tests {
         assert!(app.windows[&wid].prompt.is_some());
         app.handle_text_input(wid, "a".to_string()).await.unwrap();
         assert!(app.windows[&wid].prompt.is_none());
-        assert!(mock.calls().iter().any(|c| matches!(
-            c,
-            MockCall::ClickHint {
-                buffer_id,
-                hint_id: 77,
-                ..
-            } if *buffer_id == b2
-        )));
+        let calls = mock.calls();
+        let click_idx = calls.iter().position(|c| {
+            matches!(
+                c,
+                MockCall::ClickHint {
+                    buffer_id,
+                    hint_id: 77,
+                    ..
+                } if *buffer_id == b2
+            )
+        });
+        let clear_idx = calls.iter().position(|c| {
+            matches!(
+                c,
+                MockCall::ClearHints { buffer_id, .. } if *buffer_id == b2
+            )
+        });
+        assert!(
+            matches!((click_idx, clear_idx), (Some(c), Some(cl)) if c < cl),
+            "ClickHint must execute before ClearHints: {calls:?}"
+        );
 
         // Idle sleep protects dirty/audible tabs while sleeping clean background tabs.
         app.buffers.get_mut(&b1).unwrap().last_active_at = 1;

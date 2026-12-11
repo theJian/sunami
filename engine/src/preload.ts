@@ -241,7 +241,6 @@ ipcRenderer.on("sunami:clear-hints", () => {
 
 ipcRenderer.on("sunami:click-hint", (_ev, msg: { hintId: number; newTab: boolean }) => {
   const el = hintElements.get(msg.hintId);
-  clearHints();
   if (!el) return;
   const href = (el as HTMLAnchorElement).href;
   if (msg.newTab && href) {
@@ -250,6 +249,22 @@ ipcRenderer.on("sunami:click-hint", (_ev, msg: { hintId: number; newTab: boolean
   }
   el.focus({ preventScroll: true });
   el.click();
+});
+
+ipcRenderer.on("sunami:focus-hint-if-editable", (_ev, msg: { hintId: number }) => {
+  const el = hintElements.get(msg.hintId);
+  if (!el) return;
+  const check = isEditableNode(el);
+  if (check.editable) {
+    if (deepActiveElement(document) !== el) {
+      el.focus({ preventScroll: true });
+    }
+    lastEditableState = true;
+    ipcRenderer.send("sunami:editable-focus", {
+      isEditable: true,
+      tag: check.tag,
+    });
+  }
 });
 
 ipcRenderer.on("sunami:query-headings", (_ev, msg: { reqId: number }) => {

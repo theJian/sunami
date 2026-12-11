@@ -875,11 +875,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
     ) -> Result<Vec<AppEffect>> {
         let mut effects = vec![AppEffect::RenderWindow(window_id)];
 
-        if let PromptKind::FollowHint { buffer_id, .. } = &kind
-            && let Some(rg) = self.buffers.get(buffer_id).and_then(|b| b.active_runtime)
-        {
-            let _ = self.engine.clear_hints(*buffer_id, rg).await;
-        }
+        let clear_hint_buffer = if let PromptKind::FollowHint { buffer_id, .. } = &kind {
+            Some(*buffer_id)
+        } else {
+            None
+        };
 
         match action {
             PromptActionKind::NavigateCurrent => {
@@ -1129,6 +1129,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     }
                 }
             }
+        }
+        if let Some(buffer_id) = clear_hint_buffer
+            && let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
+        {
+            let _ = self.engine.clear_hints(buffer_id, rg).await;
         }
         Ok(effects)
     }

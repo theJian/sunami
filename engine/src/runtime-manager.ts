@@ -355,10 +355,8 @@ export class RuntimeManager {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
         if (slot) {
           const rect = slot.hintRects.get(req.hint_id);
-          slot.hintRects.clear();
           if (!req.new_tab && rect && rect.width > 0 && rect.height > 0) {
-            slot.win.webContents.send("sunami:clear-hints");
-            slot.win.webContents.focus();
+            this.focusSlot(slot);
             const x = Math.round(rect.x + rect.width / 2);
             const y = Math.round(rect.y + rect.height / 2);
             slot.win.webContents.sendInputEvent({
@@ -374,6 +372,9 @@ export class RuntimeManager {
               y,
               button: "left",
               clickCount: 1,
+            });
+            slot.win.webContents.send("sunami:focus-hint-if-editable", {
+              hintId: req.hint_id,
             });
           } else {
             slot.win.webContents.send("sunami:click-hint", {
