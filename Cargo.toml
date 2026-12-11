@@ -7,6 +7,7 @@ members = [
     "crates/sunami",
     "crates/sunami-iosurface-napi",
 ]
+exclude = ["e2e/harness"]
 
 [workspace.package]
 version = "0.1.0"

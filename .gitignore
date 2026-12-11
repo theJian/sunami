@@ -5,3 +5,7 @@ engine/dist/
 engine/native/*.node
 *.log
 .DS_Store
+e2e/.cache/
+e2e/artifacts/
+e2e/harness/target/
+e2e/node_modules/
