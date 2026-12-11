@@ -10,7 +10,7 @@ Source spec: SPEC-v1-implementation-review.md
 - [x] T6 Own and settle pending page prompts
 - [x] T7 Register downloads once and wire their controls
 - [x] T8 Apply blocker mode per buffer
-- [ ] T9 Protect active work from idle suspension
+- [x] T9 Protect active work from idle suspension
 - [ ] T10 Close only the terminal that invokes quit-client
 - [ ] T11 Reconnect a dropped SSH tunnel
 - [ ] T12 Restore pane layout and focus within context

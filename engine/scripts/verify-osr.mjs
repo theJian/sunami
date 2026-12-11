@@ -33,6 +33,11 @@ function startTestHttpServer() {
       res.end("window.__AD_LOADED = true;");
       return;
     }
+    if (req.url === "/fixture-upload") {
+      req.resume();
+      setTimeout(() => res.end("received"), 500);
+      return;
+    }
     if (req.url === "/fixture-download") {
       res.writeHead(200, { "content-type": "application/octet-stream", "content-length": 12,
         "content-disposition": 'attachment; filename="sunami-fixture.txt"' });
@@ -163,6 +168,7 @@ async function main() {
       path.join(engineDir, "dist/main.js"),
       `--remote-debugging-port=${debugPort}`,
       "--remote-debugging-address=127.0.0.1",
+      "--use-fake-device-for-media-stream",
     ],
     {
       cwd: engineDir,
@@ -525,6 +531,8 @@ async function main() {
     await rpc({ type: "execute_script", buffer_id: 6, runtime_gen: 1,
       js: "location.assign('/fixture-download'); true" }, "start download");
     const transfer = await waitFor(e => e.type === "download_started" && e.buffer_id === 6, "transfer started");
+    const readiness = () => rpc({ type: "query_sleep_readiness", buffer_id: 6, runtime_gen: 1 }, "sleep readiness");
+    assert.equal((await readiness()).safe_to_sleep, false, "running download keeps buffer awake");
     await rpc({ type: "control_download", action: { kind: "cancel", id: transfer.download_id } }, "cancel transfer");
     await waitFor(e => e.type === "download_progress" && e.download_id === transfer.download_id &&
       e.state === "cancelled", "cancelled row");
@@ -535,6 +543,34 @@ async function main() {
     await waitFor(e => e.type === "download_progress" && e.download_id === retry.download_id &&
       e.state === "completed", "retry complete");
     assert.equal(fs.readFileSync(retry.save_path, "utf8"), "hello world!");
+    assert.equal((await readiness()).safe_to_sleep, true);
+    await marker(6, "window.upload = fetch('/fixture-upload', {method:'POST', body:'fixture'}).then(r=>r.text()); true");
+    for (let i = 0; i < 50 && !seenRequests.includes("/fixture-upload"); i++) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.ok(seenRequests.includes("/fixture-upload"));
+    assert.equal((await readiness()).safe_to_sleep, false);
+    assert.equal(await marker(6, "upload"), "received");
+    assert.equal((await readiness()).safe_to_sleep, true);
+    await marker(6, "window.testCapture = navigator.mediaDevices.getUserMedia({audio:true}); true");
+    const captureRequest = await waitFor(e => e.type === "permission_requested" &&
+      e.buffer_id === 6 && e.permission === "media", "microphone permission");
+    assert.equal((await readiness()).safe_to_sleep, false, "pending microphone prompt");
+    send({ type: "respond_permission", req_id: captureRequest.req_id, allow: true, remember: false });
+    await marker(6, "location.hash='call'; true");
+    assert.equal((await readiness()).safe_to_sleep, false, "media grant survives fragment navigation");
+    const beforeNavigation = events.length;
+    await marker(6, "location.assign('/after-call'); true");
+    await waitFor(e => events.indexOf(e) >= beforeNavigation && e.type === "load_state_changed" &&
+      e.buffer_id === 6 && !e.loading, "new document after microphone grant");
+    assert.equal((await readiness()).safe_to_sleep, true, "new document can sleep");
+    await marker(6, "const field=document.body.appendChild(document.createElement('input')); field.value='draft'; field.dispatchEvent(new Event('input',{bubbles:true})); true");
+    assert.equal((await readiness()).dirty_form, true);
+    assert.equal((await readiness()).safe_to_sleep, false);
+    // Block this fixture's renderer long enough to miss the preload RPC deadline.
+    await marker(6, "setTimeout(() => { const end=performance.now()+4500; while(performance.now()<end) {} }, 0); true");
+    await new Promise(resolve => setTimeout(resolve, 50));
+    await assert.rejects(readiness, /preload RPC .* timed out/);
     console.log("[5/6] CDP JS confirm(), file chooser upload, and DevTools /json/list verified");
 
     // Gate 6: SSH SOCKS5 proxy with <-loopback> reaching 127.0.0.1:<httpPort>.

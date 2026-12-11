@@ -22,6 +22,7 @@ const DEFAULT_BLOCKED_DOMAINS = [
 export class BlockerManager {
   private blockedDomains = new Set<string>(DEFAULT_BLOCKED_DOMAINS);
   private customSubstrings: string[] = [];
+  private uploads = new Map<number, number>();
   private hookedSessions = new WeakSet<Session>();
   private enabledContents = new Set<number>();
   private noScriptWebContents = new Set<number>();
@@ -57,7 +58,17 @@ export class BlockerManager {
     }
   }
 
+  hasUpload(webContentsId: number): boolean {
+    for (const owner of this.uploads.values()) {
+      if (owner === webContentsId) return true;
+    }
+    return false;
+  }
+
   clearWebContents(webContentsId: number): void {
+    for (const [id, owner] of this.uploads) {
+      if (owner === webContentsId) this.uploads.delete(id);
+    }
     this.enabledContents.delete(webContentsId);
     this.noScriptWebContents.delete(webContentsId);
   }
@@ -81,8 +92,13 @@ export class BlockerManager {
         return;
       }
 
+      if (details.webContentsId !== undefined && details.uploadData?.length) {
+        this.uploads.set(details.id, details.webContentsId);
+      }
       callback({});
     });
+    sess.webRequest.onCompleted(details => { this.uploads.delete(details.id); });
+    sess.webRequest.onErrorOccurred(details => { this.uploads.delete(details.id); });
 
     sess.webRequest.onHeadersReceived((details, callback) => {
       if (

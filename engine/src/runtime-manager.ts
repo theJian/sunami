@@ -24,6 +24,8 @@ interface RuntimeSlot {
   win: BrowserWindow;
   permissionProfile: string | null;
   allowedPermissions: Set<string>;
+  mediaGranted: boolean;
+  pendingMedia: number;
   gpuOsr: boolean;
   painting: boolean;
   allowPartial: boolean;
@@ -37,6 +39,10 @@ interface RuntimeSlot {
   cssCounter: number;
   cssKeys: Map<string, string>;
   hintRects: Map<number, { x: number; y: number; width: number; height: number }>;
+}
+
+function isCapturePermission(permission: string): boolean {
+  return permission === "media" || permission === "display-capture";
 }
 
 function cssSize(widthPx: number, heightPx: number, dpr: number): { width: number; height: number } {
@@ -532,30 +538,18 @@ export class RuntimeManager {
       case "query_sleep_readiness": {
         try {
           const slot = this.getSlot(req.buffer_id, req.runtime_gen);
-          if (!slot) {
-            this.replyOk(req.req_id, {
-              safe_to_sleep: true,
-              audible: false,
-              media_capture: false,
-              dirty_form: false,
-            });
-            return;
-          }
-          const audible = slot.win.webContents.isCurrentlyAudible();
-          let dirtyForm = false;
-          try {
-            const p = (await this.invokePreload(slot, "sunami:query-dirty-form", {})) as {
-              dirtyForm?: boolean;
-            };
-            dirtyForm = Boolean(p?.dirtyForm);
-          } catch {
-            dirtyForm = false;
-          }
+          if (!slot) throw new Error("Runtime unavailable for sleep readiness");
+          const p = await this.invokePreload(slot, "sunami:query-dirty-form", {}) as { dirtyForm?: boolean };
+          if (typeof p?.dirtyForm !== "boolean") throw new Error("Form readiness unavailable");
+          const contents = slot.win.webContents;
+          const audible = contents.isCurrentlyAudible();
+          const transferActive = this.blocker.hasUpload(contents.id) ||
+            [...this.transfers.values()].some(transfer => transfer.bufferId === slot.bufferId);
           this.replyOk(req.req_id, {
-            safe_to_sleep: !audible && !dirtyForm,
+            safe_to_sleep: !audible && !p.dirtyForm && !transferActive && !slot.mediaGranted && slot.pendingMedia === 0,
             audible,
-            media_capture: false,
-            dirty_form: dirtyForm,
+            media_capture: slot.mediaGranted,
+            dirty_form: p.dirtyForm,
           });
         } catch (err) {
           this.replyErr(req.req_id, err);
@@ -679,7 +673,9 @@ export class RuntimeManager {
       try {
         const origin = new URL(details.securityOrigin ?? requestingOrigin).origin;
         const embedder = new URL(wc.getURL()).origin;
-        return slot.allowedPermissions.has(JSON.stringify([origin, embedder, permission]));
+        const allowed = slot.allowedPermissions.has(JSON.stringify([origin, embedder, permission]));
+        if (allowed && isCapturePermission(permission)) slot.mediaGranted = true;
+        return allowed;
       } catch {
         return false;
       }
@@ -703,6 +699,8 @@ export class RuntimeManager {
         callback(false);
         return;
       }
+      const media = isCapturePermission(permission);
+      if (media) slot.pendingMedia++;
       const cancel = () => {
         const answer = this.pendingPermissions.get(reqId);
         this.pendingPermissions.delete(reqId);
@@ -715,6 +713,10 @@ export class RuntimeManager {
         wc.off("did-navigate", cancel);
         wc.off("destroyed", cancel);
         wc.off("render-process-gone", cancel);
+        if (media) {
+          slot.pendingMedia--;
+          if (allow) slot.mediaGranted = true;
+        }
         if (remember && slot.permissionProfile !== null) {
           const key = JSON.stringify([origin, embedder, permission]);
           for (const page of this.runtimes.values()) {
@@ -789,6 +791,8 @@ export class RuntimeManager {
       win,
       permissionProfile: req.permission_profile ?? null,
       allowedPermissions: new Set((req.allowed_permissions ?? []).map(tuple => JSON.stringify(tuple))),
+      mediaGranted: false,
+      pendingMedia: 0,
       gpuOsr: req.gpu_osr,
       painting: true,
       allowPartial: Boolean(req.allow_partial),
@@ -923,6 +927,7 @@ export class RuntimeManager {
     };
 
     win.webContents.on("did-navigate", (_e, url) => {
+      slot.mediaGranted = false;
       this.cdp.forgetDocument(slot.bufferId);
       emitEvent({
         type: "navigation_committed",
