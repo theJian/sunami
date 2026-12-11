@@ -26,7 +26,7 @@ use crate::pane::{PaneTarget, PaneTree, ViewportOwnershipMap};
 use crate::prompt::{
     PromptActionEntry, PromptActionKind, PromptCandidate, PromptKind, PromptOutcome, PromptSession,
 };
-use crate::session::{SavedBuffer, SessionSnapshot, SessionStore};
+use crate::session::{SavedBuffer, SavedPane, SavedWindow, SessionSnapshot, SessionStore};
 use crate::storage::{DownloadRecord, SqliteStore};
 
 #[derive(Debug, Clone)]
@@ -113,6 +113,8 @@ pub struct BrowserApp<E: EngineAdapter> {
     pub downloads: Vec<DownloadRecord>,
     pub messages: Vec<String>,
     pub last_find: Option<(BufferId, String)>,
+    restored_windows: Vec<SavedWindow>,
+    restored_active: Option<BufferId>,
     next_buffer_id: u64,
     next_window_id: u64,
     next_pane_id: u64,
@@ -159,6 +161,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
             downloads,
             messages: Vec::new(),
             last_find: None,
+            restored_windows: vec![],
+            restored_active: None,
             next_buffer_id: 1,
             next_window_id: 1,
             next_pane_id: 1,
@@ -182,6 +186,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
         };
         let now = Utc::now().timestamp();
         let default_mode = self.default_input_mode();
+        self.restored_windows = snap.windows;
+        self.restored_active = snap.active_buffer_id;
         for saved in snap.buffers {
             if saved.context.is_ephemeral() {
                 continue;
@@ -253,6 +259,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
             let _ = self.sqlite.ensure_profile(profile, now);
         }
 
+        let restored = if initial_urls.is_empty() {
+            self.restored_windows.iter().position(|w| w.context == context).and_then(|i|
+                self.restored_windows.remove(i).layout.retained(&|id|
+                    self.buffers.get(&id).is_some_and(|b| b.context == context)))
+        } else { None };
         let mut target_buf_id = None;
         for raw_url in initial_urls {
             let url = self.config.resolve_url_or_search(&raw_url);
@@ -262,19 +273,22 @@ impl<E: EngineAdapter> BrowserApp<E> {
             }
         }
 
-        if target_buf_id.is_none() {
-            if let Some((&existing_id, _)) = self.buffers.iter().find(|(_, b)| b.context == context) {
-                target_buf_id = Some(existing_id);
-            } else {
-                let id = self.create_buffer_record(context.clone(), self.config.general.homepage.clone());
-                target_buf_id = Some(id);
-            }
-        }
-
-        let buf_id = target_buf_id.unwrap();
+        let mut pane_tree = if let Some(layout) = restored {
+            layout.into_tree(|| self.alloc_pane_id())
+        } else {
+            let id = target_buf_id.or_else(|| self.restored_active.filter(|id|
+                self.buffers.get(id).is_some_and(|b| b.context == context)))
+                .or_else(|| self.buffers.values().find(|b| b.context == context).map(|b| b.id))
+                .unwrap_or_else(|| self.create_buffer_record(context.clone(), self.config.general.homepage.clone()));
+            PaneTree::new(self.alloc_pane_id(), PaneTarget::WebBuffer(id))
+        };
         let win_id = self.alloc_window_id();
-        let pane_id = self.alloc_pane_id();
-        let mut pane_tree = PaneTree::new(pane_id, PaneTarget::WebBuffer(buf_id));
+        let PaneTarget::WebBuffer(buf_id) = pane_tree.focused_leaf().target else { unreachable!() };
+        let mut visible: Vec<_> = pane_tree.root.leaves().into_iter().filter_map(|leaf| match leaf.target {
+            PaneTarget::WebBuffer(id) => Some((leaf.id, id)),
+            _ => None,
+        }).collect();
+        visible.sort_by_key(|(pid, _)| *pid == pane_tree.focused_pane);
         pane_tree.compute_layout(cols, rows, cell_w, cell_h, 0);
 
         let win = WindowState {
@@ -298,9 +312,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
             supports_patches,
         };
         self.windows.insert(win_id, win);
-        self.viewport_owners.set_owner(buf_id, win_id, pane_id);
-
-        self.ensure_pane_buffer_awake(win_id, pane_id).await?;
+        for (pane_id, id) in visible {
+            self.viewport_owners.set_owner(id, win_id, pane_id);
+            self.ensure_pane_buffer_awake(win_id, pane_id).await?;
+        }
         let snap = self.snapshot_for_window(win_id).unwrap();
         Ok((win_id, snap))
     }
@@ -2823,11 +2838,16 @@ impl<E: EngineAdapter> BrowserApp<E> {
         SessionSnapshot {
             schema_version: crate::session::SESSION_SCHEMA_VERSION,
             buffers,
+            windows: self.windows.values().filter(|w| !w.default_context.is_ephemeral())
+                .filter_map(|w| Some(SavedWindow {
+                    context: w.default_context.clone(),
+                    layout: SavedPane::from_node(&w.pane_tree.root, w.pane_tree.focused_pane)?,
+                })).chain(self.restored_windows.iter().cloned()).collect(),
             active_buffer_id: self
                 .windows
                 .values()
                 .next()
-                .and_then(|w| w.last_focused_web_buffer),
+                .and_then(|w| w.last_focused_web_buffer).or(self.restored_active),
         }
     }
 

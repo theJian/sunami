@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sunami_proto::{BufferId, StorageContext};
+use sunami_proto::{BufferId, PaneId, SplitAxis, StorageContext};
 
+use crate::pane::{PaneNode, PaneState, PaneTarget, PaneTree};
 use crate::history::HistoryTree;
 
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
@@ -21,9 +22,72 @@ pub struct SavedBuffer {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedWindow {
+    pub context: StorageContext,
+    pub layout: SavedPane,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SavedPane {
+    Buffer { id: BufferId, focused: bool },
+    Split { axis: SplitAxis, ratio: f32, first: Box<Self>, second: Box<Self> },
+}
+
+impl SavedPane {
+    pub fn from_node(node: &PaneNode, focused: PaneId) -> Option<Self> {
+        match node {
+            PaneNode::Leaf(leaf) => match leaf.target {
+                PaneTarget::WebBuffer(id) => Some(Self::Buffer { id, focused: leaf.id == focused }),
+                _ => None,
+            },
+            PaneNode::Split { axis, ratio, first, second } => Self::join(*axis, *ratio,
+                Self::from_node(first, focused), Self::from_node(second, focused)),
+        }
+    }
+
+    fn join(axis: SplitAxis, ratio: f32, first: Option<Self>, second: Option<Self>) -> Option<Self> {
+        match (first, second) {
+            (Some(first), Some(second)) => Some(Self::Split {
+                axis, ratio, first: Box::new(first), second: Box::new(second),
+            }),
+            (only, None) | (None, only) => only,
+        }
+    }
+
+    pub fn retained(self, keep: &impl Fn(BufferId) -> bool) -> Option<Self> {
+        match self {
+            Self::Buffer { id, .. } => keep(id).then_some(self),
+            Self::Split { axis, ratio, first, second } =>
+                Self::join(axis, ratio, first.retained(keep), second.retained(keep)),
+        }
+    }
+
+    pub fn into_tree(self, mut alloc: impl FnMut() -> PaneId) -> PaneTree {
+        fn build(pane: SavedPane, alloc: &mut impl FnMut() -> PaneId, focus: &mut Option<PaneId>) -> PaneNode {
+            match pane {
+                SavedPane::Buffer { id, focused } => {
+                    let pane_id = alloc();
+                    if focused { *focus = Some(pane_id); }
+                    PaneNode::Leaf(PaneState::new(pane_id, PaneTarget::WebBuffer(id)))
+                }
+                SavedPane::Split { axis, ratio, first, second } => PaneNode::Split {
+                    axis, ratio, first: Box::new(build(*first, alloc, focus)),
+                    second: Box::new(build(*second, alloc, focus)),
+                },
+            }
+        }
+        let mut focus = None;
+        let root = build(self, &mut alloc, &mut focus);
+        PaneTree { focused_pane: focus.unwrap_or_else(|| root.first_leaf_id()), root }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     pub schema_version: u32,
     pub buffers: Vec<SavedBuffer>,
+    #[serde(default)]
+    pub windows: Vec<SavedWindow>,
     pub active_buffer_id: Option<BufferId>,
 }
 
@@ -33,6 +97,7 @@ impl Default for SessionSnapshot {
             schema_version: SESSION_SCHEMA_VERSION,
             buffers: Vec::new(),
             active_buffer_id: None,
+            windows: vec![],
         }
     }
 }
@@ -67,7 +132,13 @@ impl SessionStore {
                 .filter(|b| !b.context.is_ephemeral())
                 .cloned()
                 .collect(),
-            active_buffer_id: snapshot.active_buffer_id,
+            active_buffer_id: snapshot.active_buffer_id.filter(|id|
+                snapshot.buffers.iter().any(|b| b.id == *id && !b.context.is_ephemeral())),
+            windows: snapshot.windows.iter().filter(|w| !w.context.is_ephemeral()).filter_map(|w| {
+                let layout = w.layout.clone().retained(&|id|
+                    snapshot.buffers.iter().any(|b| b.id == id && b.context == w.context))?;
+                Some(SavedWindow { context: w.context.clone(), layout })
+            }).collect(),
         };
 
         let bytes = serde_json::to_vec_pretty(&sanitized)?;

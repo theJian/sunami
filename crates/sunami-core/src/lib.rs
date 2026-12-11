@@ -534,6 +534,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restores_split_focus_and_consumes_matching_windows_in_order() {
+        use std::sync::Arc;
+        use crate::{app::BrowserApp, engine::MockEngineAdapter, storage::SqliteStore};
+        let dir = tempfile::tempdir().unwrap();
+        let new_app = || BrowserApp::new(Arc::new(MockEngineAdapter::new()),
+            dir.path().into(), dir.path().into(), SqliteStore::open_in_memory().unwrap()).unwrap();
+        let ctx = StorageContext::Profile { name: "work".into() };
+        let mut app = new_app();
+        let (one, _) = app.attach_window(80, 24, 8, 16, 1.0,
+            vec!["https://a.test".into(), "https://b.test".into(), "https://hidden.test".into()],
+            ctx.clone(), None, true).await.unwrap();
+        let ids: Vec<_> = app.buffers.keys().copied().collect();
+        app.windows.get_mut(&one).unwrap().pane_tree.split(SplitAxis::Horizontal, PaneId(90),
+            PaneTarget::WebBuffer(ids[1]));
+        let (two, _) = app.attach_window(80, 24, 8, 16, 1.0, vec!["https://c.test".into()],
+            ctx.clone(), None, true).await.unwrap();
+        let second_target = app.windows[&two].pane_tree.focused_leaf().target.clone();
+        let private = StorageContext::Private { id: "excluded".into() };
+        let (private_window, _) = app.attach_window(80, 24, 8, 16, 1.0,
+            vec!["https://secret.test".into()], private, None, true).await.unwrap();
+        let private_id = app.windows[&private_window].last_focused_web_buffer.unwrap();
+        let tree = &mut app.windows.get_mut(&one).unwrap().pane_tree;
+        tree.split(SplitAxis::Vertical, PaneId(91), PaneTarget::WebBuffer(private_id));
+        tree.focused_pane = PaneId(90);
+        app.save_session_now().unwrap();
+        let path = dir.path().join("session.json");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("secret.test") && !saved.contains("excluded"));
+        std::fs::write(&path, "damaged").unwrap(); // Restore this layout from the backup.
+        drop(app);
+        let mut app = new_app();
+        let (one, snap) = app.attach_window(120, 30, 8, 16, 1.0, vec![], ctx.clone(), None, true).await.unwrap();
+        assert_eq!(snap.panes.len(), 2);
+        assert_eq!(app.windows[&one].pane_tree.focused_leaf().target, PaneTarget::WebBuffer(ids[1]));
+        assert!(app.buffers[&ids[2]].active_runtime.is_none());
+        let (two, _) = app.attach_window(80, 24, 8, 16, 1.0, vec![], ctx, None, true).await.unwrap();
+        assert_eq!(app.windows[&two].pane_tree.focused_leaf().target, second_target);
+        let mut old: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        old.as_object_mut().unwrap().remove("windows");
+        old["active_buffer_id"] = serde_json::json!(ids[1]);
+        std::fs::write(&path, old.to_string()).unwrap();
+        let mut legacy = new_app();
+        let (wid, _) = legacy.attach_window(80, 24, 8, 16, 1.0, vec![],
+            StorageContext::Profile { name: "work".into() }, None, true).await.unwrap();
+        assert_eq!(legacy.windows[&wid].last_focused_web_buffer, Some(ids[1]));
+
+    }
+
+    #[tokio::test]
     async fn automatic_buffer_selection_respects_each_window_context() {
         use std::sync::Arc;
         use crate::app::BrowserApp;
