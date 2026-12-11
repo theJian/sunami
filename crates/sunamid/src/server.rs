@@ -41,9 +41,7 @@ enum ServerMsg {
         conn_id: u64,
     },
     Supervisor(SupervisorEvent),
-    SshDisconnected {
-        partition: String,
-    },
+    ReconnectSsh(WindowId),
     IdleSweepTick,
     DebouncedSaveTick,
     ReapShmTick,
@@ -142,19 +140,6 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
         let _ = sig_tx.send(ServerMsg::SignalShutdown);
     });
 
-    let (ssh_disc_tx, mut ssh_disc_rx) = mpsc::unbounded_channel::<String>();
-    let ssh_fwd_tx = msg_tx.clone();
-    tokio::spawn(async move {
-        while let Some(partition) = ssh_disc_rx.recv().await {
-            if ssh_fwd_tx
-                .send(ServerMsg::SshDisconnected { partition })
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-
     let mut clients: HashMap<u64, ClientHandle> = HashMap::new();
     let mut window_to_conn: HashMap<WindowId, u64> = HashMap::new();
     let mut ssh_mgr = SshTunnelManager::default();
@@ -203,7 +188,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     if let Some(host) = ssh_host.as_deref() {
                         let part = context.partition_name();
                         match ssh_mgr
-                            .ensure_tunnel(host, &part, ssh_disc_tx.clone())
+                            .ensure_tunnel(host, &part)
                             .await
                         {
                             Ok(proxy_cfg) => {
@@ -483,18 +468,23 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     }
                 }
             }
-            ServerMsg::SshDisconnected { partition } => {
-                let mut affected = Vec::new();
-                for (&wid, win) in &mut app.windows {
-                    if win.default_context.partition_name() == partition {
-                        win.ssh_disconnected = true;
-                        win.echo_message = Some("SSH tunnel disconnected".to_string());
-                        affected.push(wid);
-                    }
-                }
-                for wid in affected {
+            ServerMsg::ReconnectSsh(wid) => {
+                let Some(window) = app.windows.get(&wid) else { continue };
+                let Some(host) = window.ssh_host.clone() else {
+                    app.windows.get_mut(&wid).unwrap().echo_message = Some("This window has no SSH tunnel".into());
                     push_render_snapshot(&mut app, wid, &clients, &window_to_conn);
-                }
+                    continue;
+                };
+                let part = window.default_context.partition_name();
+                let result = async {
+                    let proxy = ssh_mgr.ensure_tunnel(&host, &part).await?;
+                    engine.set_partition_proxy(&part, proxy).await
+                }.await;
+                let message = match &result {
+                    Ok(_) => "SSH tunnel reconnected".to_owned(),
+                    Err(err) => format!("SSH reconnect failed: {err}"),
+                };
+                update_ssh_status(&mut app, &clients, &window_to_conn, &part, result.is_err(), &message);
             }
             ServerMsg::IdleSweepTick => {
                 let _ = app.run_idle_sleep_sweep(Utc::now().timestamp()).await;
@@ -506,6 +496,9 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                 }
             }
             ServerMsg::ReapShmTick => {
+                for partition in ssh_mgr.reap_exited() {
+                    update_ssh_status(&mut app, &clients, &window_to_conn, &partition, true, "SSH tunnel disconnected");
+                }
                 let _ = shm_tracker.reap_expired(Duration::from_secs(4));
             }
             ServerMsg::SignalShutdown => break,
@@ -631,7 +624,9 @@ fn dispatch_effects<E: EngineAdapter>(
                     let _ = ch.tx.send(DaemonEvent::SetMouseCapture { enabled });
                 }
             }
-            AppEffect::ReconnectSsh { .. } => {}
+            AppEffect::ReconnectSsh { window_id } => {
+                let _ = msg_tx.send(ServerMsg::ReconnectSsh(window_id));
+            }
             AppEffect::SaveSession => {
                 schedule_debounced_save(save_pending, msg_tx);
             }
@@ -656,6 +651,27 @@ fn dispatch_effects<E: EngineAdapter>(
     }
 
     should_shutdown
+}
+
+fn update_ssh_status<E: EngineAdapter>(
+    app: &mut BrowserApp<E>,
+    clients: &HashMap<u64, ClientHandle>,
+    window_to_conn: &HashMap<WindowId, u64>,
+    partition: &str,
+    disconnected: bool,
+    message: &str,
+) {
+    let mut affected = Vec::new();
+    for (&wid, win) in &mut app.windows {
+        if win.default_context.partition_name() == partition {
+            win.ssh_disconnected = disconnected;
+            win.echo_message = Some(message.to_owned());
+            affected.push(wid);
+        }
+    }
+    for wid in affected {
+        push_render_snapshot(app, wid, clients, window_to_conn);
+    }
 }
 
 fn push_render_snapshot<E: EngineAdapter>(

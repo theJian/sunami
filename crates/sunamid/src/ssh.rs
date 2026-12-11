@@ -7,7 +7,6 @@ use anyhow::{Context, Result};
 use sunami_proto::{ProxyConfig, ProxyMode};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc;
 
 #[derive(Debug)]
 pub struct SshTunnelEntry {
@@ -41,7 +40,6 @@ impl SshTunnelManager {
         &mut self,
         host: &str,
         partition: &str,
-        disconnect_tx: mpsc::UnboundedSender<String>,
     ) -> Result<ProxyConfig> {
         if let Some(entry) = self.tunnels.get_mut(partition) {
             if entry.child.try_wait()?.is_none() {
@@ -62,11 +60,12 @@ impl SshTunnelManager {
                 "ServerAliveCountMax=3",
                 "-D",
                 &format!("127.0.0.1:{port}"),
+                "--",
                 host,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("failed to spawn ssh tunnel for {host}"))?;
@@ -86,21 +85,6 @@ impl SshTunnelManager {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        let pid = child.id();
-        let part_owned = partition.to_string();
-        if let Some(pid) = pid {
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    let alive = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
-                    if !alive {
-                        let _ = disconnect_tx.send(part_owned);
-                        break;
-                    }
-                }
-            });
-        }
-
         self.tunnels.insert(
             partition.to_string(),
             SshTunnelEntry {
@@ -111,6 +95,18 @@ impl SshTunnelManager {
             },
         );
         Ok(Self::proxy_config_for_port(port))
+    }
+
+    pub fn reap_exited(&mut self) -> Vec<String> {
+        let mut exited = Vec::new();
+        self.tunnels.retain(|partition, entry| {
+            if matches!(entry.child.try_wait(), Ok(None)) {
+                return true;
+            }
+            exited.push(partition.clone());
+            false
+        });
+        exited
     }
 
     pub async fn close_partition(&mut self, partition: &str) {

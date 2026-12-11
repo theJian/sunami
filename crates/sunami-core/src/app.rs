@@ -54,6 +54,7 @@ pub struct WindowState {
     pub focused: bool,
     pub default_context: StorageContext,
     pub ssh_disconnected: bool,
+    pub ssh_host: Option<String>,
     pub last_focused_web_buffer: Option<BufferId>,
     pub supports_patches: bool,
 }
@@ -243,7 +244,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         dpr: f64,
         initial_urls: Vec<String>,
         context: StorageContext,
-        _ssh_host: Option<String>,
+        ssh_host: Option<String>,
         supports_patches: bool,
     ) -> Result<(WindowId, WindowRenderSnapshot)> {
         let dpr = resolve_effective_dpr(dpr, self.engine_display_scale, cell_w, cell_h);
@@ -292,6 +293,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             focused: true,
             default_context: context,
             ssh_disconnected: false,
+            ssh_host,
             last_focused_web_buffer: Some(buf_id),
             supports_patches,
         };
