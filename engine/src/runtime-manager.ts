@@ -13,7 +13,7 @@ import {
   type Modifiers,
 } from "./protocol";
 import { applyPartitionProxy } from "./proxy";
-import { cleanupShmPool, copyNativeImageToShm, copySharedTextureToShm } from "./shm";
+import { cleanupShmPool, copyNativeImageToShm, copySharedTextureToShm, type ShmFrameOutput } from "./shm";
 
 type RuntimeRequest = Extract<EngineRequest, { type: "create_runtime" }>;
 
@@ -242,6 +242,22 @@ export class RuntimeManager {
       case "stop": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
         if (slot) slot.win.webContents.stop();
+        break;
+      }
+      case "request_full_frame": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot?.painting) {
+          slot.wholeSurfaceNext = true;
+          const contents = slot.win.webContents;
+          contents.invalidate();
+          // A static page may have no new compositor paint after invalidation.
+          const image = await contents.capturePage();
+          if (slot.wholeSurfaceNext && slot.painting && this.getSlot(req.buffer_id, req.runtime_gen) === slot) {
+            const frame = copyNativeImageToShm(image, { x: 0, y: 0, ...image.getSize() },
+              slot.dpr, false, true, slot.lastFullSize, 0);
+            if (frame) this.emitFrame(slot, frame);
+          }
+        }
         break;
       }
       case "resize_viewport": {
@@ -875,26 +891,7 @@ export class RuntimeManager {
               slot.patchesSinceFull
             );
           }
-          if (frame) {
-            slot.wholeSurfaceNext = false;
-            if (frame.dirtyRect) {
-              slot.patchesSinceFull += 1;
-            } else {
-              slot.lastFullSize = { width: frame.widthPx, height: frame.heightPx };
-              slot.patchesSinceFull = 0;
-            }
-            emitEvent({
-              type: "frame_ready",
-              buffer_id: slot.bufferId,
-              runtime_gen: slot.runtimeGen,
-              shm_name: frame.shmName,
-              byte_len: frame.byteLen,
-              width_px: frame.widthPx,
-              height_px: frame.heightPx,
-              seq: frame.seq,
-              dirty_rect: frame.dirtyRect,
-            });
-          }
+          if (frame) this.emitFrame(slot, frame);
         } catch (err) {
           process.stderr.write(`[sunami-engine] paint copy error: ${String(err)}\n`);
         } finally {
@@ -1060,6 +1057,27 @@ export class RuntimeManager {
       type: "runtime_destroyed",
       buffer_id: bufferId,
       runtime_gen: runtimeGen,
+    });
+  }
+
+  private emitFrame(slot: RuntimeSlot, frame: ShmFrameOutput): void {
+    slot.wholeSurfaceNext = false;
+    if (frame.dirtyRect) {
+      slot.patchesSinceFull += 1;
+    } else {
+      slot.lastFullSize = { width: frame.widthPx, height: frame.heightPx };
+      slot.patchesSinceFull = 0;
+    }
+    emitEvent({
+      type: "frame_ready",
+      buffer_id: slot.bufferId,
+      runtime_gen: slot.runtimeGen,
+      shm_name: frame.shmName,
+      byte_len: frame.byteLen,
+      width_px: frame.widthPx,
+      height_px: frame.heightPx,
+      seq: frame.seq,
+      dirty_rect: frame.dirtyRect,
     });
   }
 

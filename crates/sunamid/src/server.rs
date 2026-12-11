@@ -12,7 +12,7 @@ use sunami_core::app::{AppEffect, BrowserApp};
 use sunami_core::engine::EngineAdapter;
 use sunami_core::storage::SqliteStore;
 use sunami_proto::{
-    ClientRequest, DaemonEvent, PROTOCOL_VERSION, WindowId, read_frame, write_frame,
+    BufferId, ClientRequest, DaemonEvent, PROTOCOL_VERSION, RuntimeGen, WindowId, read_frame, write_frame,
 };
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
@@ -41,6 +41,7 @@ enum ServerMsg {
         conn_id: u64,
     },
     Supervisor(SupervisorEvent),
+    RefreshFrame { conn: u64, buffer: BufferId, generation: RuntimeGen },
     ResumeEngine,
     ReconnectSsh(WindowId),
     IdleSweepTick,
@@ -50,6 +51,7 @@ enum ServerMsg {
 }
 
 struct ClientHandle {
+    missing_frames: HashMap<BufferId, RuntimeGen>,
     window_id: Option<WindowId>,
     tx: mpsc::UnboundedSender<DaemonEvent>,
 }
@@ -156,6 +158,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                 clients.insert(
                     conn_id,
                     ClientHandle {
+                        missing_frames: HashMap::new(),
                         window_id: None,
                         tx,
                     },
@@ -416,10 +419,11 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     break;
                 }
                 ClientRequest::AckFrame { shm_name, .. } => {
-                    shm_tracker.ack(&shm_name);
+                    shm_tracker.ack(&shm_name, conn_id);
                 }
             },
             ServerMsg::ClientDisconnected { conn_id } => {
+                shm_tracker.disconnect(conn_id);
                 if let Some(ch) = clients.remove(&conn_id)
                     && let Some(wid) = ch.window_id
                 {
@@ -492,6 +496,13 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     }
                 }
             }
+            ServerMsg::RefreshFrame { conn, buffer, generation } => {
+                if clients.get(&conn).is_some_and(|ch| ch.missing_frames.get(&buffer) == Some(&generation))
+                    && app.buffers.get(&buffer).is_some_and(|b| b.active_runtime == Some(generation))
+                {
+                    let _ = engine.request_full_frame(buffer, generation).await;
+                }
+            }
             ServerMsg::ResumeEngine => {
                 if recovery_paused && let Some(el) = &restart_electron {
                     recovery_paused = false;
@@ -553,6 +564,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
             reason: "sunamid shutting down".to_string(),
         });
     }
+    shm_tracker.reap_expired(Duration::ZERO);
     if paths.socket_path.exists() {
         let _ = fs::remove_file(&paths.socket_path);
     }
@@ -621,7 +633,6 @@ fn dispatch_effects<E: EngineAdapter>(
 ) -> bool {
     let mut should_shutdown = false;
     let mut rendered_windows = Vec::new();
-    let mut frame_primary_used = false;
 
     for eff in effects {
         match eff {
@@ -631,34 +642,49 @@ fn dispatch_effects<E: EngineAdapter>(
                 }
             }
             AppEffect::BroadcastFrame {
-                window_id,
-                buffer_id,
-                runtime_gen,
-                shm_name,
-                byte_len,
-                width_px,
-                height_px,
-                seq,
-                dirty_rect,
+                windows, buffer_id, runtime_gen, shm_name, byte_len, width_px, height_px, seq, dirty_rect,
             } => {
-                if let Some(ch) = window_to_conn.get(&window_id).and_then(|c| clients.get(c)) {
-                    let target_shm = if !frame_primary_used {
-                        frame_primary_used = true;
-                        Some(shm_name)
+                let mut deliveries = Vec::with_capacity(windows.len());
+                for wid in windows {
+                    let Some(&conn) = window_to_conn.get(&wid) else { continue };
+                    let Some(client) = clients.get_mut(&conn) else { continue };
+                    let waiting = client.missing_frames.get(&buffer_id) == Some(&runtime_gen);
+                    if waiting && dirty_rect.is_some() { continue; }
+                    let name = if deliveries.is_empty() {
+                        shm_name.clone()
+                    } else if let Some(copy) = shm_tracker.duplicate_shm(&shm_name, byte_len) {
+                        copy
                     } else {
-                        shm_tracker.duplicate_shm(&shm_name, byte_len)
+                        client.missing_frames.insert(buffer_id, runtime_gen);
+                        let refresh = ServerMsg::RefreshFrame { conn, buffer: buffer_id, generation: runtime_gen };
+                        if waiting {
+                            let tx = msg_tx.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                let _ = tx.send(refresh);
+                            });
+                        } else {
+                            let _ = msg_tx.send(refresh);
+                        }
+                        continue;
                     };
-                    if let Some(final_shm) = target_shm {
-                        let _ = ch.tx.send(DaemonEvent::FrameReady {
-                            buffer_id,
-                            runtime_gen,
-                            shm_name: final_shm,
-                            byte_len,
-                            width_px,
-                            height_px,
-                            seq,
-                            dirty_rect,
-                        });
+                    deliveries.push((conn, name));
+                }
+                if deliveries.is_empty() {
+                    shm_tracker.discard(&shm_name);
+                }
+                // Consumers can unlink as soon as they receive an event.
+                for (conn, name) in deliveries {
+                    let client = clients.get_mut(&conn).unwrap();
+                    shm_tracker.assign(&name, conn);
+                    if let Err(err) = client.tx.send(DaemonEvent::FrameReady {
+                        buffer_id, runtime_gen, shm_name: name, byte_len, width_px, height_px, seq, dirty_rect,
+                    }) {
+                        if let DaemonEvent::FrameReady { shm_name, .. } = err.0 {
+                            shm_tracker.discard(&shm_name);
+                        }
+                    } else if dirty_rect.is_none() {
+                        client.missing_frames.remove(&buffer_id);
                     }
                 }
             }
@@ -774,4 +800,90 @@ fn acquire_daemon_lock(lock_path: &Path) -> Result<File> {
         );
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunami_core::engine::MockEngineAdapter;
+    use sunami_proto::{BufferId, RuntimeGen};
+
+    #[test]
+    fn failed_frame_copy_schedules_full_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = BrowserApp::new(Arc::new(MockEngineAdapter::new()),
+            dir.path().into(), dir.path().into(), SqliteStore::open_in_memory().unwrap()).unwrap();
+        let mut clients = HashMap::new();
+        let mut windows = HashMap::new();
+        let mut receivers = Vec::new();
+        for id in 1..=2 {
+            let wid = WindowId(id);
+            let (tx, rx) = mpsc::unbounded_channel();
+            receivers.push(rx);
+            clients.insert(id, ClientHandle { window_id: Some(wid), tx, missing_frames: HashMap::new() });
+            windows.insert(wid, id);
+        }
+        let tracker = ShmTracker::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut send = |name: &str, seq, dirty_rect| {
+            tracker.track(name);
+            let effect = AppEffect::BroadcastFrame {
+                windows: vec![WindowId(1), WindowId(2)], buffer_id: BufferId(1),
+                runtime_gen: RuntimeGen(1), shm_name: name.into(), byte_len: 4,
+                width_px: 1, height_px: 1, seq, dirty_rect,
+            };
+            dispatch_effects(vec![effect], &mut app, &mut clients, &mut windows,
+                &tracker, &mut false, &tx);
+        };
+        let missing = format!("/sn_missing_{}", std::process::id());
+        send(&missing, 1, None);
+        assert!(matches!(rx.try_recv(), Ok(ServerMsg::RefreshFrame { conn: 2, .. })));
+        assert!(receivers[0].try_recv().is_ok());
+        assert!(receivers[1].try_recv().is_err());
+        let patch = Some(sunami_proto::PixelRect { x: 0, y: 0, width: 1, height: 1 });
+        send(&missing, 2, patch);
+        assert!(receivers[0].try_recv().is_ok());
+        assert!(receivers[1].try_recv().is_err(), "patch before recovery");
+
+        for (seq, dirty) in [(3, None), (4, patch)] {
+            let original = format!("/sn_test_{}_{}", std::process::id(), seq);
+            let pixel = seq as u32;
+            let name = std::ffi::CString::new(original.as_str()).unwrap();
+            unsafe {
+                let fd = libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600u32);
+                assert!(fd >= 0);
+                assert_eq!(libc::ftruncate(fd, 4), 0);
+                let ptr = libc::mmap(std::ptr::null_mut(), 4, libc::PROT_WRITE, libc::MAP_SHARED, fd, 0);
+                assert_ne!(ptr, libc::MAP_FAILED);
+                ptr.cast::<u32>().write(pixel);
+                libc::munmap(ptr, 4);
+                libc::close(fd);
+            }
+            send(&original, seq, dirty);
+            for (i, receiver) in receivers.iter_mut().enumerate() {
+                let DaemonEvent::FrameReady { shm_name, seq: received, dirty_rect, .. } =
+                    receiver.try_recv().unwrap() else { panic!("expected frame") };
+                assert_eq!((received, dirty_rect), (seq, dirty));
+                assert_eq!(original == shm_name, i == 0);
+                let cname = std::ffi::CString::new(shm_name.as_str()).unwrap();
+                unsafe {
+                    if seq == 4 && i == 1 {
+                        tracker.ack(&shm_name, 1); // Another viewer cannot release ownership.
+                        tracker.disconnect(2);
+                        assert!(libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) < 0);
+                        continue;
+                    }
+                    let fd = libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0);
+                    assert!(fd >= 0);
+                    assert_eq!(libc::shm_unlink(cname.as_ptr()), 0);
+                    let ptr = libc::mmap(std::ptr::null_mut(), 4, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
+                    assert_ne!(ptr, libc::MAP_FAILED);
+                    assert_eq!(ptr.cast::<u32>().read(), pixel);
+                    libc::munmap(ptr, 4);
+                    libc::close(fd);
+                }
+                tracker.ack(&shm_name, i as u64 + 1);
+            }
+        }
+    }
 }

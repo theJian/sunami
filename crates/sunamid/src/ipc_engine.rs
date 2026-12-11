@@ -27,7 +27,7 @@ pub enum SupervisorEvent {
 /// Tracks active `t=s` POSIX SHM frames so unacknowledged orphans are unlinked cleanly.
 #[derive(Debug, Default)]
 pub struct ShmTracker {
-    entries: Mutex<HashMap<String, Instant>>,
+    entries: Mutex<HashMap<String, (Instant, Option<u64>)>>,
     dup_seq: AtomicU64,
 }
 
@@ -36,11 +36,33 @@ impl ShmTracker {
         self.entries
             .lock()
             .unwrap()
-            .insert(shm_name.to_string(), Instant::now());
+            .insert(shm_name.to_string(), (Instant::now(), None));
     }
 
-    pub fn ack(&self, shm_name: &str) {
-        self.entries.lock().unwrap().remove(shm_name);
+    pub fn assign(&self, name: &str, conn: u64) {
+        if let Some(entry) = self.entries.lock().unwrap().get_mut(name) {
+            entry.1 = Some(conn);
+        }
+    }
+
+    pub fn ack(&self, name: &str, conn: u64) {
+        let mut entries = self.entries.lock().unwrap();
+        if entries.get(name).is_some_and(|entry| entry.1 == Some(conn)) {
+            entries.remove(name);
+        }
+    }
+
+    pub fn discard(&self, name: &str) {
+        self.entries.lock().unwrap().remove(name);
+        unlink_posix_shm(name);
+    }
+
+    pub fn disconnect(&self, conn: u64) {
+        self.entries.lock().unwrap().retain(|name, (_, owner)| {
+            if *owner != Some(conn) { return true; }
+            unlink_posix_shm(name);
+            false
+        });
     }
 
     pub fn reap_expired(&self, ttl: Duration) -> usize {
@@ -49,7 +71,7 @@ impl ShmTracker {
             let mut map = self.entries.lock().unwrap();
             let keys: Vec<String> = map
                 .iter()
-                .filter(|(_, ts)| now.duration_since(**ts) >= ttl)
+                .filter(|(_, (ts, _))| now.saturating_duration_since(*ts) >= ttl)
                 .map(|(k, _)| k.clone())
                 .collect();
             for k in &keys {
@@ -72,6 +94,13 @@ impl ShmTracker {
         let c_src = CString::new(src_shm).ok()?;
         let src_fd = unsafe { libc::shm_open(c_src.as_ptr(), libc::O_RDONLY, 0) };
         if src_fd < 0 {
+            return None;
+        }
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(src_fd, &mut stat) } != 0
+            || usize::try_from(stat.st_size).map_or(true, |len| byte_len > len)
+        {
+            unsafe { libc::close(src_fd); }
             return None;
         }
         let src_ptr = unsafe {
@@ -516,6 +545,10 @@ impl EngineAdapter for ElectronEngineAdapter {
             runtime_gen,
         })
         .await
+    }
+
+    async fn request_full_frame(&self, buffer_id: BufferId, runtime_gen: RuntimeGen) -> Result<()> {
+        self.send_only(&EngineRequest::RequestFullFrame { buffer_id, runtime_gen }).await
     }
 
     async fn resize_viewport(

@@ -56,6 +56,7 @@ pub trait EngineAdapter: Send + Sync {
         ignore_cache: bool,
     ) -> Result<()>;
     async fn stop(&self, id: BufferId, runtime_gen: RuntimeGen) -> Result<()>;
+    async fn request_full_frame(&self, buffer_id: BufferId, runtime_gen: RuntimeGen) -> Result<()>;
     async fn resize_viewport(
         &self,
         id: BufferId,
@@ -176,6 +177,7 @@ pub enum MockCall {
         runtime_gen: RuntimeGen,
         ignore_cache: bool,
     },
+    RequestFullFrame { buffer_id: BufferId, runtime_gen: RuntimeGen },
     ResizeViewport {
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
@@ -358,6 +360,11 @@ impl EngineAdapter for MockEngineAdapter {
     }
 
     async fn stop(&self, _id: BufferId, _runtime_gen: RuntimeGen) -> Result<()> {
+        Ok(())
+    }
+
+    async fn request_full_frame(&self, buffer_id: BufferId, runtime_gen: RuntimeGen) -> Result<()> {
+        self.state.lock().unwrap().calls.push(MockCall::RequestFullFrame { buffer_id, runtime_gen });
         Ok(())
     }
 

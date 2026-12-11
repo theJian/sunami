@@ -111,7 +111,8 @@ impl TuiRenderer {
                 seq,
             },
         ) {
-            let was_uploaded = self.uploaded_seq.get(&buffer_id).copied() == Some(old.seq);
+            // A restarted worker can reuse sequence numbers for new full frames.
+            let was_uploaded = self.uploaded_seq.remove(&buffer_id) == Some(old.seq);
             if !was_uploaded {
                 unlink_shm_best_effort(&old.shm_name);
                 self.acked_frames.push((buffer_id, old.seq, old.shm_name));

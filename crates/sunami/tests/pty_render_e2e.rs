@@ -1,5 +1,5 @@
 use std::ffi::CString;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -602,10 +602,10 @@ fn pty_live_electron_rendering_and_nyxt_ux_e2e() {
 
         let slave_for_tty = pty.slave;
         let mut client_cmd = Command::new(&sunami_bin);
+        if !html_url.is_empty() { client_cmd.arg(html_url); }
         client_cmd
             .arg("--socket")
             .arg(&sock_path)
-            .arg(html_url)
             .env_remove("TERM_PROGRAM")
             .env_remove("TERM_PROGRAM_VERSION")
             .env_remove("TMUX")
@@ -739,8 +739,28 @@ fn pty_live_electron_rendering_and_nyxt_ux_e2e() {
         },
     );
 
-    let mut second_client = spawn_client(&second, "data:text/html,second");
-    assert!(wait_for_cond(Duration::from_secs(8), || !second_frames.lock().unwrap().is_empty()));
+    let mut second_client = spawn_client(&second, "");
+    assert!(wait_for_cond(Duration::from_secs(8), || !second_frames.lock().unwrap().is_empty()),
+        "a second terminal must receive a full frame of the existing page");
+    let mut status_socket = UnixStream::connect(&sock_path).unwrap();
+    writeln!(status_socket, "{}", serde_json::json!({"type":"daemon_status"})).unwrap();
+    let mut line = String::new();
+    BufReader::new(status_socket).read_line(&mut line).unwrap();
+    let status: serde_json::Value = serde_json::from_str(&line).unwrap();
+    let worker = status["engine_pid"].as_u64().unwrap() as i32;
+    assert!(worker > 1);
+    let before = transcript_len();
+    let first_count = frames.lock().unwrap().len();
+    let second_count = second_frames.lock().unwrap().len();
+    assert_eq!(unsafe { libc::kill(worker, libc::SIGTERM) }, 0);
+    assert!(wait_for_cond(Duration::from_secs(8), || transcript_since(before).contains("Engine restored")));
+    let same_pixels = || {
+        let first = frames.lock().unwrap();
+        let other = second_frames.lock().unwrap();
+        first[first_count..].iter().any(|a| a.img_w == 800 && a.img_h == 480 &&
+            other[second_count..].iter().any(|b| a.img_w == b.img_w && a.img_h == b.img_h && a.rgba == b.rgba))
+    };
+    assert!(wait_for_cond(Duration::from_secs(8), same_pixels), "viewers must receive identical pixels");
     write_all_raw(second.master, b"ZZ");
     let mut child = second_client.take().unwrap();
     let exited = wait_for_cond(Duration::from_secs(4), || child.try_wait().unwrap().is_some());

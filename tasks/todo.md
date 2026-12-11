@@ -15,4 +15,4 @@ Source spec: SPEC-v1-implementation-review.md
 - [x] T11 Reconnect a dropped SSH tunnel
 - [x] T12 Restore pane layout and focus within context
 - [x] T13 Bound worker retries and support manual recovery
-- [ ] T14 Deliver frames independently to every viewer
+- [x] T14 Deliver frames independently to every viewer

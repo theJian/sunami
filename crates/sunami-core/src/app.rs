@@ -64,7 +64,7 @@ pub struct WindowState {
 pub enum AppEffect {
     RenderWindow(WindowId),
     BroadcastFrame {
-        window_id: WindowId,
+        windows: Vec<WindowId>,
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
         shm_name: String,
@@ -318,8 +318,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
         };
         self.windows.insert(win_id, win);
         for (pane_id, id) in visible {
+            let existing = self.buffers.get(&id).and_then(|buf| buf.active_runtime);
             self.viewport_owners.set_owner(id, win_id, pane_id);
             self.ensure_pane_buffer_awake(win_id, pane_id).await?;
+            if let Some(generation) = existing {
+                self.engine.request_full_frame(id, generation).await?;
+            }
         }
         let snap = self.snapshot_for_window(win_id).unwrap();
         Ok((win_id, snap))
@@ -518,17 +522,16 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     fn allow_partial_for_buffer(&self, buffer_id: BufferId) -> bool {
-        let mut visible_pane_count = 0usize;
-        let mut all_support_patches = true;
+        let mut visible = false;
         for win in self.windows.values() {
-            for leaf in win.pane_tree.root.leaves() {
-                if leaf.target == PaneTarget::WebBuffer(buffer_id) {
-                    visible_pane_count += 1;
-                    all_support_patches &= win.supports_patches;
-                }
+            let mut panes = win.pane_tree.root.leaves().into_iter()
+                .filter(|leaf| leaf.target == PaneTarget::WebBuffer(buffer_id));
+            if panes.next().is_some() {
+                if !win.supports_patches || panes.next().is_some() { return false; }
+                visible = true;
             }
         }
-        visible_pane_count == 1 && all_support_patches
+        visible
     }
 
     async fn reconcile_visibility_and_painting(&mut self) -> Result<()> {
@@ -538,16 +541,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
             .filter_map(|(&id, b)| {
                 b.active_runtime.map(|rg| {
                     let mut visible_count = 0usize;
-                    let mut all_support = true;
                     for win in self.windows.values() {
                         for leaf in win.pane_tree.root.leaves() {
                             if leaf.target == PaneTarget::WebBuffer(id) {
                                 visible_count += 1;
-                                all_support &= win.supports_patches;
                             }
                         }
                     }
-                    (id, rg, visible_count > 0, visible_count == 1 && all_support)
+                    (id, rg, visible_count > 0, self.allow_partial_for_buffer(id))
                 })
             })
             .collect();
@@ -2146,27 +2147,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         seq,
                     });
                 }
-                for (&wid, win) in &self.windows {
-                    if win
-                        .pane_tree
-                        .root
-                        .leaves()
-                        .iter()
-                        .any(|l| l.target == PaneTarget::WebBuffer(buffer_id))
-                    {
-                        effects.push(AppEffect::BroadcastFrame {
-                            window_id: wid,
-                            buffer_id,
-                            runtime_gen,
-                            shm_name: shm_name.clone(),
-                            byte_len,
-                            width_px,
-                            height_px,
-                            seq,
-                            dirty_rect,
-                        });
-                    }
-                }
+                let windows = self.windows.iter().filter_map(|(&wid, win)|
+                    win.pane_tree.root.leaves().iter().any(|leaf|
+                        leaf.target == PaneTarget::WebBuffer(buffer_id)).then_some(wid)).collect();
+                effects.push(AppEffect::BroadcastFrame { windows, buffer_id, runtime_gen,
+                    shm_name, byte_len, width_px, height_px, seq, dirty_rect });
+
             }
             EngineEvent::NavigationCommitted {
                 buffer_id,
