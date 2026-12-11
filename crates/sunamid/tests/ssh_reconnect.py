@@ -100,6 +100,16 @@ def test_reconnect(directory):
             send("run_command", command="reload-no-cache", args=[], buffer_id=None)
             wait_until(lambda: served.read_text() != str(old_pid))
             assert served.read_text() == (directory / "pid").read_text()
+            # A fresh worker has no proxy configuration of its own.
+            served.unlink()
+            send("daemon_status")
+            while True:
+                event = json.loads(stream.readline())
+                if event["type"] == "daemon_status_result":
+                    break
+            os.kill(event["engine_pid"], signal.SIGTERM)
+            wait_until(served.exists)
+            assert served.read_text() == (directory / "pid").read_text()
             send("daemon_stop")
             assert proc.wait(timeout=6) == 0
     finally:

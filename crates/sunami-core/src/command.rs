@@ -94,6 +94,7 @@ impl CommandRegistry {
             CommandSpec { name: "toggle-dark-mode", doc: "Toggle dark-mode on current buffer.", scope: CommandScope::WebBuffer, args_hint: "" },
             CommandSpec { name: "toggle-no-script-mode", doc: "Toggle no-script-mode on current buffer.", scope: CommandScope::WebBuffer, args_hint: "" },
             CommandSpec { name: "toggle-reader-mode", doc: "Toggle reader-mode article view on current buffer.", scope: CommandScope::WebBuffer, args_hint: "" },
+            CommandSpec { name: "reload-engine", doc: "Resume paused browser engine recovery.", scope: CommandScope::Global, args_hint: "" },
             CommandSpec { name: "reload-config", doc: "Reload config.toml, keymaps, UserScripts, and UserStyles.", scope: CommandScope::Global, args_hint: "" },
             CommandSpec { name: "update-blocklists", doc: "Update content blocker filter lists.", scope: CommandScope::Global, args_hint: "" },
             CommandSpec { name: "reconnect-ssh", doc: "Reconnect dropped SSH SOCKS5 tunnel.", scope: CommandScope::Global, args_hint: "" },

@@ -41,6 +41,7 @@ enum ServerMsg {
         conn_id: u64,
     },
     Supervisor(SupervisorEvent),
+    ResumeEngine,
     ReconnectSsh(WindowId),
     IdleSweepTick,
     DebouncedSaveTick,
@@ -145,6 +146,9 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
     let mut ssh_mgr = SshTunnelManager::default();
     let mut save_pending = false;
     let mut worker_restart_attempts = 0u32;
+    let mut ready_since = None::<tokio::time::Instant>;
+    let mut recovery_paused = false;
+    let mut restart_task = None::<tokio::task::JoinHandle<()>>;
 
     while let Some(msg) = msg_rx.recv().await {
         match msg {
@@ -198,6 +202,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                                     send_client_error(&clients, conn_id, format!("{err}"));
                                     continue;
                                 }
+                                app.unrouted_partitions.remove(&part);
                             }
                             Err(err) => {
                                 send_client_error(&clients, conn_id, format!("{err}"));
@@ -392,6 +397,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                             pid: std::process::id(),
                             engine_pid: engine.worker_pid(),
                             engine_alive: engine.is_alive(),
+                            recovery_paused,
                             buffers: app.buffers.len(),
                             live_runtimes,
                             windows: app.windows.len(),
@@ -422,6 +428,27 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                 }
             }
             ServerMsg::Supervisor(SupervisorEvent::Engine(evt)) => {
+                if matches!(&evt, sunami_proto::EngineEvent::EngineReady { .. }) {
+                    ready_since = Some(tokio::time::Instant::now());
+                    if app.engine_recovering && engine.is_alive() {
+                        for (part, proxy) in ssh_mgr.active_routes() {
+                            match engine.set_partition_proxy(part, proxy).await {
+                                Ok(()) => { app.unrouted_partitions.remove(part); }
+                                Err(err) => tracing::warn!("could not restore proxy for {part}: {err}"),
+                            }
+                        }
+                        app.engine_recovering = false;
+                        for win in app.windows.values_mut() {
+                            win.echo_message = Some("Engine restored".into());
+                        }
+                        if let Err(err) = app.reload_visible_suspended_buffers().await {
+                            tracing::warn!("could not restore visible buffers: {err}");
+                        }
+                        for wid in app.windows.keys().copied().collect::<Vec<_>>() {
+                            push_render_snapshot(&mut app, wid, &clients, &window_to_conn);
+                        }
+                    }
+                }
                 if let Ok(eff) = app.handle_engine_event(evt).await {
                     dispatch_effects(
                         eff,
@@ -446,26 +473,30 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     &mut save_pending,
                     &msg_tx,
                 );
-                if let Some(el) = &restart_electron
-                    && worker_restart_attempts < 3
-                {
-                    worker_restart_attempts += 1;
-                    let delay_ms = 200u64 * 3u64.pow(worker_restart_attempts - 1);
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    if el.start_worker().await.is_ok() {
-                        worker_restart_attempts = 0;
-                        if let Ok(reload_eff) = app.reload_visible_suspended_buffers().await {
-                            dispatch_effects(
-                                reload_eff,
-                                &mut app,
-                                &mut clients,
-                                &mut window_to_conn,
-                                &shm_tracker,
-                                &mut save_pending,
-                                &msg_tx,
-                            );
+                if ready_since.take().is_some_and(|t| t.elapsed() >= Duration::from_secs(30)) {
+                    worker_restart_attempts = 0;
+                }
+                if let Some(el) = &restart_electron {
+                    if worker_restart_attempts < 3 {
+                        let delay = Duration::from_millis(200 * 3u64.pow(worker_restart_attempts));
+                        worker_restart_attempts += 1;
+                        restart_task = Some(start_worker_after(delay, el.clone(), msg_tx.clone()));
+                    } else {
+                        recovery_paused = true;
+                        for win in app.windows.values_mut() {
+                            win.echo_message = Some("Engine recovery paused. Run reload-engine to retry.".into());
+                        }
+                        for wid in app.windows.keys().copied().collect::<Vec<_>>() {
+                            push_render_snapshot(&mut app, wid, &clients, &window_to_conn);
                         }
                     }
+                }
+            }
+            ServerMsg::ResumeEngine => {
+                if recovery_paused && let Some(el) = &restart_electron {
+                    recovery_paused = false;
+                    worker_restart_attempts = 0;
+                    restart_task = Some(start_worker_after(Duration::ZERO, el.clone(), msg_tx.clone()));
                 }
             }
             ServerMsg::ReconnectSsh(wid) => {
@@ -480,6 +511,9 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     let proxy = ssh_mgr.ensure_tunnel(&host, &part).await?;
                     engine.set_partition_proxy(&part, proxy).await
                 }.await;
+                if result.is_ok() && app.unrouted_partitions.remove(&part) {
+                    let _ = app.reload_visible_suspended_buffers().await;
+                }
                 let message = match &result {
                     Ok(_) => "SSH tunnel reconnected".to_owned(),
                     Err(err) => format!("SSH reconnect failed: {err}"),
@@ -506,6 +540,10 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
     }
 
     let _ = app.save_session_now();
+    if let Some(task) = restart_task {
+        task.abort();
+        let _ = task.await;
+    }
     ssh_mgr.shutdown_all().await;
     if let Some(el) = restart_electron {
         el.shutdown().await;
@@ -519,6 +557,20 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
         let _ = fs::remove_file(&paths.socket_path);
     }
     Ok(())
+}
+
+fn start_worker_after(
+    delay: Duration,
+    engine: Arc<ElectronEngineAdapter>,
+    tx: mpsc::UnboundedSender<ServerMsg>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if let Err(err) = engine.start_worker().await {
+            tracing::warn!("worker startup failed: {err}");
+            let _ = tx.send(ServerMsg::Supervisor(SupervisorEvent::WorkerExited(None)));
+        }
+    })
 }
 
 fn spawn_client_connection(
@@ -624,6 +676,7 @@ fn dispatch_effects<E: EngineAdapter>(
                     let _ = ch.tx.send(DaemonEvent::SetMouseCapture { enabled });
                 }
             }
+            AppEffect::ReloadEngine => { let _ = msg_tx.send(ServerMsg::ResumeEngine); }
             AppEffect::ReconnectSsh { window_id } => {
                 let _ = msg_tx.send(ServerMsg::ReconnectSsh(window_id));
             }

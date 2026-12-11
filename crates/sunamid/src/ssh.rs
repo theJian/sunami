@@ -23,6 +23,10 @@ pub struct SshTunnelManager {
 }
 
 impl SshTunnelManager {
+    pub fn active_routes(&self) -> impl Iterator<Item = (&str, ProxyConfig)> {
+        self.tunnels.values().map(|entry| (entry.partition.as_str(), Self::proxy_config_for_port(entry.port)))
+    }
+
     pub fn count(&self) -> usize {
         self.tunnels.len()
     }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -88,6 +88,7 @@ pub enum AppEffect {
     },
     SaveSession,
     ClientDetached(WindowId),
+    ReloadEngine,
     ShutdownDaemon,
 }
 
@@ -113,6 +114,8 @@ pub struct BrowserApp<E: EngineAdapter> {
     pub downloads: Vec<DownloadRecord>,
     pub messages: Vec<String>,
     pub last_find: Option<(BufferId, String)>,
+    pub engine_recovering: bool,
+    pub unrouted_partitions: HashSet<String>,
     restored_windows: Vec<SavedWindow>,
     restored_active: Option<BufferId>,
     next_buffer_id: u64,
@@ -161,6 +164,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
             downloads,
             messages: Vec::new(),
             last_find: None,
+            engine_recovering: false,
+            unrouted_partitions: HashSet::new(),
             restored_windows: vec![],
             restored_active: None,
             next_buffer_id: 1,
@@ -443,6 +448,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
             return Ok(());
         };
 
+        if self.engine_recovering || self.buffers.get(&buf_id).is_some_and(|b|
+            self.unrouted_partitions.contains(&b.context.partition_name())) {
+            return Ok(());
+        }
         let is_owner = self.viewport_owners.is_owner(buf_id, window_id, pane_id);
         let need_create = self
             .buffers
@@ -1130,6 +1139,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
         command: &str,
         args: &[String],
     ) -> Result<(bool, String, Option<serde_json::Value>, Vec<AppEffect>)> {
+        if command == "reload-engine" {
+            return Ok((true, "Requested engine recovery".into(), None, vec![AppEffect::ReloadEngine]));
+        }
         let Some(wid) = window_id.or_else(|| self.windows.keys().next().copied()) else {
             return Ok((false, "no attached window".to_string(), None, vec![]));
         };
@@ -1718,6 +1730,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     self.toggle_buffer_mode(window_id, bid, "reader-mode").await?;
                 }
             }
+            "reload-engine" => effects.push(AppEffect::ReloadEngine),
             "reload-config" => {
                 let bundle = Config::load_bundle(&self.config_dir)?;
                 self.config = bundle.config;
@@ -2648,7 +2661,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
 
     pub async fn handle_engine_worker_exit(&mut self) -> Vec<AppEffect> {
         let mut effects = self.cancel_page_requests(None, None, false).await;
+        self.engine_recovering = true;
         for buf in self.buffers.values_mut() {
+            if matches!(buf.context, StorageContext::Ssh { .. }) {
+                self.unrouted_partitions.insert(buf.context.partition_name());
+            }
             if buf.active_runtime.is_some() {
                 buf.suspend();
             }

@@ -14,5 +14,5 @@ Source spec: SPEC-v1-implementation-review.md
 - [x] T10 Close only the terminal that invokes quit-client
 - [x] T11 Reconnect a dropped SSH tunnel
 - [x] T12 Restore pane layout and focus within context
-- [ ] T13 Bound worker retries and support manual recovery
+- [x] T13 Bound worker retries and support manual recovery
 - [ ] T14 Deliver frames independently to every viewer

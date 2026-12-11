@@ -226,7 +226,10 @@ impl ElectronEngineAdapter {
             event_tx,
             shm_tracker,
         });
-        adapter.start_worker().await?;
+        if let Err(err) = adapter.start_worker().await {
+            tracing::warn!("initial worker startup failed: {err}");
+            let _ = adapter.event_tx.send(SupervisorEvent::WorkerExited(None));
+        }
         Ok(adapter)
     }
 
@@ -262,7 +265,7 @@ impl ElectronEngineAdapter {
         *self.stdin.lock().await = Some(BufWriter::new(stdin));
         *self.child.lock().await = Some(child);
         self.worker_pid.store(pid, Ordering::Relaxed);
-        self.alive.store(true, Ordering::Relaxed);
+
 
         if let Some(err_stream) = stderr {
             tokio::spawn(async move {
@@ -281,9 +284,11 @@ impl ElectronEngineAdapter {
 
         let (ready_tx, ready_rx) = oneshot::channel();
         let ready_slot = Arc::new(Mutex::new(Some(ready_tx)));
+        let (finished_tx, finished_rx) = oneshot::channel();
         let this = Arc::clone(self);
 
         tokio::spawn(async move {
+            let mut reported_ready = false;
             let mut reader = BufReader::new(stdout);
             let mut scratch = String::new();
             loop {
@@ -291,10 +296,11 @@ impl ElectronEngineAdapter {
                     Ok(Some(evt)) => {
                         match &evt {
                             EngineEvent::EngineReady { pid, .. } => {
+                                let Some(tx) = ready_slot.lock().unwrap().take() else { continue };
+                                if tx.send(()).is_err() { break; }
+                                reported_ready = true;
+                                this.alive.store(true, Ordering::Relaxed);
                                 this.worker_pid.store(*pid, Ordering::Relaxed);
-                                if let Some(tx) = ready_slot.lock().unwrap().take() {
-                                    let _ = tx.send(());
-                                }
                             }
                             EngineEvent::FrameReady { shm_name, .. } => {
                                 this.shm_tracker.track(shm_name);
@@ -337,17 +343,28 @@ impl ElectronEngineAdapter {
                 let _ = tx.send(Err(anyhow::anyhow!("Electron worker exited")));
             }
             let exit_code = if let Some(mut ch) = this.child.lock().await.take() {
+                let _ = ch.start_kill();
                 ch.wait().await.ok().and_then(|s| s.code())
             } else {
                 None
             };
-            let _ = this.event_tx.send(SupervisorEvent::WorkerExited(exit_code));
+            if reported_ready {
+                let _ = this.event_tx.send(SupervisorEvent::WorkerExited(exit_code));
+            }
+            let _ = finished_tx.send(());
         });
 
-        tokio::time::timeout(Duration::from_secs(15), ready_rx)
-            .await
-            .context("timed out waiting for sunami-engine ready signal")?
-            .context("sunami-engine closed before ready")?;
+        match tokio::time::timeout(Duration::from_secs(15), ready_rx).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => anyhow::bail!("sunami-engine closed before ready"),
+            Err(_) => {
+                if let Some(child) = self.child.lock().await.as_mut() {
+                    let _ = child.start_kill();
+                }
+                let _ = finished_rx.await;
+                anyhow::bail!("timed out waiting for sunami-engine ready signal");
+            }
+        }
         Ok(())
     }
 
