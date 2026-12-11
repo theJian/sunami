@@ -1,0 +1,11 @@
+{
+  "name": "sunami-e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "bash scripts/build-libghostty-vt.sh",
+    "build:harness": "cargo build --manifest-path harness/Cargo.toml",
+    "test": "bun test"
+  }
+}
