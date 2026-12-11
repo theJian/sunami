@@ -182,7 +182,7 @@ mod tests {
             PromptCandidate {
                 id: "1".to_string(),
                 primary: "GitHub Repository".to_string(),
-                secondary: "https://github.com/atlas-engineer/nyxt".to_string(),
+                secondary: "https://example.com/repo".to_string(),
                 source_label: "Hint".to_string(),
                 hint_code: Some("a".to_string()),
                 payload: serde_json::json!({ "hint_id": 1 }),
@@ -190,7 +190,7 @@ mod tests {
             PromptCandidate {
                 id: "2".to_string(),
                 primary: "Documentation Manual".to_string(),
-                secondary: "https://nyxt.atlas.engineer/documentation".to_string(),
+                secondary: "https://example.com/documentation".to_string(),
                 source_label: "Hint".to_string(),
                 hint_code: Some("sd".to_string()),
                 payload: serde_json::json!({ "hint_id": 2 }),

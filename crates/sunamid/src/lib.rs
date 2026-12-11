@@ -95,7 +95,7 @@ mod tests {
         write_frame(
             &mut w2,
             &ClientRequest::OpenUrls {
-                urls: vec!["https://nyxt.atlas.engineer".to_string()],
+                urls: vec!["https://example.org".to_string()],
                 context: StorageContext::Profile {
                     name: "default".to_string(),
                 },

@@ -345,8 +345,8 @@ mod tests {
 
         let prompt = PromptRenderSnapshot {
             prompt_label: "Open URL".to_string(),
-            input: "nyxt".to_string(),
-            cursor_pos: 4,
+            input: "example".to_string(),
+            cursor_pos: 7,
             total_candidates: 10,
             filtered_candidates: 1,
             selected_index: 0,
@@ -355,8 +355,8 @@ mod tests {
             alt_actions_active: false,
             candidates: vec![PromptCandidateSnapshot {
                 id: "1".to_string(),
-                primary: "Nyxt Browser".to_string(),
-                secondary: "https://nyxt.atlas.engineer".to_string(),
+                primary: "Example Site".to_string(),
+                secondary: "https://example.com".to_string(),
                 source_label: "Bookmark".to_string(),
                 marked: true,
                 selected: true,
@@ -393,8 +393,8 @@ mod tests {
         assert!(out.ends_with("\x1b[?2026l"));
         // 1:1 native pixel match during Prompt crop omits c=,r= and uses exact h=600.
         assert!(out.contains("w=800,h=600,i=1,p=1,C=1,z=0,q=2;"));
-        assert!(out.contains("Open URL (1/10) > nyxt"));
-        assert!(out.contains("* [Bookmark] Nyxt Browser"));
+        assert!(out.contains("Open URL (1/10) > example"));
+        assert!(out.contains("* [Bookmark] Example Site"));
 
         // Closing prompt clears vacated prompt rows and re-places at full 800px via a=p.
         let expanded_pane = PaneRenderSnapshot {
