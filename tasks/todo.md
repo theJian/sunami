@@ -10,7 +10,7 @@ Source spec: SPEC-e2e-refactor-safety.md
 - [x] T5 Add V1 performance budget E2E suite
 - [x] C2 Verify release-mode V1 performance budgets
 - [x] T6 Add terminal protocol compatibility E2E tests
-- [ ] T7 Add viewport rendering invariance E2E tests
+- [x] T7 Add viewport rendering invariance E2E tests
 - [ ] T8 Add cold daemon lifecycle CLI E2E tests
 - [ ] T9 Add shared-buffer viewport ownership E2E tests
 - [ ] T10 Add single-page renderer crash E2E tests

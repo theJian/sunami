@@ -447,6 +447,82 @@ const ANIM_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const PARTIAL_REFLOW_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>geom:0:0</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #e6321e; overflow: hidden; }
+    #patch-btn {
+      position: absolute;
+      left: 40px;
+      top: 40px;
+      width: 80px;
+      height: 80px;
+      background: #1e64e6;
+      border: none;
+      margin: 0;
+      padding: 0;
+    }
+  </style>
+</head>
+<body>
+  <button id="patch-btn" type="button"></button>
+  <script>
+    let resizes = 0;
+    const update = () => {
+      document.title = "geom:" + window.innerHeight + ":" + resizes;
+    };
+    window.addEventListener("resize", () => {
+      resizes += 1;
+      update();
+    });
+    update();
+    const btn = document.getElementById("patch-btn");
+    btn.addEventListener("click", () => {
+      btn.style.background = "#22aa44";
+    });
+  </script>
+</body>
+</html>`;
+
+const DPR_TARGET_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>dpr:ready</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #e6321e; overflow: hidden; }
+    #dpr-btn {
+      position: absolute;
+      left: 400px;
+      top: 200px;
+      width: 80px;
+      height: 60px;
+      background: #1e64e6;
+      border: none;
+      margin: 0;
+      padding: 0;
+    }
+  </style>
+</head>
+<body>
+  <button id="dpr-btn" type="button"></button>
+  <script>
+    const btn = document.getElementById("dpr-btn");
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      document.body.style.background = "#22aa44";
+      document.title = "dpr:hit";
+    });
+    document.body.addEventListener("click", (ev) => {
+      document.title = "dpr:miss:" + Math.round(ev.clientX) + "," + Math.round(ev.clientY);
+    });
+  </script>
+</body>
+</html>`;
+
 function buildToneWav(durationSecs = 8, sampleRate = 22050, freq = 440, amp = 0.025): ArrayBuffer {
   const numSamples = durationSecs * sampleRate;
   const dataBytes = numSamples * 2;
@@ -568,6 +644,10 @@ export function startFixtureServer(): FixtureServer {
           return html(AUDIO_WEBAUDIO_PAGE);
         case "/anim":
           return html(ANIM_HTML);
+        case "/partial-reflow":
+          return html(PARTIAL_REFLOW_HTML);
+        case "/dpr-target":
+          return html(DPR_TARGET_HTML);
         default:
           return new Response("Not Found", { status: 404 });
       }
