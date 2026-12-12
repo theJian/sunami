@@ -2,6 +2,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DaemonIpcClient, type DaemonStatusResult } from "./daemon-ipc";
 import { TerminalHarness, type VtProfile } from "./harness";
 
 export type TerminalProfileName = "ghostty" | "kitty" | "wezterm";
@@ -48,11 +49,15 @@ function repoRoot(): string {
   return path.resolve(import.meta.dir, "../..");
 }
 
-function resolveBinaries(): { sunami: string; sunamid: string; engineDir: string } {
+function resolveBinaries(engineDirOverride?: string): {
+  sunami: string;
+  sunamid: string;
+  engineDir: string;
+} {
   const root = repoRoot();
   const sunami = path.join(root, "target/debug/sunami");
   const sunamid = path.join(root, "target/debug/sunamid");
-  const engineDir = path.join(root, "engine");
+  const engineDir = engineDirOverride ?? path.join(root, "engine");
 
   for (const [label, p] of [
     ["sunami binary", sunami],
@@ -105,6 +110,11 @@ async function waitForDaemonSocket(
   throw new Error(`sunamid failed to bind ${sockPath} within ${timeoutMs}ms\nlog:\n${log}`);
 }
 
+export interface StartOptions {
+  engineDir?: string;
+  env?: Record<string, string>;
+}
+
 export interface OpenOptions {
   profile?: TerminalProfileName | VtProfile;
   cols?: number;
@@ -145,8 +155,8 @@ export class SunamiSession {
     this.#logFd = logFd;
   }
 
-  static async start(): Promise<SunamiSession> {
-    const { sunami, sunamid, engineDir } = resolveBinaries();
+  static async start(options: StartOptions = {}): Promise<SunamiSession> {
+    const { sunami, sunamid, engineDir } = resolveBinaries(options.engineDir);
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "sunami-e2e-"));
     const socketPath = path.join(tempDir, "sunamid.sock");
     const dataDir = path.join(tempDir, "data");
@@ -165,6 +175,7 @@ export class SunamiSession {
         stderr: logFd,
         env: {
           ...process.env,
+          ...options.env,
           SUNAMI_ENGINE_DIR: engineDir,
         },
       },
@@ -219,6 +230,41 @@ export class SunamiSession {
     return term;
   }
 
+  async connectIpc(timeoutMs = 6000): Promise<DaemonIpcClient> {
+    return DaemonIpcClient.connect(this.socketPath, timeoutMs);
+  }
+
+  async daemonStatus(timeoutMs = 6000): Promise<DaemonStatusResult> {
+    const ipc = await this.connectIpc(timeoutMs);
+    try {
+      ipc.send("daemon_status");
+      const ev = await ipc.waitForEvent(
+        (e) => e.type === "daemon_status_result",
+        "daemon_status_result",
+        timeoutMs,
+      );
+      return ev as unknown as DaemonStatusResult;
+    } finally {
+      ipc.close();
+    }
+  }
+
+  async waitForDaemonExit(timeoutMs = 6000): Promise<number> {
+    if (this.#daemonProc.exitCode !== null) {
+      return this.#daemonProc.exitCode;
+    }
+    const res = await Promise.race([
+      this.#daemonProc.exited.then((code) => ({ done: true as const, code })),
+      Bun.sleep(timeoutMs).then(() => ({ done: false as const })),
+    ]);
+    if (!res.done) {
+      throw new Error(
+        `Timed out waiting ${timeoutMs}ms for sunamid to exit\n--- sunamid.log (tail) ---\n${this.daemonLogTail()}`,
+      );
+    }
+    return res.code;
+  }
+
   daemonLogTail(lines = 80): string {
     if (!fs.existsSync(this.logPath)) return "(no sunamid.log)";
     return fs.readFileSync(this.logPath, "utf8").split("\n").slice(-lines).join("\n");
@@ -261,8 +307,9 @@ export class SunamiSession {
 export async function withSunamiSession(
   testName: string,
   fn: (session: SunamiSession) => Promise<void>,
+  options?: StartOptions,
 ): Promise<void> {
-  const session = await SunamiSession.start();
+  const session = await SunamiSession.start(options);
   try {
     await fn(session);
   } catch (err) {

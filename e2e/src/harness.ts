@@ -52,6 +52,7 @@ export interface PlacementInfo {
   imageHeight: number;
   format: string;
   generation: number;
+  pixelHash: string;
 }
 
 export interface PixelSample {

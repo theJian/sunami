@@ -187,6 +187,7 @@ pub struct PlacementInfo {
     pub image_height: u32,
     pub format: String,
     pub generation: u64,
+    pub pixel_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1000,23 +1001,26 @@ impl VtTerminal {
             };
 
             let mut pixels = Vec::new();
-            if include_pixels {
-                let mut pix = ffi::GhosttyString {
-                    ptr: std::ptr::null(),
-                    len: 0,
-                };
-                let pix_res = unsafe {
-                    ffi::ghostty_kitty_graphics_image_get(
-                        image,
-                        ffi::GhosttyKittyGraphicsImageData_GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
-                        (&mut pix as *mut ffi::GhosttyString).cast::<c_void>(),
-                    )
-                };
-                if pix_res == ffi::GhosttyResult_GHOSTTY_SUCCESS
-                    && !pix.ptr.is_null()
-                    && pix.len > 0
-                {
-                    pixels = unsafe { std::slice::from_raw_parts(pix.ptr, pix.len) }.to_vec();
+            let mut pixel_hash = String::new();
+            let mut pix = ffi::GhosttyString {
+                ptr: std::ptr::null(),
+                len: 0,
+            };
+            let pix_res = unsafe {
+                ffi::ghostty_kitty_graphics_image_get(
+                    image,
+                    ffi::GhosttyKittyGraphicsImageData_GHOSTTY_KITTY_GRAPHICS_IMAGE_DATA_PIXELS,
+                    (&mut pix as *mut ffi::GhosttyString).cast::<c_void>(),
+                )
+            };
+            if pix_res == ffi::GhosttyResult_GHOSTTY_SUCCESS
+                && !pix.ptr.is_null()
+                && pix.len > 0
+            {
+                let slice = unsafe { std::slice::from_raw_parts(pix.ptr, pix.len) };
+                pixel_hash = hash_pixels_hex(slice);
+                if include_pixels {
+                    pixels = slice.to_vec();
                 }
             }
 
@@ -1043,6 +1047,7 @@ impl VtTerminal {
                     image_height,
                     format: format_name.to_string(),
                     generation,
+                    pixel_hash,
                 },
                 pixels,
                 bpp,
@@ -1788,6 +1793,27 @@ fn parse_key(spec: &str) -> Result<ParsedKey> {
     }
 }
 
+fn hash_pixels_hex(bytes: &[u8]) -> String {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x00000100000001b3;
+
+    let mut hash = FNV_OFFSET;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        hash ^= word;
+        hash = hash.wrapping_mul(FNV_PRIME).rotate_left(27);
+    }
+    for &b in chunks.remainder() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash ^= bytes.len() as u64;
+    hash = hash.wrapping_mul(FNV_PRIME);
+    hash ^= hash >> 33;
+    format!("{hash:016x}")
+}
+
 fn parse_mouse_button(name: &str) -> Result<ffi::GhosttyMouseButton> {
     Ok(match name.to_ascii_lowercase().as_str() {
         "left" => ffi::GhosttyMouseButton_GHOSTTY_MOUSE_BUTTON_LEFT,
@@ -1852,6 +1878,9 @@ mod tests {
 
         let placements = vt.placements();
         assert_eq!(placements.len(), 2);
+        assert_eq!(placements[0].pixel_hash.len(), 16);
+        assert_eq!(placements[1].pixel_hash.len(), 16);
+        assert_ne!(placements[0].pixel_hash, placements[1].pixel_hash);
 
         let p1 = vt.pixel_at(1, 1).expect("expected pixel inside red image");
         assert_eq!((p1.r, p1.g, p1.b, p1.a, p1.image_id), (230, 50, 30, 255, 1));
