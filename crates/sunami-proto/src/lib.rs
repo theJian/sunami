@@ -191,4 +191,14 @@ mod tests {
             other => panic!("expected RenderState, got {other:?}"),
         }
     }
+
+    #[test]
+    fn engine_request_list_devtools_targets_serializes_expected_type_tag() {
+        let val = serde_json::to_value(EngineRequest::ListDevToolsTargets { req_id: 2 }).unwrap();
+        assert_eq!(
+            val.get("type").and_then(|v| v.as_str()),
+            Some("list_devtools_targets")
+        );
+        assert_eq!(val.get("req_id").and_then(|v| v.as_u64()), Some(2));
+    }
 }

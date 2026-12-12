@@ -210,6 +210,7 @@ pub enum EngineRequest {
         req_id: u64,
         files: Vec<PathBuf>,
     },
+    #[serde(rename = "list_devtools_targets")]
     ListDevToolsTargets {
         req_id: u64,
     },
