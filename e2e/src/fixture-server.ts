@@ -523,6 +523,69 @@ const DPR_TARGET_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const PERM_GEO_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>geo:pending</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #225588; color: #ffffff; font: 14px sans-serif; }
+    #req-geo { position: absolute; left: 20px; top: 20px; width: 160px; height: 32px; }
+  </style>
+</head>
+<body>
+  <button id="req-geo" type="button">Request Geo</button>
+  <script>
+    function triggerGeo() {
+      document.title = "geo:requesting";
+      const report = (msg) => {
+        document.title = msg;
+        if (window.parent !== window) {
+          window.parent.postMessage(msg, "*");
+        }
+      };
+      if (!navigator.geolocation) {
+        report("geo:unsupported");
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        () => report("geo:ok"),
+        (err) => report("geo:err:" + err.code),
+        { timeout: 600, maximumAge: 0 }
+      );
+    }
+    document.getElementById("req-geo").addEventListener("click", triggerGeo);
+    if (new URLSearchParams(location.search).get("auto") === "1") {
+      triggerGeo();
+    }
+  </script>
+</body>
+</html>`;
+
+const PERM_IFRAME_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>iframe:pending</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #336644; }
+    iframe { width: 320px; height: 160px; border: 0; }
+  </style>
+</head>
+<body>
+  <iframe id="child" allow="geolocation"></iframe>
+  <script>
+    window.addEventListener("message", (ev) => {
+      document.title = "iframe:" + ev.data;
+    });
+    const src = new URLSearchParams(location.search).get("src");
+    if (src) {
+      document.getElementById("child").src = src;
+    }
+  </script>
+</body>
+</html>`;
+
 function buildToneWav(durationSecs = 8, sampleRate = 22050, freq = 440, amp = 0.025): ArrayBuffer {
   const numSamples = durationSecs * sampleRate;
   const dataBytes = numSamples * 2;
@@ -648,6 +711,10 @@ export function startFixtureServer(): FixtureServer {
           return html(PARTIAL_REFLOW_HTML);
         case "/dpr-target":
           return html(DPR_TARGET_HTML);
+        case "/perm-geo":
+          return html(PERM_GEO_HTML);
+        case "/perm-iframe":
+          return html(PERM_IFRAME_HTML);
         default:
           return new Response("Not Found", { status: 404 });
       }

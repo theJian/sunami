@@ -14,8 +14,8 @@ Source spec: SPEC-e2e-refactor-safety.md
 - [x] T8 Add cold daemon lifecycle CLI E2E tests
 - [x] T9 Add shared-buffer viewport ownership E2E tests
 - [x] T10 Add single-page renderer crash E2E tests
-- [ ] C3 Verify Phase 3 runtime E2E suites
-- [ ] T11 Add permissions lifecycle E2E tests
+- [x] C3 Verify Phase 3 runtime E2E suites
+- [x] T11 Add permissions lifecycle E2E tests
 - [ ] T12 Add page prompt edge-case E2E tests
 - [ ] T13 Add browser security isolation E2E tests
 - [ ] T14 Add session recovery persistence E2E tests
