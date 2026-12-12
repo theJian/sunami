@@ -7,5 +7,8 @@
     "setup": "bash scripts/build-libghostty-vt.sh",
     "build:harness": "cargo build --manifest-path harness/Cargo.toml",
     "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5"
   }
 }
