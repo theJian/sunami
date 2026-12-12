@@ -112,16 +112,29 @@ async function waitForDaemonSocket(
 
 export interface StartOptions {
   engineDir?: string;
+  dataDir?: string;
+  configDir?: string;
+  configToml?: string;
+  blocklists?: Record<string, string>;
+  userScripts?: Record<string, string>;
+  userStyles?: Record<string, string>;
   env?: Record<string, string>;
 }
 
 export interface OpenOptions {
   profile?: TerminalProfileName | VtProfile;
+  args?: string[];
   cols?: number;
   rows?: number;
   cellW?: number;
   cellH?: number;
   env?: Record<string, string>;
+}
+
+export interface CliResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
 }
 
 export class SunamiSession {
@@ -159,12 +172,36 @@ export class SunamiSession {
     const { sunami, sunamid, engineDir } = resolveBinaries(options.engineDir);
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "sunami-e2e-"));
     const socketPath = path.join(tempDir, "sunamid.sock");
-    const dataDir = path.join(tempDir, "data");
-    const configDir = path.join(tempDir, "config");
+    const dataDir = options.dataDir ?? path.join(tempDir, "data");
+    const configDir = options.configDir ?? path.join(tempDir, "config");
     const logPath = path.join(tempDir, "sunamid.log");
 
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(configDir, { recursive: true });
+    if (options.configToml !== undefined) {
+      fs.writeFileSync(path.join(configDir, "config.toml"), options.configToml);
+    }
+    if (options.blocklists) {
+      const dir = path.join(dataDir, "blocklists");
+      fs.mkdirSync(dir, { recursive: true });
+      for (const [name, content] of Object.entries(options.blocklists)) {
+        fs.writeFileSync(path.join(dir, name), content);
+      }
+    }
+    if (options.userScripts) {
+      const dir = path.join(configDir, "scripts");
+      fs.mkdirSync(dir, { recursive: true });
+      for (const [name, content] of Object.entries(options.userScripts)) {
+        fs.writeFileSync(path.join(dir, name), content);
+      }
+    }
+    if (options.userStyles) {
+      const dir = path.join(configDir, "styles");
+      fs.mkdirSync(dir, { recursive: true });
+      for (const [name, content] of Object.entries(options.userStyles)) {
+        fs.writeFileSync(path.join(dir, name), content);
+      }
+    }
     const logFd = fs.openSync(logPath, "w");
 
     const daemonProc = Bun.spawn(
@@ -175,6 +212,7 @@ export class SunamiSession {
         stderr: logFd,
         env: {
           ...process.env,
+          SUNAMI_MEMORY_CLIPBOARD: "1",
           ...options.env,
           SUNAMI_ENGINE_DIR: engineDir,
         },
@@ -203,7 +241,38 @@ export class SunamiSession {
     );
   }
 
-  async open(url: string, options: OpenOptions = {}): Promise<TerminalHarness> {
+  writeConfig(toml: string): void {
+    fs.mkdirSync(this.configDir, { recursive: true });
+    fs.writeFileSync(path.join(this.configDir, "config.toml"), toml);
+  }
+
+  async runCli(args: string[], timeoutMs = 8000): Promise<CliResult> {
+    const proc = Bun.spawn([this.#sunamiBin, "--socket", this.socketPath, ...args], {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        SUNAMI_MEMORY_CLIPBOARD: "1",
+      },
+    });
+    const exited = await Promise.race([
+      proc.exited.then((code) => ({ timedOut: false as const, code })),
+      Bun.sleep(timeoutMs).then(() => ({ timedOut: true as const })),
+    ]);
+    if (exited.timedOut) {
+      proc.kill("SIGKILL");
+      await proc.exited.catch(() => {});
+      throw new Error(`sunami CLI timed out after ${timeoutMs}ms: ${args.join(" ")}`);
+    }
+    const [stdout, stderr] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    return { exitCode: exited.code, stdout, stderr };
+  }
+
+  async open(url: string | string[], options: OpenOptions = {}): Promise<TerminalHarness> {
     const profileSpec = options.profile ?? "ghostty";
     const profile: VtProfile =
       typeof profileSpec === "string" ? TERMINAL_PROFILES[profileSpec] : profileSpec;
@@ -211,8 +280,9 @@ export class SunamiSession {
     const term = TerminalHarness.launch();
     this.#terms.push(term);
 
-    const argv = [this.#sunamiBin, "--socket", this.socketPath];
-    if (url) argv.push(url);
+    const argv = [this.#sunamiBin, "--socket", this.socketPath, ...(options.args ?? [])];
+    const urlList = Array.isArray(url) ? url : url ? [url] : [];
+    argv.push(...urlList);
 
     await term.spawn({
       argv,

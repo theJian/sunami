@@ -1,6 +1,8 @@
 export interface FixtureServer {
   baseUrl: string;
   url(path: string): string;
+  requests(): string[];
+  clearRequests(): void;
   close(): void;
 }
 
@@ -78,23 +80,469 @@ const SCROLL_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const PAGE_A_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>PageAlpha</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #cc3333; overflow: hidden; }
+    a { position: absolute; left: 20px; color: #ffffff; font: 14px sans-serif; }
+    #to-b { top: 20px; }
+    #to-c { top: 50px; }
+  </style>
+</head>
+<body>
+  <a id="to-b" href="/page-b">Go Beta</a>
+  <a id="to-c" href="/page-c">Go Gamma</a>
+</body>
+</html>`;
+
+const PAGE_B_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>PageBeta</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #228833; overflow: hidden; }
+    a { position: absolute; left: 20px; top: 20px; color: #ffffff; font: 14px sans-serif; }
+  </style>
+</head>
+<body>
+  <a id="to-c" href="/page-c">Go Gamma</a>
+</body>
+</html>`;
+
+const PAGE_C_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>PageGamma</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #2255cc; overflow: hidden; }
+  </style>
+</head>
+<body></body>
+</html>`;
+
+const PAGE_PREFIX_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>PagePrefix</title>
+  <style>html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #aa8822; overflow: hidden; }</style>
+</head>
+<body></body>
+</html>`;
+
+const PAGE_PREFIX_SUB_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>PagePrefixSub</title>
+  <style>html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #8822aa; overflow: hidden; }</style>
+</head>
+<body></body>
+</html>`;
+
+const LONG_PAGE_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>pos:0,0</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 2000px; }
+    .band { position: relative; width: 2000px; padding-left: 20px; box-sizing: border-box; color: #ffffff; font: 16px sans-serif; }
+    .top { height: 600px; background: #e6321e; }
+    .mid { height: 1000px; background: #22aa44; }
+    .bot { height: 1400px; background: #1e64e6; }
+    h1, h2, p { margin: 0; padding-top: 16px; width: 220px; }
+  </style>
+</head>
+<body>
+  <div class="band top"><h1>Top Section</h1><p>alpha needle</p></div>
+  <div class="band mid"><h2>Middle Target</h2><p>beta needle</p></div>
+  <div class="band bot"><h2>Bottom Anchor</h2><p>gamma needle</p></div>
+  <script>
+    window.addEventListener("scroll", () => {
+      document.title = "pos:" + Math.round(window.scrollX) + "," + Math.round(window.scrollY);
+    }, { passive: true });
+  </script>
+</body>
+</html>`;
+
+const FORMS_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Forms</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #f2f2f2; font: 14px sans-serif; }
+    #txt { position: absolute; left: 40px; top: 30px; width: 240px; height: 32px; }
+    #btn-one { position: absolute; left: 40px; top: 80px; width: 160px; height: 32px; }
+    #lnk-beta { position: absolute; left: 40px; top: 130px; }
+    #lnk-gamma { position: absolute; left: 40px; top: 170px; }
+    #file-up { position: absolute; left: 40px; top: 210px; }
+    #btn-confirm { position: absolute; left: 40px; top: 250px; width: 160px; height: 28px; }
+    #btn-prompt { position: absolute; left: 40px; top: 290px; width: 160px; height: 28px; }
+  </style>
+</head>
+<body>
+  <input id="txt" type="text" />
+  <button id="btn-one" type="button">First Action</button>
+  <a id="lnk-beta" href="/page-b">Open Beta Link</a>
+  <a id="lnk-gamma" href="/page-c">Open Gamma Link</a>
+  <input id="file-up" type="file" />
+  <button id="btn-confirm" type="button">Ask Confirm</button>
+  <button id="btn-prompt" type="button">Ask Prompt</button>
+  <script>
+    const txt = document.getElementById("txt");
+    txt.addEventListener("input", () => {
+      document.title = "val:" + txt.value;
+    });
+    document.getElementById("btn-one").addEventListener("click", () => {
+      document.body.style.background = "#22aa44";
+      document.title = "btn:one";
+    });
+    const fileUp = document.getElementById("file-up");
+    fileUp.addEventListener("change", () => {
+      document.title = "file:" + (fileUp.files[0] ? fileUp.files[0].name : "");
+    });
+    document.getElementById("btn-confirm").addEventListener("click", () => {
+      setTimeout(() => {
+        const ok = confirm("Proceed?");
+        document.title = "confirm:" + ok;
+      }, 0);
+    });
+    document.getElementById("btn-prompt").addEventListener("click", () => {
+      setTimeout(() => {
+        const ans = prompt("Name?", "Sunami");
+        document.title = "prompt:" + ans;
+      }, 0);
+    });
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        document.title = "esc-seen";
+      }
+    });
+  </script>
+</body>
+</html>`;
+
+const MODES_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>ModesFixture</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #ffffff; color: #111111; font: 16px sans-serif; }
+    article { width: 300px; margin: 20px; }
+    nav { margin: 20px; }
+  </style>
+</head>
+<body>
+  <article>
+    <h1>Reader Headline</h1>
+    <p>Clean article paragraph for reader mode extraction.</p>
+  </article>
+  <nav>Sidebar noise</nav>
+  <script>
+    window.__inlineRan = true;
+    if (!document.title.startsWith("script:ad")) {
+      document.title = "script:inline";
+    }
+  </script>
+  <script src="/ad-banner.js"></script>
+</body>
+</html>`;
+
+const STORAGE_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Storage</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #226688; color: #ffffff; font: 14px sans-serif; }
+    #open-pop { position: absolute; left: 20px; top: 20px; width: 160px; height: 32px; }
+  </style>
+</head>
+<body>
+  <button id="open-pop" type="button">Open Popup</button>
+  <script>
+    const q = new URLSearchParams(location.search);
+    if (q.get("set")) {
+      localStorage.setItem("tag", q.get("set"));
+    }
+    document.cookie = "sid=parent123; path=/";
+    document.title = "tag:" + (localStorage.getItem("tag") || "none");
+    window.addEventListener("message", (ev) => {
+      document.title = "popup-ok:" + ev.data;
+    });
+    document.getElementById("open-pop").addEventListener("click", () => {
+      window.open("/popup-child", "_blank", "width=400,height=300");
+    });
+  </script>
+</body>
+</html>`;
+
+const POPUP_CHILD_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>PopupChild</title>
+  <style>html, body { margin: 0; background: #cc8822; }</style>
+</head>
+<body>
+  <script>
+    if (window.opener) {
+      window.opener.postMessage(document.cookie, "*");
+    }
+    setTimeout(() => window.close(), 150);
+  </script>
+</body>
+</html>`;
+
+const DOWNLOAD_PAGE_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Downloads</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #334455; font: 14px sans-serif; }
+    a { position: absolute; left: 20px; color: #ffffff; }
+    #dl-slow { top: 20px; }
+    #dl-fast { top: 60px; }
+  </style>
+</head>
+<body>
+  <a id="dl-slow" href="/download-slow">Slow Download</a>
+  <a id="dl-fast" href="/download-fast">Fast Download</a>
+</body>
+</html>`;
+
+const AUDIO_HTML5_PAGE = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>audio:idle</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #e6321e; }
+    button { position: absolute; left: 20px; width: 160px; height: 32px; }
+    #play { top: 20px; }
+    #pause { top: 70px; }
+  </style>
+</head>
+<body>
+  <audio id="aud" src="/audio.wav" loop></audio>
+  <button id="play" type="button">Play Sound</button>
+  <button id="pause" type="button">Pause Sound</button>
+  <script>
+    const aud = document.getElementById("aud");
+    const updatePlaying = () => {
+      if (!aud.paused) {
+        document.title = "audio:playing:" + Math.floor(aud.currentTime * 10);
+      }
+    };
+    aud.addEventListener("timeupdate", updatePlaying);
+    setInterval(updatePlaying, 120);
+    document.getElementById("play").addEventListener("click", () => {
+      aud.play().then(() => {
+        document.body.style.background = "#22aa44";
+        updatePlaying();
+      }).catch((err) => {
+        document.title = "audio:error:" + (err && err.name ? err.name : String(err));
+      });
+    });
+    document.getElementById("pause").addEventListener("click", () => {
+      aud.pause();
+      document.body.style.background = "#e6321e";
+      document.title = "audio:paused:" + Math.floor(aud.currentTime * 10);
+    });
+  </script>
+</body>
+</html>`;
+
+const AUDIO_WEBAUDIO_PAGE = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>webaudio:idle</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #e6321e; }
+    button { position: absolute; left: 20px; width: 160px; height: 32px; }
+    #start { top: 20px; }
+    #stop { top: 70px; }
+  </style>
+</head>
+<body>
+  <button id="start" type="button">Start Tone</button>
+  <button id="stop" type="button">Stop Tone</button>
+  <script>
+    let ctx = null;
+    let osc = null;
+    let analyser = null;
+    let timer = null;
+    document.getElementById("start").addEventListener("click", async () => {
+      if (!ctx) {
+        ctx = new AudioContext();
+        osc = ctx.createOscillator();
+        osc.frequency.value = 440;
+        const gain = ctx.createGain();
+        gain.gain.value = 0.025;
+        analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        osc.connect(gain);
+        gain.connect(analyser);
+        analyser.connect(ctx.destination);
+        osc.start();
+      }
+      await ctx.resume();
+      document.body.style.background = "#22aa44";
+      const buf = new Float32Array(analyser.fftSize);
+      const check = () => {
+        if (!analyser || !ctx || ctx.state !== "running") return;
+        analyser.getFloatTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+        const rms = Math.sqrt(sum / buf.length);
+        document.title = "webaudio:running:" + (rms > 0.001);
+      };
+      if (timer) clearInterval(timer);
+      timer = setInterval(check, 80);
+      check();
+    });
+    document.getElementById("stop").addEventListener("click", async () => {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (ctx) { await ctx.suspend(); }
+      document.body.style.background = "#e6321e";
+      document.title = "webaudio:stopped";
+    });
+  </script>
+</body>
+</html>`;
+
+function buildToneWav(durationSecs = 8, sampleRate = 22050, freq = 440, amp = 0.025): ArrayBuffer {
+  const numSamples = durationSecs * sampleRate;
+  const dataBytes = numSamples * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(buf);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataBytes, true);
+  const maxAmp = Math.round(amp * 32767);
+  for (let i = 0; i < numSamples; i++) {
+    const sample = Math.round(Math.sin((2 * Math.PI * freq * i) / sampleRate) * maxAmp);
+    view.setInt16(44 + i * 2, sample, true);
+  }
+  return buf;
+}
+
+const TONE_WAV = buildToneWav();
+
 export function startFixtureServer(): FixtureServer {
+  const seenRequests: string[] = [];
+  let slowHits = 0;
+
+  const html = (body: string) =>
+    new Response(body, { headers: { "content-type": "text/html; charset=utf-8" } });
+
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     fetch(req) {
       const { pathname } = new URL(req.url);
-      if (pathname === "/interactive") {
-        return new Response(INTERACTIVE_HTML, {
-          headers: { "content-type": "text/html; charset=utf-8" },
-        });
+      seenRequests.push(pathname);
+      switch (pathname) {
+        case "/interactive":
+          return html(INTERACTIVE_HTML);
+        case "/scroll":
+          return html(SCROLL_HTML);
+        case "/page-a":
+          return html(PAGE_A_HTML);
+        case "/page-b":
+          return html(PAGE_B_HTML);
+        case "/page-c":
+          return html(PAGE_C_HTML);
+        case "/page-prefix":
+          return html(PAGE_PREFIX_HTML);
+        case "/page-prefix/sub":
+          return html(PAGE_PREFIX_SUB_HTML);
+        case "/long-page":
+          return html(LONG_PAGE_HTML);
+        case "/forms":
+          return html(FORMS_HTML);
+        case "/modes":
+          return html(MODES_HTML);
+        case "/ad-banner.js":
+          return new Response(`window.__adLoaded = true; document.title = "script:ad-loaded";`, {
+            headers: { "content-type": "application/javascript; charset=utf-8" },
+          });
+        case "/storage":
+          return html(STORAGE_HTML);
+        case "/popup-child":
+          return html(POPUP_CHILD_HTML);
+        case "/download-page":
+          return html(DOWNLOAD_PAGE_HTML);
+        case "/download-slow": {
+          const isFirst = slowHits++ === 0;
+          const stream = new ReadableStream({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode("hello " + "x".repeat(4090)));
+              if (isFirst) {
+                await Bun.sleep(3000);
+              } else {
+                await Bun.sleep(50);
+              }
+              if (!req.signal.aborted) {
+                controller.enqueue(new TextEncoder().encode("world!"));
+                controller.close();
+              }
+            },
+          });
+          return new Response(stream, {
+            headers: {
+              "content-type": "application/octet-stream",
+              "x-content-type-options": "nosniff",
+              "content-length": "4102",
+              "content-disposition": 'attachment; filename="test-dl.txt"',
+            },
+          });
+        }
+        case "/download-fast":
+          return new Response("hello world!", {
+            headers: {
+              "content-type": "application/octet-stream",
+              "content-length": "12",
+              "content-disposition": 'attachment; filename="test-dl.txt"',
+            },
+          });
+        case "/audio.wav":
+          return new Response(TONE_WAV, {
+            headers: {
+              "content-type": "audio/wav",
+              "content-length": String(TONE_WAV.byteLength),
+            },
+          });
+        case "/audio-html5":
+          return html(AUDIO_HTML5_PAGE);
+        case "/audio-webaudio":
+          return html(AUDIO_WEBAUDIO_PAGE);
+        default:
+          return new Response("Not Found", { status: 404 });
       }
-      if (pathname === "/scroll") {
-        return new Response(SCROLL_HTML, {
-          headers: { "content-type": "text/html; charset=utf-8" },
-        });
-      }
-      return new Response("Not Found", { status: 404 });
     },
   });
 
@@ -104,6 +552,12 @@ export function startFixtureServer(): FixtureServer {
     url(path: string): string {
       const normalized = path.startsWith("/") ? path : `/${path}`;
       return `${baseUrl}${normalized}`;
+    },
+    requests(): string[] {
+      return [...seenRequests];
+    },
+    clearRequests(): void {
+      seenRequests.length = 0;
     },
     close(): void {
       server.stop(true);
