@@ -13,7 +13,7 @@ Source spec: SPEC-e2e-refactor-safety.md
 - [x] T7 Add viewport rendering invariance E2E tests
 - [x] T8 Add cold daemon lifecycle CLI E2E tests
 - [x] T9 Add shared-buffer viewport ownership E2E tests
-- [ ] T10 Add single-page renderer crash E2E tests
+- [x] T10 Add single-page renderer crash E2E tests
 - [ ] C3 Verify Phase 3 runtime E2E suites
 - [ ] T11 Add permissions lifecycle E2E tests
 - [ ] T12 Add page prompt edge-case E2E tests
