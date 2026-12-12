@@ -814,4 +814,66 @@ mod tests {
         assert!(renderer.render_full_frame_into(BufferId(1), &mut full_out));
         assert!(full_out.contains("\x1b_Ga=d,d=I,i=100000,q=2\x1b\\"));
     }
+
+    #[test]
+    fn input_parser_handles_kitty_backtab_alt_shift_punct_and_legacy_alt_esc() {
+        let mut parser = InputParser::new();
+
+        // Kitty Shift+Tab (`CSI 9;2u`) normalizes to BackTab with shift cleared.
+        let backtab = parser.feed(b"\x1b[9;2u");
+        assert!(matches!(
+            backtab.as_slice(),
+            [ParsedTerminalInput::Key(k)] if k.code == KeyCode::BackTab && !k.modifiers.shift
+        ));
+
+        // Kitty Alt+Shift+, (`CSI 44:60;4u`) and shifted symbol (`CSI 60;4u`) map to M-<.
+        let alt_lt_1 = parser.feed(b"\x1b[44:60;4u");
+        assert!(matches!(
+            alt_lt_1.as_slice(),
+            [ParsedTerminalInput::Key(k)]
+                if k.code == KeyCode::Char('<') && k.modifiers.alt && !k.modifiers.shift
+        ));
+        let alt_lt_2 = parser.feed(b"\x1b[60;4u");
+        assert!(matches!(
+            alt_lt_2.as_slice(),
+            [ParsedTerminalInput::Key(k)]
+                if k.code == KeyCode::Char('<') && k.modifiers.alt && !k.modifiers.shift
+        ));
+
+        // Legacy M-Esc (`\x1b\x1b`) maps to Alt+Escape.
+        let alt_esc = parser.feed(b"\x1b\x1b");
+        assert!(matches!(
+            alt_esc.as_slice(),
+            [ParsedTerminalInput::Key(k)]
+                if k.code == KeyCode::Escape && k.modifiers.alt && !k.modifiers.ctrl
+        ));
+    }
+
+    #[test]
+    fn input_parser_preserves_kitty_repeat_and_release_in_legacy_csi() {
+        use sunami_proto::KeyEventKind;
+
+        let mut parser = InputParser::new();
+
+        let rep = parser.feed(b"\x1b[1;1:2B");
+        assert!(matches!(
+            rep.as_slice(),
+            [ParsedTerminalInput::Key(k)]
+                if k.code == KeyCode::Down && k.kind == KeyEventKind::Repeat
+        ));
+
+        let rel = parser.feed(b"\x1b[1;1:3B");
+        assert!(matches!(
+            rel.as_slice(),
+            [ParsedTerminalInput::Key(k)]
+                if k.code == KeyCode::Down && k.kind == KeyEventKind::Release
+        ));
+
+        let f12_rel = parser.feed(b"\x1b[24;1:3~");
+        assert!(matches!(
+            f12_rel.as_slice(),
+            [ParsedTerminalInput::Key(k)]
+                if k.code == KeyCode::F(12) && k.kind == KeyEventKind::Release
+        ));
+    }
 }

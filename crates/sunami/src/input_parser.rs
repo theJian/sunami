@@ -344,6 +344,14 @@ fn parse_control_byte(b: u8) -> Option<KeyEvent> {
 }
 
 fn parse_alt_ascii_byte(b: u8) -> Option<KeyEvent> {
+    if b == 0x1b {
+        return Some(KeyEvent {
+            code: KeyCode::Escape,
+            modifiers: Modifiers::none(),
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+    }
     if let Some(ev) = parse_control_byte(b) {
         return Some(ev);
     }
@@ -417,7 +425,7 @@ fn parse_kitty_u(params: &str) -> Option<KeyEvent> {
     let event_type_num: u32 = mod_sub.next().and_then(|s| s.parse().ok()).unwrap_or(1);
 
     let mask = raw_mods.saturating_sub(1);
-    let modifiers = Modifiers {
+    let mut modifiers = Modifiers {
         shift: (mask & 1) != 0,
         alt: (mask & 2) != 0,
         ctrl: (mask & 4) != 0,
@@ -431,11 +439,38 @@ fn parse_kitty_u(params: &str) -> Option<KeyEvent> {
 
     let effective_cp = if modifiers.shift && !modifiers.ctrl && !modifiers.alt && !modifiers.meta {
         shifted_num.unwrap_or(code_num)
+    } else if modifiers.shift && modifiers.alt && !modifiers.ctrl && !modifiers.meta {
+        if let Some(sc) = shifted_num.and_then(char::from_u32)
+            && sc.is_ascii_graphic()
+            && !sc.is_ascii_alphabetic()
+        {
+            modifiers.shift = false;
+            sc as u32
+        } else if shifted_num.is_none()
+            && let Some(ch) = char::from_u32(code_num)
+            && "~|{}<+_>\":?!@#$%^&*()".contains(ch)
+        {
+            modifiers.shift = false;
+            code_num
+        } else {
+            code_num
+        }
     } else {
         code_num
     };
 
-    let code = kitty_codepoint_to_keycode(effective_cp)?;
+    let raw_code = kitty_codepoint_to_keycode(effective_cp)?;
+    let code = if raw_code == KeyCode::Tab
+        && modifiers.shift
+        && !modifiers.ctrl
+        && !modifiers.alt
+        && !modifiers.meta
+    {
+        modifiers.shift = false;
+        KeyCode::BackTab
+    } else {
+        raw_code
+    };
     let text = text_part.and_then(|tp| {
         let mut s = String::new();
         for cp_str in tp.split(':') {
@@ -493,13 +528,20 @@ fn parse_legacy_csi(params: &str, final_byte: char) -> Option<KeyEvent> {
     let mut parts = params.split(';');
     let first = parts.next().unwrap_or("");
     let mod_field = parts.next().unwrap_or("1");
-    let raw_mods: u32 = mod_field.split(':').next().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let mut mod_sub = mod_field.split(':');
+    let raw_mods: u32 = mod_sub.next().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let event_type_num: u32 = mod_sub.next().and_then(|s| s.parse().ok()).unwrap_or(1);
     let mask = raw_mods.saturating_sub(1);
     let modifiers = Modifiers {
         shift: (mask & 1) != 0,
         alt: (mask & 2) != 0,
         ctrl: (mask & 4) != 0,
         meta: (mask & 8) != 0,
+    };
+    let kind = match event_type_num {
+        2 => KeyEventKind::Repeat,
+        3 => KeyEventKind::Release,
+        _ => KeyEventKind::Press,
     };
 
     if final_byte == '~' && first == "27" {
@@ -509,7 +551,7 @@ fn parse_legacy_csi(params: &str, final_byte: char) -> Option<KeyEvent> {
         return Some(KeyEvent {
             code,
             modifiers,
-            kind: KeyEventKind::Press,
+            kind,
             text: None,
         });
     }
@@ -553,7 +595,7 @@ fn parse_legacy_csi(params: &str, final_byte: char) -> Option<KeyEvent> {
     Some(KeyEvent {
         code,
         modifiers,
-        kind: KeyEventKind::Press,
+        kind,
         text: None,
     })
 }
