@@ -79,8 +79,13 @@ export class RuntimeManager {
     { resolve: (payload: unknown) => void; reject: (err: Error) => void }
   >();
   private pendingPermissions = new Map<number, (allow: boolean, remember: boolean) => void>();
+  private pendingPrompts = new Map<
+    number,
+    { bufferId: number; runtimeGen: number; resolve: (val: string | null) => void }
+  >();
   private nextPreloadReqId = 1;
   private nextPermReqId = 1;
+  private nextPromptReqId = 500_000;
 
   constructor(private readonly debugPort: number) {
     this.cdp = new CdpBridge(
@@ -155,6 +160,54 @@ export class RuntimeManager {
         partition: slot.partition,
       });
     });
+
+    ipcMain.on(
+      "sunami:js-prompt",
+      (ev, msg: { message?: unknown; defaultText?: unknown } | undefined) => {
+        const slot = this.byWebContentsId.get(ev.sender.id);
+        if (!slot || slot.win.isDestroyed() || !ev.senderFrame) {
+          ev.returnValue = null;
+          return;
+        }
+        const wc = slot.win.webContents;
+        const reqId = this.nextPromptReqId++;
+        const rawMsg = typeof msg?.message === "string" ? msg.message : "";
+        const rawDefault = typeof msg?.defaultText === "string" ? msg.defaultText : "";
+        const message = rawMsg.slice(0, 4096);
+        const defaultText = rawDefault.slice(0, 4096);
+
+        let done = false;
+        const onAbort = () => finish(null);
+        const finish = (val: string | null) => {
+          if (done) return;
+          done = true;
+          this.pendingPrompts.delete(reqId);
+          wc.off("destroyed", onAbort);
+          wc.off("render-process-gone", onAbort);
+          try {
+            ev.returnValue = val;
+          } catch {
+            // Ignored if IPC sender frame already tore down.
+          }
+        };
+        wc.once("destroyed", onAbort);
+        wc.once("render-process-gone", onAbort);
+        this.pendingPrompts.set(reqId, {
+          bufferId: slot.bufferId,
+          runtimeGen: slot.runtimeGen,
+          resolve: finish,
+        });
+        emitEvent({
+          type: "dialog_requested",
+          req_id: reqId,
+          buffer_id: slot.bufferId,
+          runtime_gen: slot.runtimeGen,
+          kind: "prompt",
+          message,
+          default_text: defaultText,
+        });
+      }
+    );
   }
 
   async handleRequest(req: EngineRequest): Promise<void> {
@@ -523,9 +576,15 @@ export class RuntimeManager {
         }
         break;
       }
-      case "respond_dialog":
-        await this.cdp.respondDialog(req.req_id, req.accept, req.prompt_text);
+      case "respond_dialog": {
+        const pendingPrompt = this.pendingPrompts.get(req.req_id);
+        if (pendingPrompt) {
+          pendingPrompt.resolve(req.accept ? (req.prompt_text ?? "") : null);
+        } else {
+          await this.cdp.respondDialog(req.req_id, req.accept, req.prompt_text);
+        }
         break;
+      }
       case "respond_file_chooser":
         await this.cdp.respondFileChooser(req.req_id, req.files);
         break;
@@ -1040,6 +1099,12 @@ export class RuntimeManager {
   ): Promise<void> {
     const slot = this.runtimes.get(bufferId);
     if (!slot || slot.runtimeGen !== runtimeGen) return;
+
+    for (const p of Array.from(this.pendingPrompts.values())) {
+      if (p.bufferId === bufferId && p.runtimeGen === runtimeGen) {
+        p.resolve(null);
+      }
+    }
 
     for (const popup of this.pendingPopups.values()) {
       if (popup.parent === slot && !popup.win.isDestroyed()) popup.win.destroy();

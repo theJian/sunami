@@ -1,4 +1,28 @@
-import { ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer } from "electron";
+
+try {
+  contextBridge.executeInMainWorld({
+    func: (promptImpl: (message: string, defaultValue: string) => string | null) => {
+      window.prompt = function prompt(message?: string, defaultValue?: string): string | null {
+        return promptImpl(
+          message === undefined ? "" : String(message),
+          defaultValue === undefined ? "" : String(defaultValue)
+        );
+      };
+    },
+    args: [
+      (message: string, defaultValue: string): string | null => {
+        const res = ipcRenderer.sendSync("sunami:js-prompt", {
+          message: typeof message === "string" ? message : "",
+          defaultText: typeof defaultValue === "string" ? defaultValue : "",
+        });
+        return typeof res === "string" ? res : null;
+      },
+    ],
+  });
+} catch {
+  // Ignore on restricted internal origins if contextBridge is unavailable.
+}
 
 interface HintRecord {
   hint_id: number;
