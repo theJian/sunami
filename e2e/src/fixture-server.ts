@@ -421,6 +421,32 @@ const AUDIO_WEBAUDIO_PAGE = `<!doctype html>
 </body>
 </html>`;
 
+const ANIM_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>anim:0</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: rgb(16, 32, 48); overflow: hidden; }
+  </style>
+</head>
+<body>
+  <script>
+    let frame = 0;
+    function tick() {
+      frame += 1;
+      const r = (frame * 17) % 256;
+      const g = (frame * 31) % 256;
+      const b = (frame * 53) % 256;
+      document.body.style.background = "rgb(" + r + "," + g + "," + b + ")";
+      document.title = "anim:" + frame;
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  </script>
+</body>
+</html>`;
+
 function buildToneWav(durationSecs = 8, sampleRate = 22050, freq = 440, amp = 0.025): ArrayBuffer {
   const numSamples = durationSecs * sampleRate;
   const dataBytes = numSamples * 2;
@@ -540,6 +566,8 @@ export function startFixtureServer(): FixtureServer {
           return html(AUDIO_HTML5_PAGE);
         case "/audio-webaudio":
           return html(AUDIO_WEBAUDIO_PAGE);
+        case "/anim":
+          return html(ANIM_HTML);
         default:
           return new Response("Not Found", { status: 404 });
       }
