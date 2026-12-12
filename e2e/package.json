@@ -6,7 +6,9 @@
   "scripts": {
     "setup": "bash scripts/build-libghostty-vt.sh",
     "build:harness": "cargo build --manifest-path harness/Cargo.toml",
-    "test": "bun test"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "test:perf": "SUNAMI_PERF=1 bun test tests/perf-budgets.test.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5"

@@ -7,6 +7,7 @@ export interface VtProfile {
   allowFile?: boolean;
   allowTempFile?: string | null;
   storageLimitBytes?: number;
+  allowKittyGraphics?: boolean;
   allowKittyKeyboard?: boolean;
   allowMousePixels?: boolean;
 }
@@ -296,6 +297,14 @@ export class TerminalHarness {
     return this.#call("status");
   }
 
+  async osc52(): Promise<string[]> {
+    return this.#call("osc52");
+  }
+
+  async signal(sig: "SIGINT" | "SIGTERM" | "SIGHUP"): Promise<void> {
+    await this.#call("signal", { signal: sig });
+  }
+
   async dumpArtifacts(dir: string): Promise<DumpArtifactsResult> {
     return this.#call("dump_artifacts", { dir });
   }
@@ -324,12 +333,13 @@ export class TerminalHarness {
     check: () => Promise<T | false | null | undefined>,
     label: string,
     timeoutMs = DEFAULT_TIMEOUT_MS,
+    pollIntervalMs = POLL_INTERVAL_MS,
   ): Promise<T> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const value = await check();
       if (value) return value;
-      await Bun.sleep(POLL_INTERVAL_MS);
+      await Bun.sleep(pollIntervalMs);
     }
     const snap = await this.screen().catch(() => null);
     const placements = await this.placements().catch(() => []);
@@ -341,25 +351,40 @@ export class TerminalHarness {
     );
   }
 
-  async waitForText(pattern: string | RegExp, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<ScreenSnapshot> {
-    return this.waitFor(async () => {
-      const snap = await this.screen();
-      const matched =
-        typeof pattern === "string" ? snap.text.includes(pattern) : pattern.test(snap.text);
-      return matched ? snap : false;
-    }, `screen text ${String(pattern)}`, timeoutMs);
+  async waitForText(
+    pattern: string | RegExp,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    pollIntervalMs = POLL_INTERVAL_MS,
+  ): Promise<ScreenSnapshot> {
+    return this.waitFor(
+      async () => {
+        const snap = await this.screen();
+        const matched =
+          typeof pattern === "string" ? snap.text.includes(pattern) : pattern.test(snap.text);
+        return matched ? snap : false;
+      },
+      `screen text ${String(pattern)}`,
+      timeoutMs,
+      pollIntervalMs,
+    );
   }
 
   async waitForTextGone(
     pattern: string | RegExp,
     timeoutMs = DEFAULT_TIMEOUT_MS,
+    pollIntervalMs = POLL_INTERVAL_MS,
   ): Promise<ScreenSnapshot> {
-    return this.waitFor(async () => {
-      const snap = await this.screen();
-      const matched =
-        typeof pattern === "string" ? snap.text.includes(pattern) : pattern.test(snap.text);
-      return !matched ? snap : false;
-    }, `screen text gone ${String(pattern)}`, timeoutMs);
+    return this.waitFor(
+      async () => {
+        const snap = await this.screen();
+        const matched =
+          typeof pattern === "string" ? snap.text.includes(pattern) : pattern.test(snap.text);
+        return !matched ? snap : false;
+      },
+      `screen text gone ${String(pattern)}`,
+      timeoutMs,
+      pollIntervalMs,
+    );
   }
 
   async waitForPixel(
@@ -368,14 +393,20 @@ export class TerminalHarness {
     rgb: [number, number, number],
     tolerance = 20,
     timeoutMs = DEFAULT_TIMEOUT_MS,
+    pollIntervalMs = POLL_INTERVAL_MS,
   ): Promise<PixelSample> {
     let lastSample: PixelSample | null = null;
     try {
-      return await this.waitFor(async () => {
-        const sample = await this.pixelAt(xPx, yPx);
-        lastSample = sample;
-        return colorMatches(sample, rgb, tolerance) ? sample : false;
-      }, `pixel at (${xPx}, ${yPx}) ~= rgb(${rgb.join(",")}) ±${tolerance}`, timeoutMs);
+      return await this.waitFor(
+        async () => {
+          const sample = await this.pixelAt(xPx, yPx);
+          lastSample = sample;
+          return colorMatches(sample, rgb, tolerance) ? sample : false;
+        },
+        `pixel at (${xPx}, ${yPx}) ~= rgb(${rgb.join(",")}) ±${tolerance}`,
+        timeoutMs,
+        pollIntervalMs,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new Error(`${msg}\nLast sample at (${xPx}, ${yPx}): ${JSON.stringify(lastSample)}`);
@@ -386,17 +417,31 @@ export class TerminalHarness {
     pred: (placements: PlacementInfo[]) => boolean,
     label: string,
     timeoutMs = DEFAULT_TIMEOUT_MS,
+    pollIntervalMs = POLL_INTERVAL_MS,
   ): Promise<PlacementInfo[]> {
-    return this.waitFor(async () => {
-      const ps = await this.placements();
-      return pred(ps) ? ps : false;
-    }, label, timeoutMs);
+    return this.waitFor(
+      async () => {
+        const ps = await this.placements();
+        return pred(ps) ? ps : false;
+      },
+      label,
+      timeoutMs,
+      pollIntervalMs,
+    );
   }
 
-  async waitForExit(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<ProcessStatus> {
-    return this.waitFor(async () => {
-      const st = await this.status();
-      return !st.alive ? st : false;
-    }, "process exit", timeoutMs);
+  async waitForExit(
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    pollIntervalMs = POLL_INTERVAL_MS,
+  ): Promise<ProcessStatus> {
+    return this.waitFor(
+      async () => {
+        const st = await this.status();
+        return !st.alive ? st : false;
+      },
+      "process exit",
+      timeoutMs,
+      pollIntervalMs,
+    );
   }
 }

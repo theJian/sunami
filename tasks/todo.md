@@ -3,7 +3,7 @@
 Source spec: SPEC-e2e-refactor-safety.md
 
 - [x] T1 Extend `sunami-term-harness` with black-box hooks
-- [ ] T2 Update TypeScript E2E client for black-box execution
+- [x] T2 Update TypeScript E2E client for black-box execution
 - [ ] T3 Migrate SSH reconnect E2E suite to real TTY
 - [ ] T4 Migrate worker recovery E2E suite to CLI
 - [ ] C1 Verify black-box E2E foundation
