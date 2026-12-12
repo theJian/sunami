@@ -104,6 +104,12 @@ struct DumpArtifactsPayload {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SignalPayload {
+    signal: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ClosePayload {
     #[serde(default = "default_close_timeout")]
     timeout_ms: u64,
@@ -186,6 +192,16 @@ fn handle_command(session: &mut Option<PtySession>, req: Request) -> Result<Valu
         "status" => {
             let s = session.as_ref().context("no active session")?;
             Ok(serde_json::to_value(s.status()?)?)
+        }
+        "osc52" => {
+            let s = session.as_ref().context("no active session")?;
+            Ok(serde_json::to_value(s.osc52())?)
+        }
+        "signal" => {
+            let s = session.as_ref().context("no active session")?;
+            let p: SignalPayload = serde_json::from_value(req.payload)?;
+            s.send_signal(&p.signal)?;
+            Ok(json!({}))
         }
         "close" => {
             let p: ClosePayload = serde_json::from_value(req.payload).unwrap_or(ClosePayload {

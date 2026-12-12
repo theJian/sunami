@@ -335,6 +335,38 @@ impl PtySession {
         self.vt.lock().unwrap().dump_artifacts(dir)
     }
 
+    pub fn osc52(&self) -> Vec<String> {
+        self.vt.lock().unwrap().osc52_copies()
+    }
+
+    pub fn send_signal(&self, sig: &str) -> Result<()> {
+        let signum = match sig.trim().to_ascii_uppercase().as_str() {
+            "SIGINT" | "INT" => libc::SIGINT,
+            "SIGTERM" | "TERM" => libc::SIGTERM,
+            "SIGHUP" | "HUP" => libc::SIGHUP,
+            other => bail!("unsupported signal '{other}'"),
+        };
+        if !self.status()?.alive {
+            return Ok(());
+        }
+        let pid = self.pid() as libc::pid_t;
+        let rc = unsafe {
+            let pg_rc = libc::kill(-pid, signum);
+            if pg_rc != 0 {
+                libc::kill(pid, signum)
+            } else {
+                0
+            }
+        };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                return Err(err).context("kill failed");
+            }
+        }
+        Ok(())
+    }
+
     pub fn status(&self) -> Result<ProcessStatus> {
         let mut exit_guard = self.exit_state.lock().unwrap();
         if !exit_guard.exited {
@@ -394,5 +426,64 @@ impl PtySession {
 impl Drop for PtySession {
     fn drop(&mut self) {
         let _ = self.close(500);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_delivers_sigint_and_captures_cleanup_output() {
+        let mut session = PtySession::spawn(
+            &[
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "trap 'printf cleanup_done; exit 0' INT; printf ready; sleep 10".to_string(),
+            ],
+            80,
+            25,
+            10,
+            20,
+            None,
+            &HashMap::new(),
+            &[],
+            VtProfile::default(),
+        )
+        .unwrap();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < ready_deadline {
+            if session.screen().text.contains("ready") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(session.screen().text.contains("ready"));
+
+        session.send_signal("SIGINT").unwrap();
+
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        let mut status = session.status().unwrap();
+        while status.alive && Instant::now() < exit_deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            status = session.status().unwrap();
+        }
+        assert!(!status.alive);
+        assert_eq!(status.exit_code, Some(0));
+
+        let text_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < text_deadline {
+            if session.screen().text.contains("cleanup_done") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            session.screen().text.contains("cleanup_done"),
+            "screen text after SIGINT: {:?}",
+            session.screen().text
+        );
+        let _ = session.close(500);
     }
 }

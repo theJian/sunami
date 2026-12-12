@@ -1,18 +1,27 @@
-# Sunami V1 implementation checklist
+# Todo: Pre-Refactor E2E Regression and Performance Suite
 
-Source spec: SPEC-v1-implementation-review.md
+Source spec: SPEC-e2e-refactor-safety.md
 
-- [x] T1 Honor the selected permission action
-- [x] T2 Select buffers within the requested context
-- [x] T3 Bind page requests to web contents and origin
-- [x] T4 Release private storage after the last buffer closes
-- [x] T5 Preserve the opener when adopting a popup
-- [x] T6 Own and settle pending page prompts
-- [x] T7 Register downloads once and wire their controls
-- [x] T8 Apply blocker mode per buffer
-- [x] T9 Protect active work from idle suspension
-- [x] T10 Close only the terminal that invokes quit-client
-- [x] T11 Reconnect a dropped SSH tunnel
-- [x] T12 Restore pane layout and focus within context
-- [x] T13 Bound worker retries and support manual recovery
-- [x] T14 Deliver frames independently to every viewer
+- [x] T1 Extend `sunami-term-harness` with black-box hooks
+- [ ] T2 Update TypeScript E2E client for black-box execution
+- [ ] T3 Migrate SSH reconnect E2E suite to real TTY
+- [ ] T4 Migrate worker recovery E2E suite to CLI
+- [ ] C1 Verify black-box E2E foundation
+- [ ] T5 Add V1 performance budget E2E suite
+- [ ] C2 Verify release-mode V1 performance budgets
+- [ ] T6 Add terminal protocol compatibility E2E tests
+- [ ] T7 Add viewport rendering invariance E2E tests
+- [ ] T8 Add cold daemon lifecycle CLI E2E tests
+- [ ] T9 Add shared-buffer viewport ownership E2E tests
+- [ ] T10 Add single-page renderer crash E2E tests
+- [ ] C3 Verify Phase 3 runtime E2E suites
+- [ ] T11 Add permissions lifecycle E2E tests
+- [ ] T12 Add page prompt edge-case E2E tests
+- [ ] T13 Add browser security isolation E2E tests
+- [ ] T14 Add session recovery persistence E2E tests
+- [ ] T15 Add non-audible idle-sleeper protection E2E tests
+- [ ] T16 Add config extensibility E2E tests
+- [ ] T17 Add advanced prompt buffer UX E2E tests
+- [ ] T18 Add command coverage edge-case E2E tests
+- [ ] T19 Add internal buffer action E2E tests
+- [ ] C4 Verify complete pre-refactor E2E suite

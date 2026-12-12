@@ -122,6 +122,7 @@ pub struct VtProfile {
     pub allow_file: bool,
     pub allow_temp_file: Option<String>,
     pub storage_limit_bytes: u64,
+    pub allow_kitty_graphics: bool,
     pub allow_kitty_keyboard: bool,
     pub allow_mouse_pixels: bool,
 }
@@ -134,6 +135,7 @@ impl Default for VtProfile {
             allow_file: true,
             allow_temp_file: None,
             storage_limit_bytes: DEFAULT_KITTY_STORAGE_LIMIT,
+            allow_kitty_graphics: true,
             allow_kitty_keyboard: true,
             allow_mouse_pixels: true,
         }
@@ -327,6 +329,31 @@ unsafe extern "C" fn on_size(
 enum FilterStringKind {
     None,
     EscString,
+    DropKittyApc,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OscScanPhase {
+    Idle,
+    AfterEsc,
+    CheckPrefix(Vec<u8>),
+    Collect52(Vec<u8>),
+    IgnoreOsc,
+}
+
+#[derive(Debug, Clone)]
+struct OscScanState {
+    phase: OscScanPhase,
+    pending_esc: bool,
+}
+
+impl Default for OscScanState {
+    fn default() -> Self {
+        Self {
+            phase: OscScanPhase::Idle,
+            pending_esc: false,
+        }
+    }
 }
 
 struct CapturedPlacement {
@@ -348,6 +375,8 @@ pub struct VtTerminal {
     cell_h: u16,
     filter_buf: Vec<u8>,
     filter_string: FilterStringKind,
+    osc52_copies: Vec<String>,
+    osc_scan: OscScanState,
 }
 
 unsafe impl Send for VtTerminal {}
@@ -460,6 +489,8 @@ impl VtTerminal {
             cell_h,
             filter_buf: Vec::new(),
             filter_string: FilterStringKind::None,
+            osc52_copies: Vec::new(),
+            osc_scan: OscScanState::default(),
         };
 
         term.configure()?;
@@ -514,7 +545,11 @@ impl VtTerminal {
                 "OPT_SIZE",
             )?;
 
-            let storage_limit = self.profile.storage_limit_bytes;
+            let storage_limit = if self.profile.allow_kitty_graphics {
+                self.profile.storage_limit_bytes
+            } else {
+                0
+            };
             check_res(
                 ffi::ghostty_terminal_set(
                     self.terminal,
@@ -605,11 +640,109 @@ impl VtTerminal {
         }
     }
 
+    pub fn osc52_copies(&self) -> Vec<String> {
+        self.osc52_copies.clone()
+    }
+
+    fn scan_osc52(&mut self, data: &[u8]) {
+        const MAX_OSC52_BYTES: usize = 256 * 1024;
+        for &b in data {
+            if self.osc_scan.pending_esc {
+                self.osc_scan.pending_esc = false;
+                if b == b'\\' {
+                    let prev = std::mem::replace(&mut self.osc_scan.phase, OscScanPhase::Idle);
+                    if let OscScanPhase::Collect52(buf) = prev {
+                        self.record_osc52(&buf);
+                    }
+                    continue;
+                }
+                if b == b']' {
+                    self.osc_scan.phase = OscScanPhase::CheckPrefix(Vec::with_capacity(3));
+                    continue;
+                }
+                if b == 0x1b {
+                    self.osc_scan.pending_esc = true;
+                    continue;
+                }
+                self.osc_scan.phase = OscScanPhase::Idle;
+                continue;
+            }
+
+            match &mut self.osc_scan.phase {
+                OscScanPhase::Idle => {
+                    if b == 0x1b {
+                        self.osc_scan.phase = OscScanPhase::AfterEsc;
+                    }
+                }
+                OscScanPhase::AfterEsc => {
+                    if b == b']' {
+                        self.osc_scan.phase = OscScanPhase::CheckPrefix(Vec::with_capacity(3));
+                    } else if b != 0x1b {
+                        self.osc_scan.phase = OscScanPhase::Idle;
+                    }
+                }
+                OscScanPhase::CheckPrefix(prefix) => {
+                    if b == 0x07 {
+                        self.osc_scan.phase = OscScanPhase::Idle;
+                    } else if b == 0x1b {
+                        self.osc_scan.pending_esc = true;
+                    } else {
+                        prefix.push(b);
+                        if prefix.len() == 3 {
+                            if prefix.as_slice() == b"52;" {
+                                self.osc_scan.phase = OscScanPhase::Collect52(Vec::new());
+                            } else {
+                                self.osc_scan.phase = OscScanPhase::IgnoreOsc;
+                            }
+                        }
+                    }
+                }
+                OscScanPhase::Collect52(buf) => {
+                    if b == 0x07 {
+                        let prev = std::mem::replace(&mut self.osc_scan.phase, OscScanPhase::Idle);
+                        if let OscScanPhase::Collect52(done) = prev {
+                            self.record_osc52(&done);
+                        }
+                    } else if b == 0x1b {
+                        self.osc_scan.pending_esc = true;
+                    } else if buf.len() < MAX_OSC52_BYTES {
+                        buf.push(b);
+                    } else {
+                        self.osc_scan.phase = OscScanPhase::IgnoreOsc;
+                    }
+                }
+                OscScanPhase::IgnoreOsc => {
+                    if b == 0x07 {
+                        self.osc_scan.phase = OscScanPhase::Idle;
+                    } else if b == 0x1b {
+                        self.osc_scan.pending_esc = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_osc52(&mut self, body: &[u8]) {
+        let Some(semi) = body.iter().position(|&b| b == b';') else {
+            return;
+        };
+        let payload = &body[semi + 1..];
+        if payload == b"?" {
+            return;
+        }
+        if let Some(decoded) = base64_decode(payload) {
+            self.osc52_copies
+                .push(String::from_utf8_lossy(&decoded).into_owned());
+        }
+    }
+
     pub fn feed(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        let needs_filter = !self.profile.allow_kitty_keyboard
+        self.scan_osc52(data);
+        let needs_filter = !self.profile.allow_kitty_graphics
+            || !self.profile.allow_kitty_keyboard
             || !self.profile.allow_mouse_pixels
             || self.profile.xtversion.as_deref() == Some("");
         if !needs_filter {
@@ -625,6 +758,27 @@ impl VtTerminal {
         let mut i = 0usize;
 
         while i < buf.len() {
+            if self.filter_string == FilterStringKind::DropKittyApc {
+                if buf[i] == 0x07 {
+                    self.filter_string = FilterStringKind::None;
+                    i += 1;
+                    continue;
+                }
+                if buf[i] == 0x1b {
+                    if i + 1 >= buf.len() {
+                        self.filter_buf.extend_from_slice(&buf[i..]);
+                        break;
+                    }
+                    if buf[i + 1] == b'\\' {
+                        self.filter_string = FilterStringKind::None;
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
             if self.filter_string == FilterStringKind::EscString {
                 if buf[i] == 0x07 {
                     out.push(buf[i]);
@@ -661,6 +815,20 @@ impl VtTerminal {
             }
 
             match buf[i + 1] {
+                b'_' if !self.profile.allow_kitty_graphics => {
+                    if i + 2 >= buf.len() {
+                        self.filter_buf.extend_from_slice(&buf[i..]);
+                        break;
+                    }
+                    if buf[i + 2] == b'G' {
+                        self.filter_string = FilterStringKind::DropKittyApc;
+                        i += 3;
+                    } else {
+                        out.extend_from_slice(&buf[i..i + 2]);
+                        self.filter_string = FilterStringKind::EscString;
+                        i += 2;
+                    }
+                }
                 b'_' | b']' | b'P' | b'X' | b'^' => {
                     out.extend_from_slice(&buf[i..i + 2]);
                     self.filter_string = FilterStringKind::EscString;
@@ -1825,6 +1993,52 @@ fn parse_mouse_button(name: &str) -> Result<ffi::GhosttyMouseButton> {
     })
 }
 
+fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for &b in input {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            vals.push(0);
+            continue;
+        }
+        if pad > 0 {
+            return None;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 != 0 || pad > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(vals.len() / 4 * 3);
+    for (idx, chunk) in vals.chunks_exact(4).enumerate() {
+        let is_last = (idx + 1) * 4 == vals.len();
+        let n = (u32::from(chunk[0]) << 18)
+            | (u32::from(chunk[1]) << 12)
+            | (u32::from(chunk[2]) << 6)
+            | u32::from(chunk[3]);
+        out.push((n >> 16) as u8);
+        if !is_last || pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if !is_last || pad == 0 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1992,6 +2206,59 @@ mod tests {
         assert_eq!(no_mpx.take_captured_pty_writes(), b"\x1b[?1016;0$y");
         assert!(!no_mpx.modes().mouse_pixels);
         assert!(no_mpx.modes().mouse_sgr);
+    }
+
+    #[test]
+    fn osc52_capture_decodes_st_and_bel_across_chunk_boundaries() {
+        let mut vt = VtTerminal::new(80, 25, 10, 20, None, VtProfile::default()).unwrap();
+        let url = base64_encode(b"http://127.0.0.1:8080/page");
+        let title = base64_encode("Sunami — テスト".as_bytes());
+        // Split ESC ] 5 2 ; and ST terminator across separate feed chunks, ignore query `?` and non-52 OSC.
+        let stream = format!(
+            "\x1b]0;WindowTitle\x07\x1b]52;c;?\x1b\\\x1b]52;c;{url}\x1b\\\x1b]52;p;{title}\x07"
+        );
+        for chunk in stream.as_bytes().chunks(3) {
+            vt.feed(chunk);
+        }
+        assert_eq!(
+            vt.osc52_copies(),
+            vec![
+                "http://127.0.0.1:8080/page".to_string(),
+                "Sunami — テスト".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn allow_kitty_graphics_false_drops_apc_probes_and_preserves_da1() {
+        let mut vt = VtTerminal::new(
+            80,
+            25,
+            10,
+            20,
+            None,
+            VtProfile {
+                allow_kitty_graphics: false,
+                allow_shm: false,
+                allow_file: false,
+                ..VtProfile::default()
+            },
+        )
+        .unwrap();
+        let probe = b"\x1b_Gi=301,a=q,t=d,f=32,s=1,v=1;AAAA\x1b\\\x1b[c";
+        for chunk in probe.chunks(5) {
+            vt.feed(chunk);
+        }
+        let writes = vt.take_captured_pty_writes();
+        let reply = String::from_utf8_lossy(&writes);
+        assert!(
+            !reply.contains("\x1b_G"),
+            "graphics APC reply should not be emitted: {reply:?}"
+        );
+        assert!(
+            reply.contains("\x1b[?") && reply.ends_with('c'),
+            "expected DA1 reply after dropped APC probe: {reply:?}"
+        );
     }
 
     fn base64_encode(input: &[u8]) -> String {
