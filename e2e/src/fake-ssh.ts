@@ -80,8 +80,22 @@ const server = net.createServer((socket) => {
       const firstLine = buf.subarray(0, nlIdx + 1).toString("utf8");
       if (firstLine.startsWith("GET /fixture ")) {
         writeAtomic(path.join(fixtureDir, "served"), String(process.pid));
+        const body =
+          `<!doctype html><html><head><meta charset="utf-8" />` +
+          `<title>SshFixture:${process.pid}</title>` +
+          `<style>html,body{margin:0;width:100%;height:100%;background:#229966;}</style>` +
+          `</head><body>SshFixture:${process.pid}</body></html>`;
+        socket.end(
+          `HTTP/1.1 200 OK\r\n` +
+            `Content-Type: text/html; charset=utf-8\r\n` +
+            `Cache-Control: no-store\r\n` +
+            `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+            `Connection: close\r\n\r\n` +
+            body,
+        );
+      } else {
+        socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
       }
-      socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
       return;
     }
   });

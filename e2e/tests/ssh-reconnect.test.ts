@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { TerminalHarness } from "../src/harness";
 import { withSunamiSession } from "../src/sunami";
 
 function writeExecWrapper(targetPath: string, scriptPath: string): void {
@@ -14,7 +15,7 @@ function writeExecWrapper(targetPath: string, scriptPath: string): void {
 async function waitUntil(
   predicate: () => boolean,
   label: string,
-  timeoutMs = 8000,
+  timeoutMs = 10_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -24,26 +25,29 @@ async function waitUntil(
   throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
 }
 
-function isStatusMatch(
-  disconnected: boolean,
-  message: string,
-): (ev: Record<string, unknown>) => boolean {
-  return (ev) => {
-    const sb = ev.status_bar;
-    if (typeof sb !== "object" || sb === null) return false;
-    const rec = sb as Record<string, unknown>;
-    return (
-      rec.ssh_disconnected === disconnected &&
-      String(rec.echo_message ?? "").includes(message)
-    );
-  };
+async function runPromptCommand(term: TerminalHarness, cmd: string): Promise<void> {
+  await term.press(":");
+  await term.waitForText("Execute Command");
+  await term.type(cmd);
+  await term.press("Enter");
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 describe("sunami SSH reconnect E2E", () => {
   test(
-    "ssh tunnel disconnect, failed/successful reconnect, reload-no-cache, and worker restart proxy re-apply",
+    "ssh tunnel disconnect, failed/successful reconnect, reload-no-cache, and worker restart proxy re-apply via real TTY",
     async () => {
       const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), "sunami-ssh-fixture-"));
+      const trackedPids = new Set<number>();
       try {
         const fakeSsh = path.resolve(import.meta.dir, "../src/fake-ssh.ts");
         writeExecWrapper(path.join(fixtureDir, "ssh"), fakeSsh);
@@ -55,83 +59,81 @@ describe("sunami SSH reconnect E2E", () => {
         await withSunamiSession(
           "ssh-reconnect",
           async (session) => {
-            const ipc = await session.connectIpc();
-            try {
-              ipc.send("attach_window", {
-                cols: 80,
-                rows: 25,
-                cell_w: 10,
-                cell_h: 20,
-                dpr: 1,
-                initial_urls: ["http://127.0.0.1:18765/fixture"],
-                context: { kind: "ssh", host: "fixture", session_id: "test" },
-                ssh_host: "fixture",
-              });
+            const term = await session.open("http://127.0.0.1:18765/fixture", {
+              profile: "ghostty",
+              args: ["--ssh", "fixture"],
+              cols: 100,
+              rows: 25,
+              cellW: 10,
+              cellH: 20,
+            });
 
-              await waitUntil(
-                () => fs.existsSync(servedPath),
-                "initial SSH fixture HTTP request served",
-                12_000,
-              );
-              const oldPid = Number.parseInt(fs.readFileSync(servedPath, "utf8").trim(), 10);
-              expect(oldPid).toBeGreaterThan(1);
+            await term.waitForText("[ssh:fixture]", 15_000);
+            await waitUntil(
+              () => fs.existsSync(servedPath),
+              "initial SSH fixture HTTP request served",
+              12_000,
+            );
+            const oldPid = Number.parseInt(fs.readFileSync(servedPath, "utf8").trim(), 10);
+            expect(oldPid).toBeGreaterThan(1);
+            trackedPids.add(oldPid);
 
-              process.kill(oldPid, "SIGTERM");
-              await ipc.waitForEvent(
-                isStatusMatch(true, "disconnected"),
-                "status_bar ssh_disconnected=true & disconnected",
-              );
+            await term.waitForText(`SshFixture:${oldPid}`, 12_000);
+            await term.waitForPixel(400, 240, [34, 153, 102], 20, 12_000);
 
-              fs.writeFileSync(failPath, "");
-              ipc.send("run_command", { command: "reconnect-ssh", args: [], buffer_id: null });
-              await ipc.waitForEvent(
-                isStatusMatch(true, "failed"),
-                "status_bar ssh_disconnected=true & failed",
-              );
+            process.kill(oldPid, "SIGTERM");
+            await term.waitForText("[SSH DISCONNECTED]", 12_000);
 
-              fs.unlinkSync(failPath);
-              ipc.send("run_command", { command: "reconnect-ssh", args: [], buffer_id: null });
-              await ipc.waitForEvent(
-                isStatusMatch(false, "reconnected"),
-                "status_bar ssh_disconnected=false & reconnected",
-              );
+            fs.writeFileSync(failPath, "");
+            await runPromptCommand(term, "reconnect-ssh");
+            await term.waitForText("SSH reconnect failed", 10_000);
+            expect((await term.screen()).text).toContain("[SSH DISCONNECTED]");
 
-              ipc.send("run_command", { command: "reload-no-cache", args: [], buffer_id: null });
-              await waitUntil(
-                () =>
-                  fs.existsSync(servedPath) &&
-                  fs.readFileSync(servedPath, "utf8").trim() !== String(oldPid),
-                "reload-no-cache re-served via reconnected SSH tunnel",
-              );
-              expect(fs.readFileSync(servedPath, "utf8").trim()).toBe(
-                fs.readFileSync(pidPath, "utf8").trim(),
-              );
+            fs.unlinkSync(failPath);
+            await runPromptCommand(term, "reconnect-ssh");
+            await term.waitForText("SSH tunnel reconnected", 10_000);
+            await term.waitForTextGone("[SSH DISCONNECTED]", 10_000);
 
-              // A freshly restarted engine worker must inherit active SSH partition proxy routes.
-              fs.unlinkSync(servedPath);
-              ipc.send("daemon_status");
-              const status = await ipc.waitForEvent(
-                (ev) => ev.type === "daemon_status_result",
-                "daemon_status_result",
-              );
-              const workerPid = status.engine_pid as number;
-              expect(workerPid).toBeGreaterThan(1);
-              process.kill(workerPid, "SIGTERM");
+            await term.press("R");
+            await waitUntil(
+              () =>
+                fs.existsSync(servedPath) &&
+                fs.readFileSync(servedPath, "utf8").trim() !== String(oldPid),
+              "reload-no-cache re-served via reconnected SSH tunnel",
+            );
+            const newPid = Number.parseInt(fs.readFileSync(servedPath, "utf8").trim(), 10);
+            trackedPids.add(newPid);
+            expect(String(newPid)).toBe(fs.readFileSync(pidPath, "utf8").trim());
+            await term.waitForText(`SshFixture:${newPid}`, 10_000);
+            await term.waitForPixel(400, 240, [34, 153, 102], 20);
 
-              await waitUntil(
-                () => fs.existsSync(servedPath),
-                "restarted engine worker re-fetched SSH fixture",
-                12_000,
-              );
-              expect(fs.readFileSync(servedPath, "utf8").trim()).toBe(
-                fs.readFileSync(pidPath, "utf8").trim(),
-              );
+            // A freshly restarted engine worker must inherit active SSH partition proxy routes.
+            fs.unlinkSync(servedPath);
+            const status = await session.daemonStatus();
+            expect(status.engine_pid).toBeGreaterThan(1);
+            process.kill(status.engine_pid, "SIGTERM");
 
-              ipc.send("daemon_stop");
-              expect(await session.waitForDaemonExit(6000)).toBe(0);
-            } finally {
-              ipc.close();
-            }
+            await term.waitForText("Engine restored", 12_000);
+            await waitUntil(
+              () => fs.existsSync(servedPath),
+              "restarted engine worker re-fetched SSH fixture",
+              12_000,
+            );
+            expect(fs.readFileSync(servedPath, "utf8").trim()).toBe(String(newPid));
+            await term.waitForPixel(400, 240, [34, 153, 102], 20, 12_000);
+
+            await term.type("ZQ");
+            const exited = await term.waitForExit();
+            expect(exited.exitCode).toBe(0);
+            expect(await session.waitForDaemonExit(6000)).toBe(0);
+
+            const after = await term.screen();
+            expect(after.modes.altScreen).toBe(false);
+            expect(after.modes.mouseTracking).toBe(false);
+            expect(after.modes.kittyKeyboard).toBe(0);
+            expect(after.modes.cursorVisible).toBe(true);
+
+            await waitUntil(() => !isPidAlive(newPid), "SSH tunnel process exited cleanly");
           },
           {
             env: {
@@ -141,9 +143,18 @@ describe("sunami SSH reconnect E2E", () => {
           },
         );
       } finally {
+        for (const pid of trackedPids) {
+          if (isPidAlive(pid)) {
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // ignore already-exited PID
+            }
+          }
+        }
         fs.rmSync(fixtureDir, { recursive: true, force: true });
       }
     },
-    30_000,
+    35_000,
   );
 });
