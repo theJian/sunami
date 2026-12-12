@@ -2,8 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { DaemonStatusResult } from "../src/daemon-ipc";
-import { withSunamiSession } from "../src/sunami";
+import { type DaemonStatusResult, withSunamiSession } from "../src/sunami";
 
 function writeExecWrapper(targetPath: string, scriptPath: string): void {
   const execQuoted = process.execPath.replace(/'/g, "'\\''");
@@ -29,70 +28,64 @@ async function runWorkerRecoveryTest(crash: boolean): Promise<void> {
     await withSunamiSession(
       crash ? "worker-recovery-crash" : "worker-recovery-missing",
       async (session) => {
-        const ipc = await session.connectIpc();
-        try {
-          const initial = await ipc.request<DaemonStatusResult>("daemon_status");
-          expect(initial.engine_pid).toBeGreaterThan(1);
+        const initial = await session.daemonStatus();
+        expect(initial.engine_pid).toBeGreaterThan(1);
 
-          if (crash) {
-            fs.writeFileSync(modePath, "crash");
-          } else {
-            fs.unlinkSync(electronBin);
-          }
-          process.kill(initial.engine_pid, "SIGTERM");
-
-          let state: DaemonStatusResult | null = null;
-          const deadline = Date.now() + 8000;
-          while (Date.now() < deadline) {
-            const start = performance.now();
-            state = await ipc.request<DaemonStatusResult>("daemon_status");
-            const elapsed = performance.now() - start;
-            expect(elapsed, "status blocked during backoff").toBeLessThan(450);
-            if (state.recovery_paused) break;
-            await Bun.sleep(40);
-          }
-          expect(state?.recovery_paused, "retry budget must end in a visible pause").toBe(true);
-
-          const startCount = fs
-            .readFileSync(startsPath, "utf8")
-            .split("\n")
-            .filter(Boolean).length;
-          expect(startCount).toBe(crash ? 4 : 1);
-
-          fs.writeFileSync(modePath, "slow");
-          if (!crash) {
-            writeExecWrapper(electronBin, fakeElectron);
-          }
-
-          const reload = await ipc.request<{ ok: boolean }>("run_command", {
-            command: "reload-engine",
-            args: [],
-            buffer_id: null,
-          });
-          expect(reload.ok).toBe(true);
-
-          await Bun.sleep(300);
-          const pingStart = performance.now();
-          await ipc.request<DaemonStatusResult>("daemon_status");
-          expect(performance.now() - pingStart, "status blocked during startup").toBeLessThan(450);
-
-          let alive = false;
-          const aliveDeadline = Date.now() + 5000;
-          while (Date.now() < aliveDeadline) {
-            const st = await ipc.request<DaemonStatusResult>("daemon_status");
-            if (st.engine_alive) {
-              alive = true;
-              break;
-            }
-            await Bun.sleep(30);
-          }
-          expect(alive).toBe(true);
-
-          await ipc.request("daemon_stop");
-          expect(await session.waitForDaemonExit(6000)).toBe(0);
-        } finally {
-          ipc.close();
+        if (crash) {
+          fs.writeFileSync(modePath, "crash");
+        } else {
+          fs.unlinkSync(electronBin);
         }
+        process.kill(initial.engine_pid, "SIGTERM");
+
+        let state: DaemonStatusResult | null = null;
+        const deadline = Date.now() + 8000;
+        while (Date.now() < deadline) {
+          const start = performance.now();
+          state = await session.daemonStatus();
+          const elapsed = performance.now() - start;
+          expect(elapsed, "status blocked during backoff").toBeLessThan(450);
+          if (state.recovery_paused) break;
+          await Bun.sleep(40);
+        }
+        expect(state?.recovery_paused, "retry budget must end in a visible pause").toBe(true);
+
+        const startCount = fs
+          .readFileSync(startsPath, "utf8")
+          .split("\n")
+          .filter(Boolean).length;
+        expect(startCount).toBe(crash ? 4 : 1);
+
+        fs.writeFileSync(modePath, "slow");
+        if (!crash) {
+          writeExecWrapper(electronBin, fakeElectron);
+        }
+
+        const reloadRes = await session.runCli(["cmd", "reload-engine"]);
+        expect(reloadRes.exitCode).toBe(0);
+        const reloadJson = JSON.parse(reloadRes.stdout) as { ok: boolean };
+        expect(reloadJson.ok).toBe(true);
+
+        await Bun.sleep(300);
+        const pingStart = performance.now();
+        await session.daemonStatus();
+        expect(performance.now() - pingStart, "status blocked during startup").toBeLessThan(450);
+
+        let alive = false;
+        const aliveDeadline = Date.now() + 5000;
+        while (Date.now() < aliveDeadline) {
+          const st = await session.daemonStatus();
+          if (st.engine_alive) {
+            alive = true;
+            break;
+          }
+          await Bun.sleep(30);
+        }
+        expect(alive).toBe(true);
+
+        const stopRes = await session.runCli(["daemon", "stop"]);
+        expect(stopRes.exitCode).toBe(0);
+        expect(await session.waitForDaemonExit(6000)).toBe(0);
       },
       { engineDir: fakeEngineDir },
     );
