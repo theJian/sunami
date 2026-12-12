@@ -324,6 +324,7 @@ impl KeymapManager {
             ("d", "internal-delete"),
             ("x", "internal-cancel-download"),
             ("r", "internal-retry-download"),
+            ("s", "internal-toggle-suspend"),
             ("y", "internal-yank"),
             ("q", "delete-current-buffer"),
         ] {
@@ -341,7 +342,7 @@ impl KeymapManager {
             ("C-x 3", "split-vertical"),
             ("C-x 0", "close-pane"),
             ("C-x 1", "close-other-panes"),
-            ("C-x o", "focus-pane-right"),
+            ("C-x o", "focus-next-pane"),
             ("C-g", "follow-hint"),
             ("M-g", "follow-hint-new-buffer"),
             ("C-s", "find-in-page"),

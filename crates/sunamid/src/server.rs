@@ -99,9 +99,13 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
         }
     });
 
+    let idle_secs = app.config.general.sleep_after_seconds.clamp(1, 60);
     let timer_tx = msg_tx.clone();
     tokio::spawn(async move {
-        let mut idle_tick = tokio::time::interval(Duration::from_secs(60));
+        let idle_period = Duration::from_secs(idle_secs);
+        let mut idle_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + idle_period, idle_period);
+        idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut shm_tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
@@ -434,6 +438,9 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
             ServerMsg::Supervisor(SupervisorEvent::Engine(evt)) => {
                 if matches!(&evt, sunami_proto::EngineEvent::EngineReady { .. }) {
                     ready_since = Some(tokio::time::Instant::now());
+                    if engine.is_alive() {
+                        let _ = app.sync_blocklists().await;
+                    }
                     if app.engine_recovering && engine.is_alive() {
                         for (part, proxy) in ssh_mgr.active_routes() {
                             match engine.set_partition_proxy(part, proxy).await {

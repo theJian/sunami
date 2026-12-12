@@ -86,6 +86,7 @@ impl CommandRegistry {
             CommandSpec { name: "focus-pane-down", doc: "Focus pane below.", scope: CommandScope::Global, args_hint: "" },
             CommandSpec { name: "focus-pane-up", doc: "Focus pane above.", scope: CommandScope::Global, args_hint: "" },
             CommandSpec { name: "focus-pane-right", doc: "Focus pane to the right.", scope: CommandScope::Global, args_hint: "" },
+            CommandSpec { name: "focus-next-pane", doc: "Cycle focus to the next split pane.", scope: CommandScope::Global, args_hint: "" },
             CommandSpec { name: "close-pane", doc: "Close the focused split pane.", scope: CommandScope::Global, args_hint: "" },
             CommandSpec { name: "close-other-panes", doc: "Close all panes except the focused pane.", scope: CommandScope::Global, args_hint: "" },
             CommandSpec { name: "balance-panes", doc: "Equalize split pane ratios.", scope: CommandScope::Global, args_hint: "" },

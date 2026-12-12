@@ -153,6 +153,29 @@ impl AutoModeMatcher {
         Self { rules }
     }
 
+    /// Computes `(to_enable, to_disable)` diffs aggregated across rules matching `url`.
+    pub fn matching_diffs(&self, url: &str) -> (Vec<String>, Vec<String>) {
+        let mut to_enable: Vec<String> = Vec::new();
+        let mut to_disable: Vec<String> = Vec::new();
+        for rule in &self.rules {
+            if rule.matches(url) {
+                for m in &rule.enable {
+                    to_disable.retain(|x| x != m);
+                    if !to_enable.contains(m) {
+                        to_enable.push(m.clone());
+                    }
+                }
+                for m in &rule.disable {
+                    to_enable.retain(|x| x != m);
+                    if !to_disable.contains(m) {
+                        to_disable.push(m.clone());
+                    }
+                }
+            }
+        }
+        (to_enable, to_disable)
+    }
+
     /// Computes `(to_enable, to_disable)` relative to `default_modes` for a committed URL.
     pub fn evaluate(&self, url: &str, default_modes: &[String]) -> (Vec<String>, Vec<String>) {
         let mut desired: Vec<String> = default_modes.to_vec();

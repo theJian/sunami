@@ -906,4 +906,354 @@ mod tests {
             ResolveResult::Exact("vi-normal-mode".to_string())
         );
     }
+
+    #[test]
+    fn prompt_raw_url_priority_leading_space_hints_file_raw_and_shift_tab() {
+        use crate::prompt::{
+            PromptActionKind, PromptCandidate, PromptKind, PromptOutcome, PromptSession,
+        };
+        use sunami_proto::{KeyCode, KeyEvent, KeyEventKind, Modifiers, RuntimeGen};
+
+        let key = |code| KeyEvent {
+            code,
+            modifiers: Modifiers::none(),
+            kind: KeyEventKind::Press,
+            text: None,
+        };
+
+        // 1. SetUrl prioritizes edited raw URL over matching open buffer unless Down is pressed.
+        let cands = vec![PromptCandidate {
+            id: "buf_1".into(),
+            primary: "Sub".into(),
+            secondary: "http://127.0.0.1/page/sub".into(),
+            source_label: "Open Buffer".into(),
+            hint_code: None,
+            payload: serde_json::json!({ "url": "http://127.0.0.1/page/sub" }),
+        }];
+        let mut set_url = PromptSession::new(
+            PromptKind::SetUrl {
+                new_buffer: false,
+                background: false,
+            },
+            "Open URL",
+            "http://127.0.0.1/page/sub",
+            cands.clone(),
+            PromptActionKind::NavigateCurrent,
+            vec![],
+        );
+        for _ in 0..4 {
+            set_url.handle_key(&key(KeyCode::Backspace));
+        }
+        assert_eq!(set_url.input, "http://127.0.0.1/page");
+        match set_url.handle_key(&key(KeyCode::Enter)) {
+            PromptOutcome::Execute { action, targets, .. } => {
+                assert_eq!(action, PromptActionKind::NavigateCurrent);
+                assert_eq!(
+                    targets[0].payload.get("url").and_then(|v| v.as_str()),
+                    Some("http://127.0.0.1/page")
+                );
+            }
+            other => panic!("expected raw URL Execute, got {other:?}"),
+        }
+
+        // Pressing Down picks the candidate suggestion below RawInput.
+        let mut set_url_pick = PromptSession::new(
+            PromptKind::SetUrl {
+                new_buffer: false,
+                background: false,
+            },
+            "Open URL",
+            "page",
+            cands,
+            PromptActionKind::NavigateCurrent,
+            vec![],
+        );
+        set_url_pick.handle_key(&key(KeyCode::Down));
+        match set_url_pick.handle_key(&key(KeyCode::Enter)) {
+            PromptOutcome::Execute { targets, .. } => {
+                assert_eq!(targets[0].id, "buf_1");
+            }
+            other => panic!("expected candidate Execute, got {other:?}"),
+        }
+
+        // 2. FollowHint leading space disables auto-follow and lets fuzzy search match.
+        let mut hints = PromptSession::new(
+            PromptKind::FollowHint {
+                buffer_id: BufferId(1),
+                new_tab: false,
+                copy_only: false,
+            },
+            "Follow Hint",
+            "",
+            vec![PromptCandidate {
+                id: "h1".into(),
+                primary: "Alpha Link".into(),
+                secondary: "http://example.com".into(),
+                source_label: "Hint".into(),
+                hint_code: Some("a".into()),
+                payload: serde_json::json!({ "hint_id": 1 }),
+            }],
+            PromptActionKind::ClickHint { new_tab: false },
+            vec![],
+        );
+        assert!(matches!(hints.insert_text(" a"), PromptOutcome::LiveInputChanged(_)));
+        assert!(matches!(hints.handle_key(&key(KeyCode::Enter)), PromptOutcome::Execute { .. }));
+
+        // 3. FileChooser allows raw path submission when candidate list is empty.
+        let mut chooser = PromptSession::new(
+            PromptKind::FileChooser {
+                runtime_gen: RuntimeGen(1),
+                req_id: 1,
+                buffer_id: BufferId(1),
+                multiple: false,
+            },
+            "Choose File",
+            "",
+            vec![],
+            PromptActionKind::SubmitFiles,
+            vec![],
+        );
+        chooser.insert_text("/tmp/upload.txt");
+        match chooser.handle_key(&key(KeyCode::Enter)) {
+            PromptOutcome::Execute { action, input, .. } => {
+                assert_eq!(action, PromptActionKind::SubmitFiles);
+                assert_eq!(input, "/tmp/upload.txt");
+            }
+            other => panic!("expected FileChooser raw submit, got {other:?}"),
+        }
+
+        // 4. BackTab / Shift+Tab moves back and unmarks.
+        let mut multi = PromptSession::new(
+            PromptKind::SwitchBuffer,
+            "Switch Buffer",
+            "",
+            vec![
+                PromptCandidate {
+                    id: "b1".into(),
+                    primary: "One".into(),
+                    secondary: String::new(),
+                    source_label: "Buffer".into(),
+                    hint_code: None,
+                    payload: serde_json::json!({}),
+                },
+                PromptCandidate {
+                    id: "b2".into(),
+                    primary: "Two".into(),
+                    secondary: String::new(),
+                    source_label: "Buffer".into(),
+                    hint_code: None,
+                    payload: serde_json::json!({}),
+                },
+            ],
+            PromptActionKind::SwitchBuffer,
+            vec![],
+        );
+        multi.handle_key(&key(KeyCode::Tab));
+        assert!(multi.marked_ids.contains("b1"));
+        multi.handle_key(&key(KeyCode::BackTab));
+        assert!(!multi.marked_ids.contains("b1"));
+    }
+
+    #[tokio::test]
+    async fn app_close_pane_reader_mode_manual_modes_and_background_hint() {
+        use std::sync::Arc;
+        use sunami_proto::EngineEvent;
+
+        use crate::{
+            app::BrowserApp,
+            engine::{MockCall, MockEngineAdapter},
+            storage::SqliteStore,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockEngineAdapter::new());
+        let mut app = BrowserApp::new(
+            mock.clone(),
+            dir.path().into(),
+            dir.path().into(),
+            SqliteStore::open_in_memory().unwrap(),
+        )
+        .unwrap();
+
+        let (wid, _) = app
+            .attach_window(
+                80,
+                25,
+                10,
+                20,
+                1.0,
+                vec!["https://example.test/start".into()],
+                StorageContext::Profile {
+                    name: "default".into(),
+                },
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        let bid = app.windows[&wid].last_focused_web_buffer.unwrap();
+        let first_pane = app.windows[&wid].pane_tree.focused_pane;
+        let rg = app.buffers[&bid].active_runtime.unwrap();
+
+        // Split and close restores viewport ownership to the surviving pane.
+        app.run_named_command(Some(wid), None, "split-vertical", &[])
+            .await
+            .unwrap();
+        assert_ne!(app.windows[&wid].pane_tree.focused_pane, first_pane);
+        app.run_named_command(Some(wid), None, "close-pane", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            app.viewport_owners.owner(bid),
+            Some((wid, app.windows[&wid].pane_tree.focused_pane))
+        );
+
+        // Manual dark-mode and no-script-mode survive reload NavigationCommitted, and dark CSS re-inserts.
+        let (ok, msg, _, _) = app
+            .run_named_command(Some(wid), None, "toggle-dark-mode", &[])
+            .await
+            .unwrap();
+        assert!(ok && msg == "dark-mode enabled");
+        let (ok, next_msg, _, _) = app
+            .run_named_command(Some(wid), None, "scroll-down", &[])
+            .await
+            .unwrap();
+        assert!(ok);
+        assert_eq!(next_msg, "executed scroll-down");
+        assert!(app.windows[&wid].echo_message.is_none());
+        app.run_named_command(Some(wid), None, "toggle-no-script-mode", &[])
+            .await
+            .unwrap();
+        mock.clear_calls();
+        app.handle_engine_event(EngineEvent::NavigationCommitted {
+            buffer_id: bid,
+            runtime_gen: rg,
+            url: "https://example.test/start".into(),
+            is_in_page: false,
+        })
+        .await
+        .unwrap();
+        assert!(app.buffers[&bid].has_mode("dark-mode"));
+        assert!(app.buffers[&bid].has_mode("no-script-mode"));
+        assert!(
+            mock.calls()
+                .iter()
+                .any(|c| matches!(c, MockCall::InsertCss { buffer_id, .. } if *buffer_id == bid))
+        );
+
+        // Reader mode keeps history/URL clean on data:text/html and restores origin URL on toggle off.
+        mock.clear_calls();
+        app.run_named_command(Some(wid), None, "toggle-reader-mode", &[])
+            .await
+            .unwrap();
+        assert!(app.buffers[&bid].has_mode("reader-mode"));
+        app.handle_engine_event(EngineEvent::NavigationCommitted {
+            buffer_id: bid,
+            runtime_gen: rg,
+            url: "data:text/html;charset=utf-8,reader".into(),
+            is_in_page: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.buffers[&bid].url, "https://example.test/start");
+        app.run_named_command(Some(wid), None, "toggle-reader-mode", &[])
+            .await
+            .unwrap();
+        assert!(mock.calls().iter().any(|c| matches!(
+            c,
+            MockCall::Navigate { url, .. } if url == "https://example.test/start"
+        )));
+
+        // Background hint open (popup_id: None, disposition: "background-tab") does not steal focus.
+        app.handle_engine_event(EngineEvent::OpenPopupRequested {
+            popup_id: None,
+            parent_buffer_id: bid,
+            runtime_gen: rg,
+            url: "https://example.test/bg".into(),
+            disposition: "background-tab".into(),
+            partition: "persist:profile_default".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.buffers.len(), 2);
+        assert_eq!(app.windows[&wid].last_focused_web_buffer, Some(bid));
+    }
+
+    #[test]
+    fn file_chooser_raw_path_priority_and_downloads_basename_display() {
+        use crate::command::CommandRegistry;
+        use crate::internal_buffers::{InternalRowAction, build_internal_buffer_view};
+        use crate::keymap::{KeymapManager, KeymapScheme};
+        use crate::prompt::{PromptActionKind, PromptCandidate, PromptKind, PromptOutcome, PromptSession};
+        use crate::storage::DownloadRecord;
+        use sunami_proto::{DownloadState, InternalBufferKind, KeyCode, KeyEvent, KeyEventKind, Modifiers};
+
+        let mut chooser = PromptSession::new(
+            PromptKind::FileChooser {
+                runtime_gen: RuntimeGen(1),
+                req_id: 9,
+                buffer_id: BufferId(1),
+                multiple: false,
+            },
+            "Choose File",
+            "",
+            vec![PromptCandidate {
+                id: "/home/user/tmp/other.txt".into(),
+                primary: "other.txt".into(),
+                secondary: "/home/user/tmp/other.txt".into(),
+                source_label: "File".into(),
+                hint_code: None,
+                payload: serde_json::json!({ "path": "/home/user/tmp/other.txt" }),
+            }],
+            PromptActionKind::SubmitFiles,
+            vec![],
+        );
+        let typed_path = "/tmp/hello-upload.txt";
+        chooser.insert_text(typed_path);
+        let outcome = chooser.handle_key(&KeyEvent {
+            code: KeyCode::Enter,
+            modifiers: Modifiers::none(),
+            kind: KeyEventKind::Press,
+            text: None,
+        });
+        match outcome {
+            PromptOutcome::Execute { action, targets, .. } => {
+                assert_eq!(action, PromptActionKind::SubmitFiles);
+                assert_eq!(
+                    targets[0].payload.get("path").and_then(|v| v.as_str()),
+                    Some(typed_path)
+                );
+            }
+            other => panic!("unexpected FileChooser outcome: {other:?}"),
+        }
+
+        let dl = DownloadRecord {
+            id: "dl_1".into(),
+            context: StorageContext::Profile { name: "default".into() },
+            source: Some(BufferId(1)),
+            url: "http://127.0.0.1/download-slow".into(),
+            save_path: "/very/long/isolated/temp/dir/Downloads/test-dl.txt".into(),
+            total_bytes: Some(12),
+            received_bytes: 12,
+            state: DownloadState::Completed,
+            started_at: 1,
+        };
+        let cmds = CommandRegistry::new();
+        let km = KeymapManager::new(KeymapScheme::Vi);
+        let view = build_internal_buffer_view(
+            InternalBufferKind::Downloads,
+            &[],
+            None,
+            &cmds,
+            &km,
+            &[dl],
+            &[],
+        );
+        assert!(view.lines[2].contains("test-dl.txt"));
+        assert!(!view.lines[2].contains("/very/long/isolated/temp/dir/Downloads/"));
+        assert!(matches!(
+            &view.yank_actions[2],
+            InternalRowAction::YankText(p) if p == "/very/long/isolated/temp/dir/Downloads/test-dl.txt"
+        ));
+    }
 }

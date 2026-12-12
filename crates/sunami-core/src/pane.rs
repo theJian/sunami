@@ -474,6 +474,20 @@ impl PaneTree {
             .collect()
     }
 
+    pub fn focus_next(&mut self) -> Option<PaneId> {
+        let leaves = self.root.leaves();
+        if leaves.len() <= 1 {
+            return None;
+        }
+        let pos = leaves
+            .iter()
+            .position(|l| l.id == self.focused_pane)
+            .unwrap_or(0);
+        let next_id = leaves[(pos + 1) % leaves.len()].id;
+        self.focused_pane = next_id;
+        Some(next_id)
+    }
+
     pub fn focus_direction(&mut self, dir: Direction) -> Option<PaneId> {
         let cur = self.focused_leaf().cell_rect;
         let cur_cx = f32::from(cur.col) + f32::from(cur.cols) * 0.5;

@@ -131,6 +131,13 @@ pub enum PromptOutcome {
     Cancelled,
 }
 
+/// Reference to either a static candidate or the dynamic raw URL input row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilteredRef {
+    RawInput,
+    Candidate(usize),
+}
+
 /// Interactive multi-source fuzzy Prompt Buffer state.
 #[derive(Debug, Clone)]
 pub struct PromptSession {
@@ -139,7 +146,7 @@ pub struct PromptSession {
     pub input: String,
     pub cursor_pos: usize,
     pub candidates: Vec<PromptCandidate>,
-    pub filtered: Vec<(usize, i32)>,
+    pub filtered: Vec<(FilteredRef, i32)>,
     pub selected_idx: usize,
     pub scroll_offset: usize,
     pub max_rows: u16,
@@ -169,6 +176,7 @@ impl PromptSession {
                 | PromptKind::FindInPage { .. }
                 | PromptKind::SetBookmark { .. }
                 | PromptKind::JsDialogPrompt { .. }
+                | PromptKind::FileChooser { .. }
         );
         let mut session = Self {
             kind,
@@ -194,6 +202,7 @@ impl PromptSession {
 
     pub fn refilter(&mut self) {
         self.filtered.clear();
+        let leading_space = self.input.starts_with(' ');
         for (idx, c) in self.candidates.iter().enumerate() {
             let search_primary = if let Some(code) = &c.hint_code {
                 format!("{code} {}", c.primary)
@@ -201,8 +210,10 @@ impl PromptSession {
                 c.primary.clone()
             };
             if let Some(mut score) = fuzzy_score(&self.input, &search_primary, &c.secondary) {
-                // Exact/prefix hint code gets strong priority boost during FollowHint.
+                // Exact/prefix hint code gets strong priority boost during FollowHint
+                // unless user prefixed with space to force fuzzy text/URL filtering.
                 if let Some(code) = &c.hint_code
+                    && !leading_space
                     && !self.input.is_empty()
                 {
                     let q = self.input.trim().to_ascii_lowercase();
@@ -213,12 +224,25 @@ impl PromptSession {
                         score += 1_500;
                     }
                 }
-                self.filtered.push((idx, score));
+                self.filtered.push((FilteredRef::Candidate(idx), score));
             }
         }
         if !self.input.trim().is_empty() {
-            self.filtered
-                .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            self.filtered.sort_by(|a, b| {
+                b.1.cmp(&a.1).then_with(|| match (a.0, b.0) {
+                    (FilteredRef::Candidate(ia), FilteredRef::Candidate(ib)) => ia.cmp(&ib),
+                    (FilteredRef::RawInput, _) => std::cmp::Ordering::Less,
+                    (_, FilteredRef::RawInput) => std::cmp::Ordering::Greater,
+                })
+            });
+        }
+        let trimmed = self.input.trim();
+        if !trimmed.is_empty()
+            && (matches!(self.kind, PromptKind::SetUrl { .. })
+                || (matches!(self.kind, PromptKind::FileChooser { .. })
+                    && (trimmed.starts_with('/') || trimmed.starts_with('~'))))
+        {
+            self.filtered.insert(0, (FilteredRef::RawInput, i32::MAX));
         }
         if self.selected_idx >= self.filtered.len() {
             self.selected_idx = 0;
@@ -230,7 +254,12 @@ impl PromptSession {
     pub fn matching_hint_ids(&self) -> Vec<u32> {
         self.filtered
             .iter()
-            .filter_map(|(idx, _)| self.candidates[*idx].payload.get("hint_id")?.as_u64())
+            .filter_map(|(r, _)| match r {
+                FilteredRef::Candidate(idx) => {
+                    self.candidates[*idx].payload.get("hint_id")?.as_u64()
+                }
+                FilteredRef::RawInput => None,
+            })
             .filter_map(|id| u32::try_from(id).ok())
             .collect()
     }
@@ -284,14 +313,16 @@ impl PromptSession {
                 self.move_selection(1);
                 PromptOutcome::Continue
             }
-            (KeyCode::BackTab, _) => {
+            (KeyCode::BackTab, _) | (KeyCode::Tab, _) => {
                 self.move_selection(-1);
                 self.toggle_mark_current();
                 PromptOutcome::Continue
             }
             (KeyCode::Char('a'), m) if m.alt => {
-                for (idx, _) in &self.filtered {
-                    self.marked_ids.insert(self.candidates[*idx].id.clone());
+                for (r, _) in &self.filtered {
+                    if let FilteredRef::Candidate(idx) = r {
+                        self.marked_ids.insert(self.candidates[*idx].id.clone());
+                    }
                 }
                 PromptOutcome::Continue
             }
@@ -426,6 +457,7 @@ impl PromptSession {
         if let PromptKind::FollowHint { .. } = self.kind
             && self.auto_follow_hints
             && self.marked_ids.is_empty()
+            && !self.input.starts_with(' ')
             && !self.input.trim().is_empty()
         {
             let q = self.input.trim().to_ascii_lowercase();
@@ -458,8 +490,35 @@ impl PromptSession {
         PromptOutcome::LiveInputChanged(self.input.clone())
     }
 
+    fn resolve_ref(&self, r: FilteredRef) -> PromptCandidate {
+        match r {
+            FilteredRef::Candidate(idx) => self.candidates[idx].clone(),
+            FilteredRef::RawInput => match self.kind {
+                PromptKind::FileChooser { .. } => {
+                    let path = self.input.trim();
+                    PromptCandidate {
+                        id: "__raw_file_input".to_string(),
+                        primary: path.to_string(),
+                        secondary: "File path".to_string(),
+                        source_label: "Path".to_string(),
+                        hint_code: None,
+                        payload: serde_json::json!({ "path": path }),
+                    }
+                }
+                _ => PromptCandidate {
+                    id: "__raw_url_input".to_string(),
+                    primary: self.input.clone(),
+                    secondary: "Navigate / Search".to_string(),
+                    source_label: "URL".to_string(),
+                    hint_code: None,
+                    payload: serde_json::json!({ "url": self.input }),
+                },
+            },
+        }
+    }
+
     fn toggle_mark_current(&mut self) {
-        if let Some((idx, _)) = self.filtered.get(self.selected_idx) {
+        if let Some((FilteredRef::Candidate(idx), _)) = self.filtered.get(self.selected_idx) {
             let id = self.candidates[*idx].id.clone();
             if !self.marked_ids.insert(id.clone()) {
                 self.marked_ids.remove(&id);
@@ -492,8 +551,8 @@ impl PromptSession {
                 .filter(|c| self.marked_ids.contains(&c.id))
                 .cloned()
                 .collect()
-        } else if let Some((idx, _)) = self.filtered.get(self.selected_idx) {
-            vec![self.candidates[*idx].clone()]
+        } else if let Some((r, _)) = self.filtered.get(self.selected_idx) {
+            vec![self.resolve_ref(*r)]
         } else if self.allow_raw_input {
             vec![]
         } else {
@@ -553,19 +612,21 @@ impl PromptSession {
             .enumerate()
             .skip(self.scroll_offset)
             .take(visible_cap)
-            .map(|(pos, (cand_idx, _))| {
-                let c = &self.candidates[*cand_idx];
+            .map(|(pos, (r, _))| {
+                let c = self.resolve_ref(*r);
                 let primary = if let Some(code) = &c.hint_code {
                     format!("[{code}] {}", c.primary)
                 } else {
-                    c.primary.clone()
+                    c.primary
                 };
+                let marked =
+                    matches!(r, FilteredRef::Candidate(_)) && self.marked_ids.contains(&c.id);
                 PromptCandidateSnapshot {
-                    id: c.id.clone(),
+                    id: c.id,
                     primary,
-                    secondary: c.secondary.clone(),
-                    source_label: c.source_label.clone(),
-                    marked: self.marked_ids.contains(&c.id),
+                    secondary: c.secondary,
+                    source_label: c.source_label,
+                    marked,
                     selected: pos == self.selected_idx,
                 }
             })

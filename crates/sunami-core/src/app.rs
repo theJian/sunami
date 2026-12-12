@@ -97,6 +97,7 @@ pub struct BrowserApp<E: EngineAdapter> {
     pub engine: Arc<E>,
     pub engine_display_scale: f64,
     pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
     pub config: Config,
     pub user_scripts: Vec<UserScript>,
     pub user_styles: Vec<UserStyle>,
@@ -147,6 +148,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             engine,
             engine_display_scale: 1.0,
             config_dir,
+            data_dir,
             config: bundle.config,
             user_scripts: bundle.user_scripts,
             user_styles: bundle.user_styles,
@@ -558,6 +560,43 @@ impl<E: EngineAdapter> BrowserApp<E> {
         Ok(())
     }
 
+    pub async fn sync_blocklists(&self) -> Result<usize> {
+        let mut rules = Vec::new();
+        for dir in [
+            self.data_dir.join("blocklists"),
+            self.config_dir.join("blocklists"),
+        ] {
+            if !dir.exists() {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = rd
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "txt"))
+                .collect();
+            files.sort();
+            for path in files {
+                if let Ok(raw) = std::fs::read_to_string(&path) {
+                    for line in raw.lines() {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty()
+                            && !trimmed.starts_with('!')
+                            && !trimmed.starts_with('#')
+                        {
+                            rules.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let count = rules.len();
+        self.engine.update_blocker_rules(rules).await?;
+        Ok(count)
+    }
+
     pub async fn focus_buffer_in_window(
         &mut self,
         window_id: WindowId,
@@ -566,20 +605,59 @@ impl<E: EngineAdapter> BrowserApp<E> {
         if !self.buffers.contains_key(&buffer_id) {
             return Ok(());
         }
-        let pane_id = if let Some(win) = self.windows.get_mut(&window_id) {
+        let now = Utc::now().timestamp();
+        let (pane_id, prev_buf_id) = if let Some(win) = self.windows.get_mut(&window_id) {
             let leaf = win.pane_tree.focused_leaf_mut();
+            let prev = match leaf.target {
+                PaneTarget::WebBuffer(id) if id != buffer_id => Some(id),
+                _ => None,
+            };
             leaf.target = PaneTarget::WebBuffer(buffer_id);
             win.last_focused_web_buffer = Some(buffer_id);
-            leaf.id
+            (leaf.id, prev)
         } else {
             return Ok(());
         };
-        if let Some(buf) = self.buffers.get_mut(&buffer_id) {
-            buf.last_active_at = Utc::now().timestamp();
+        if let Some(prev_id) = prev_buf_id
+            && let Some(prev_buf) = self.buffers.get_mut(&prev_id)
+        {
+            prev_buf.last_active_at = now;
         }
+        if let Some(prev_id) = prev_buf_id
+            && self.viewport_owners.is_owner(prev_id, window_id, pane_id)
+        {
+            let other_owner = self.windows.iter().find_map(|(&wid, win)| {
+                win.pane_tree.root.leaves().into_iter().find_map(|leaf| {
+                    (leaf.target == PaneTarget::WebBuffer(prev_id)
+                        && (wid, leaf.id) != (window_id, pane_id))
+                        .then_some((wid, leaf.id))
+                })
+            });
+            if let Some((other_wid, other_pid)) = other_owner {
+                self.viewport_owners
+                    .set_owner(prev_id, other_wid, other_pid);
+                self.ensure_pane_buffer_awake(other_wid, other_pid).await?;
+            } else {
+                self.viewport_owners.remove_buffer(prev_id);
+            }
+        }
+        if let Some(buf) = self.buffers.get_mut(&buffer_id) {
+            buf.last_active_at = now;
+        }
+        let had_runtime = self
+            .buffers
+            .get(&buffer_id)
+            .and_then(|b| b.active_runtime)
+            .is_some();
         self.viewport_owners.set_owner(buffer_id, window_id, pane_id);
         self.ensure_pane_buffer_awake(window_id, pane_id).await?;
         self.reconcile_visibility_and_painting().await?;
+        if had_runtime
+            && let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
+        {
+            let _ = self.engine.request_full_frame(buffer_id, rg).await;
+        }
+        let _ = self.run_idle_sleep_sweep(now).await;
         Ok(())
     }
 
@@ -588,6 +666,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
         window_id: WindowId,
         key: KeyEvent,
     ) -> Result<Vec<AppEffect>> {
+        let cleared_echo = if key.kind != KeyEventKind::Release {
+            self.windows
+                .get_mut(&window_id)
+                .is_some_and(|w| w.echo_message.take().is_some())
+        } else {
+            false
+        };
+
         // Prompt Buffer owns all keyboard input while open.
         if self
             .windows
@@ -683,7 +769,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
                             .await?;
                     }
                 }
-                Ok(vec![])
+                Ok(if cleared_echo {
+                    vec![AppEffect::RenderWindow(window_id)]
+                } else {
+                    vec![]
+                })
             }
         }
     }
@@ -837,14 +927,37 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 Ok(vec![AppEffect::RenderWindow(window_id)])
             }
             PromptOutcome::Cancelled => {
-                let kind = self.take_prompt(window_id)
-                    .map(|p| p.kind);
-                if let Some(PromptKind::FollowHint { buffer_id, .. }) = kind
-                    && let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
-                {
-                    let _ = self.engine.clear_hints(buffer_id, rg).await;
-                } else if let Some(kind) = kind {
-                    self.dismiss_page_request(kind).await;
+                let kind = self.take_prompt(window_id).map(|p| p.kind);
+                match kind {
+                    Some(PromptKind::FollowHint { buffer_id, .. }) => {
+                        if let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
+                        {
+                            let _ = self.engine.clear_hints(buffer_id, rg).await;
+                        }
+                    }
+                    Some(PromptKind::FindInPage { buffer_id, forward }) => {
+                        if let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
+                        {
+                            let _ = self
+                                .engine
+                                .find_in_page(
+                                    buffer_id,
+                                    rg,
+                                    FindQuery {
+                                        text: String::new(),
+                                        forward,
+                                        match_case: false,
+                                        find_next: false,
+                                        stop: true,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                    Some(kind) => {
+                        self.dismiss_page_request(kind).await;
+                    }
+                    None => {}
                 }
                 self.recompute_window_layout(window_id);
                 Ok(vec![AppEffect::RenderWindow(window_id)])
@@ -892,6 +1005,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 if let Some(bid) = self.focused_web_buffer_id(window_id) {
                     self.navigate_buffer(bid, &url).await?;
                     effects.push(AppEffect::SaveSession);
+                } else {
+                    let ctx = self.window_context(window_id);
+                    let (_, mut open_eff) = self.open_urls(vec![url], ctx, false).await?;
+                    effects.append(&mut open_eff);
                 }
             }
             PromptActionKind::OpenNewBuffer { background } => {
@@ -1048,10 +1165,15 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     let paths: Vec<PathBuf> = if !targets.is_empty() {
                         targets
                             .iter()
-                            .filter_map(|t| t.payload.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
+                            .filter_map(|t| {
+                                t.payload
+                                    .get("path")
+                                    .and_then(|p| p.as_str())
+                                    .map(expand_tilde_path)
+                            })
                             .collect()
                     } else if !input.trim().is_empty() {
-                        vec![PathBuf::from(input.trim())]
+                        vec![expand_tilde_path(input.trim())]
                     } else {
                         vec![]
                     };
@@ -1160,6 +1282,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 None,
                 vec![],
             ));
+        }
+        if let Some(win) = self.windows.get_mut(&wid) {
+            win.echo_message = None;
         }
         let effects = self
             .execute_command_effects(wid, buffer_override, command, args)
@@ -1270,6 +1395,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         effects.append(&mut eff);
                     } else if let Some(bid) = target_buf_id {
                         self.navigate_buffer(bid, &resolved).await?;
+                    } else {
+                        let ctx = self.window_context(window_id);
+                        let (_, mut eff) = self.open_urls(vec![resolved], ctx, false).await?;
+                        effects.append(&mut eff);
                     }
                 } else {
                     let prefill = if command == "set-url-prefill" {
@@ -1329,6 +1458,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         effects.append(&mut eff);
                     } else if let Some(bid) = target_buf_id {
                         self.navigate_buffer(bid, &resolved).await?;
+                    } else {
+                        let ctx = self.window_context(window_id);
+                        let (_, mut eff) = self.open_urls(vec![resolved], ctx, false).await?;
+                        effects.append(&mut eff);
                     }
                 }
             }
@@ -1592,7 +1725,45 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             "toggle-devtools" => {
-                if let Some(bid) = target_buf_id
+                let existing_devtools = self.windows.get(&window_id).and_then(|w| {
+                    w.pane_tree.root.leaves().into_iter().find_map(|l| {
+                        if let PaneTarget::WebBuffer(bid) = l.target
+                            && self.buffers.get(&bid).is_some_and(|b| b.is_devtools)
+                        {
+                            Some((l.id, bid))
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some((dev_pane_id, dev_bid)) = existing_devtools {
+                    let closed_pane = if let Some(w) = self.windows.get_mut(&window_id) {
+                        if w.pane_tree.root.leaf_count() > 1 {
+                            w.pane_tree.focused_pane = dev_pane_id;
+                            w.pane_tree.close_focused()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if closed_pane {
+                        self.viewport_owners.remove_pane(window_id, dev_pane_id);
+                    }
+                    self.delete_buffer(dev_bid).await?;
+                    self.recompute_window_layout(window_id);
+                    if let Some(w) = self.windows.get(&window_id) {
+                        let next_pid = w.pane_tree.focused_pane;
+                        if let PaneTarget::WebBuffer(bid) = w.pane_tree.focused_leaf().target {
+                            if let Some(win) = self.windows.get_mut(&window_id) {
+                                win.last_focused_web_buffer = Some(bid);
+                            }
+                            self.viewport_owners.set_owner(bid, window_id, next_pid);
+                        }
+                        self.ensure_pane_buffer_awake(window_id, next_pid).await?;
+                    }
+                    self.reconcile_visibility_and_painting().await?;
+                } else if let Some(bid) = target_buf_id
                     && let Some(buf) = self.buffers.get(&bid)
                 {
                     let target_url = buf.url.clone();
@@ -1658,6 +1829,28 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         self.viewport_owners.set_owner(bid, window_id, pid);
                     }
                     self.ensure_pane_buffer_awake(window_id, pid).await?;
+                    self.reconcile_visibility_and_painting().await?;
+                }
+            }
+            "focus-next-pane" => {
+                let new_focus = self
+                    .windows
+                    .get_mut(&window_id)
+                    .and_then(|w| w.pane_tree.focus_next());
+                if let Some(pid) = new_focus {
+                    self.recompute_window_layout(window_id);
+                    if let Some(PaneTarget::WebBuffer(bid)) = self
+                        .windows
+                        .get(&window_id)
+                        .and_then(|w| w.pane_tree.root.find_leaf(pid).map(|l| l.target.clone()))
+                    {
+                        if let Some(w) = self.windows.get_mut(&window_id) {
+                            w.last_focused_web_buffer = Some(bid);
+                        }
+                        self.viewport_owners.set_owner(bid, window_id, pid);
+                    }
+                    self.ensure_pane_buffer_awake(window_id, pid).await?;
+                    self.reconcile_visibility_and_painting().await?;
                 }
             }
             "close-pane" => {
@@ -1669,16 +1862,46 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     self.viewport_owners.remove_pane(window_id, pid);
                     self.recompute_window_layout(window_id);
                     let next_pid = self.windows[&window_id].pane_tree.focused_pane;
+                    let next_target = self.windows[&window_id].pane_tree.focused_leaf().target.clone();
+                    if let PaneTarget::WebBuffer(bid) = next_target {
+                        if let Some(w) = self.windows.get_mut(&window_id) {
+                            w.last_focused_web_buffer = Some(bid);
+                        }
+                        self.viewport_owners.set_owner(bid, window_id, next_pid);
+                    }
                     self.ensure_pane_buffer_awake(window_id, next_pid).await?;
                     self.reconcile_visibility_and_painting().await?;
                 }
             }
             "close-other-panes" => {
+                let closed_panes: Vec<PaneId> = self
+                    .windows
+                    .get(&window_id)
+                    .map(|w| {
+                        let keep = w.pane_tree.focused_pane;
+                        w.pane_tree
+                            .root
+                            .leaves()
+                            .into_iter()
+                            .filter_map(|l| (l.id != keep).then_some(l.id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if let Some(w) = self.windows.get_mut(&window_id)
                     && w.pane_tree.close_other_panes()
                 {
+                    for pid in closed_panes {
+                        self.viewport_owners.remove_pane(window_id, pid);
+                    }
                     self.recompute_window_layout(window_id);
                     let pid = self.windows[&window_id].pane_tree.focused_pane;
+                    let next_target = self.windows[&window_id].pane_tree.focused_leaf().target.clone();
+                    if let PaneTarget::WebBuffer(bid) = next_target {
+                        if let Some(w) = self.windows.get_mut(&window_id) {
+                            w.last_focused_web_buffer = Some(bid);
+                        }
+                        self.viewport_owners.set_owner(bid, window_id, pid);
+                    }
                     self.ensure_pane_buffer_awake(window_id, pid).await?;
                     self.reconcile_visibility_and_painting().await?;
                 }
@@ -1737,6 +1960,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             "reload-engine" => effects.push(AppEffect::ReloadEngine),
+            "update-blocklists" => {
+                let count = self.sync_blocklists().await?;
+                self.set_echo(window_id, format!("Updated blocklists ({count} rules)"));
+            }
             "reload-config" => {
                 let bundle = Config::load_bundle(&self.config_dir)?;
                 self.config = bundle.config;
@@ -1768,7 +1995,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             }
             "internal-bottom" => self.move_internal_selection(window_id, 10_000),
             "internal-activate" | "internal-delete" | "internal-yank"
-            | "internal-cancel-download" | "internal-retry-download" => {
+            | "internal-toggle-suspend" | "internal-cancel-download" | "internal-retry-download" => {
                 self.activate_internal_row(window_id, command, &mut effects).await?;
             }
             "quit-client" => {
@@ -1799,6 +2026,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
             let Some(buf) = self.buffers.get_mut(&buffer_id) else {
                 return Ok(());
             };
+            buf.auto_enabled_modes.retain(|m| m != mode_name);
+            buf.auto_disabled_modes.retain(|m| m != mode_name);
             let enabled = if buf.has_mode(mode_name) {
                 buf.disable_mode(mode_name);
                 false
@@ -1845,20 +2074,36 @@ impl<E: EngineAdapter> BrowserApp<E> {
             "reader-mode" => {
                 if let Some(rg) = runtime_gen {
                     if enabled {
+                        let origin_url = self.buffers.get(&buffer_id).and_then(|b| {
+                            if b.url.starts_with("data:text/html") {
+                                b.reader_origin_url.clone()
+                            } else {
+                                Some(b.url.clone())
+                            }
+                        });
                         let content = self.engine.extract_reader(buffer_id, rg).await?;
+                        let title_esc = html_escape(&content.title);
+                        let byline_esc = html_escape(&content.byline);
                         let reader_html = format!(
                             "data:text/html;charset=utf-8,{}",
                             urlencoding_minimal(&format!(
-                                "<html><body style='max-width:72ch;margin:2rem auto;font:18px/1.6 Georgia,serif;padding:0 1rem;background:#161616;color:#e4e4e4'><h1>{}</h1><p><em>{}</em></p>{}</body></html>",
-                                content.title, content.byline, content.html
+                                "<!doctype html><html><head><meta charset='utf-8'><title>Reader: {title_esc}</title></head><body style='max-width:72ch;margin:2rem auto;font:18px/1.6 Georgia,serif;padding:0 1rem;background:#161616;color:#e4e4e4'><h1>{title_esc}</h1><p><em>{byline_esc}</em></p>{}</body></html>",
+                                content.html
                             ))
                         );
+                        if let Some(buf) = self.buffers.get_mut(&buffer_id) {
+                            buf.reader_origin_url = origin_url;
+                        }
                         self.engine.navigate(buffer_id, rg, &reader_html).await?;
                     } else {
                         let orig = self
                             .buffers
-                            .get(&buffer_id)
-                            .map(|b| b.history.current().url.clone())
+                            .get_mut(&buffer_id)
+                            .and_then(|b| {
+                                b.reader_origin_url
+                                    .take()
+                                    .or_else(|| Some(b.history.current().url.clone()))
+                            })
                             .unwrap_or_default();
                         if !orig.is_empty() {
                             self.engine.navigate(buffer_id, rg, &orig).await?;
@@ -1957,7 +2202,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 return Ok(());
             };
             let url = node.url.clone();
+            let title = if node.title.is_empty() {
+                url.clone()
+            } else {
+                node.title.clone()
+            };
             buf.url = url.clone();
+            buf.title = title;
             (url, buf.active_runtime)
         };
         if let Some(rg) = runtime_gen {
@@ -1975,7 +2226,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 return Ok(());
             };
             let url = node.url.clone();
+            let title = if node.title.is_empty() {
+                url.clone()
+            } else {
+                node.title.clone()
+            };
             buf.url = url.clone();
+            buf.title = title;
             (url, buf.active_runtime)
         };
         if let Some(rg) = runtime_gen {
@@ -1997,7 +2254,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 return Ok(());
             };
             let url = node.url.clone();
+            let title = if node.title.is_empty() {
+                url.clone()
+            } else {
+                node.title.clone()
+            };
             buf.url = url.clone();
+            buf.title = title;
             (url, buf.active_runtime)
         };
         if let Some(rg) = runtime_gen {
@@ -2018,7 +2281,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             self.engine.release_partition(&context.partition_name()).await?;
         }
         let buf = self.buffers.remove(&buffer_id).unwrap();
-        if !buf.context.is_ephemeral() {
+        if !buf.context.is_ephemeral() && !buf.is_devtools {
             self.closed_stack.push(ClosedBufferRecord {
                 context: buf.context.clone(),
                 history: buf.history.clone(),
@@ -2165,32 +2428,48 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 url,
                 is_in_page,
             } => {
-                if !is_in_page { effects.extend(self.cancel_page_requests(None, Some((buffer_id, runtime_gen)), true).await); }
+                if !is_in_page {
+                    effects.extend(
+                        self.cancel_page_requests(None, Some((buffer_id, runtime_gen)), true)
+                            .await,
+                    );
+                }
+                if self.buffers.get(&buffer_id).is_some_and(|b| {
+                    b.accept_event(runtime_gen)
+                        && b.has_mode("reader-mode")
+                        && url.starts_with("data:text/html")
+                }) {
+                    self.mark_windows_showing_buffer(buffer_id, &mut effects);
+                    return Ok(effects);
+                }
                 let now = Utc::now().timestamp();
-                let (context, title, default_modes, parent_node_id, old_modes) = {
+                let (context, visit_title, parent_node_id, old_modes) = {
                     let Some(buf) = self.buffers.get_mut(&buffer_id) else {
                         return Ok(effects);
                     };
                     if !buf.accept_event(runtime_gen) {
                         return Ok(effects);
                     }
+                    if !is_in_page
+                        && buf.has_mode("reader-mode")
+                        && !url.starts_with("data:text/html")
+                    {
+                        buf.disable_mode("reader-mode");
+                        buf.reader_origin_url = None;
+                    }
                     let parent = buf.history.current_id().0 as i64;
+                    let navigating_new_url = buf.history.current().url != url;
                     buf.url = url.clone();
-                    let cur_title = buf.title.clone();
-                    buf.history.visit(&url, &cur_title, now);
-                    let defaults = match &buf.context {
-                        StorageContext::Profile { name } => {
-                            self.config.default_modes_for_profile(name)
-                        }
-                        _ => self.config.modes.defaults.clone(),
+                    if navigating_new_url {
+                        buf.title = url.clone();
+                    }
+                    let cur_title = if navigating_new_url {
+                        String::new()
+                    } else {
+                        buf.title.clone()
                     };
-                    (
-                        buf.context.clone(),
-                        cur_title,
-                        defaults,
-                        Some(parent),
-                        buf.modes.clone(),
-                    )
+                    buf.history.visit(&url, &cur_title, now);
+                    (buf.context.clone(), cur_title, Some(parent), buf.modes.clone())
                 };
 
                 let _ = self.sqlite.record_visit(
@@ -2198,7 +2477,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     &buffer_id.0.to_string(),
                     parent_node_id,
                     &url,
-                    &title,
+                    &visit_title,
                     now,
                 );
                 self.hooks.emit(&HookEvent::NavigationCommitted {
@@ -2206,12 +2485,40 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     url: url.clone(),
                 });
 
-                // Evaluate auto-mode rules on non-devtools pages.
+                // Evaluate auto-mode rules on non-devtools pages while preserving manual mode toggles.
                 if !self.buffers.get(&buffer_id).is_some_and(|b| b.is_devtools) {
-                    let (desired, _disabled) = self.auto_mode.evaluate(&url, &default_modes);
-                    if desired != old_modes {
-                        self.apply_mode_set(buffer_id, runtime_gen, desired)
-                            .await?;
+                    let (rule_enable, rule_disable) = self.auto_mode.matching_diffs(&url);
+                    let desired = {
+                        let buf = self.buffers.get_mut(&buffer_id).unwrap();
+                        for m in std::mem::take(&mut buf.auto_enabled_modes) {
+                            buf.disable_mode(&m);
+                        }
+                        for m in std::mem::take(&mut buf.auto_disabled_modes) {
+                            buf.enable_mode(&m);
+                        }
+                        for m in rule_enable {
+                            if buf.enable_mode(m.clone()) {
+                                buf.auto_enabled_modes.push(m);
+                            }
+                        }
+                        for m in rule_disable {
+                            if buf.disable_mode(&m) {
+                                buf.auto_disabled_modes.push(m);
+                            }
+                        }
+                        buf.modes.clone()
+                    };
+                    if desired != old_modes
+                        || (!is_in_page && desired.iter().any(|m| m == "dark-mode"))
+                    {
+                        self.apply_mode_set(
+                            buffer_id,
+                            runtime_gen,
+                            old_modes,
+                            desired,
+                            is_in_page,
+                        )
+                        .await?;
                     }
                 }
 
@@ -2276,10 +2583,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     return Ok(effects);
                 }
                 buf.title = title.clone();
-                buf.history.update_current_title(&title);
-                let ctx = buf.context.clone();
-                let url = buf.url.clone();
-                let _ = self.sqlite.update_visit_title(&ctx, &url, &title);
+                if !buf.has_mode("reader-mode") {
+                    buf.history.update_current_title(&title);
+                    let ctx = buf.context.clone();
+                    let url = buf.url.clone();
+                    let _ = self.sqlite.update_visit_title(&ctx, &url, &title);
+                }
                 self.mark_windows_showing_buffer(buffer_id, &mut effects);
             }
             EngineEvent::OpenPopupRequested {
@@ -2293,7 +2602,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     return Ok(effects);
                 };
                 let ctx = parent.context.clone();
-                let background = self.config.general.open_popup_in_background && disposition == "background-tab";
+                let background = (popup_id.is_none() && disposition == "background-tab")
+                    || (self.config.general.open_popup_in_background
+                        && matches!(disposition.as_str(), "background-tab" | "foreground-tab"));
                 if let Some(id) = popup_id {
                     let child = self.create_buffer_record(ctx, url);
                     let generation = self.buffers.get_mut(&child).unwrap().begin_load();
@@ -2612,13 +2923,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
         &mut self,
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
+        prev: Vec<String>,
         desired: Vec<String>,
+        is_in_page: bool,
     ) -> Result<()> {
-        let prev = self
-            .buffers
-            .get(&buffer_id)
-            .map(|b| b.modes.clone())
-            .unwrap_or_default();
         if let Some(buf) = self.buffers.get_mut(&buffer_id) {
             buf.modes = desired.clone();
         }
@@ -2629,7 +2937,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
 
         let had_dark = prev.iter().any(|m| m == "dark-mode");
         let wants_dark = desired.iter().any(|m| m == "dark-mode");
-        if wants_dark && !had_dark {
+        if wants_dark && (!had_dark || !is_in_page) {
+            if let Some(buf) = self.buffers.get_mut(&buffer_id) {
+                buf.css_keys.remove("dark-mode");
+            }
             if let Ok(key) = self
                 .engine
                 .insert_css(buffer_id, runtime_gen, DEFAULT_DARK_MODE_CSS)
@@ -3073,6 +3384,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
             let idx = leaf.internal_selected;
             if command == "internal-delete" {
                 view.delete_actions.get(idx).cloned()
+            } else if command == "internal-yank" {
+                view.yank_actions.get(idx).cloned()
+            } else if command == "internal-toggle-suspend" {
+                view.toggle_suspend_actions.get(idx).cloned()
             } else {
                 view.row_actions.get(idx).cloned()
             }
@@ -3104,8 +3419,20 @@ impl<E: EngineAdapter> BrowserApp<E> {
             Some(InternalRowAction::FocusBuffer(bid)) => {
                 self.focus_buffer_in_window(window_id, bid).await?;
             }
+            Some(InternalRowAction::ToggleSuspendBuffer(bid)) => {
+                if self
+                    .buffers
+                    .get(&bid)
+                    .is_some_and(|b| b.active_runtime.is_some())
+                {
+                    self.suspend_buffer(bid).await?;
+                } else {
+                    self.focus_buffer_in_window(window_id, bid).await?;
+                }
+            }
             Some(InternalRowAction::DeleteBuffer(bid)) => {
                 self.delete_buffer(bid).await?;
+                self.clamp_internal_selection(window_id);
                 effects.push(AppEffect::SaveSession);
             }
             Some(InternalRowAction::JumpHistoryNode(bid, nid)) => {
@@ -3397,7 +3724,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
         effects: &mut Vec<AppEffect>,
     ) {
         self.clipboard_fallback = text.clone();
-        if let Ok(mut cb) = arboard::Clipboard::new() {
+        if std::env::var_os("SUNAMI_MEMORY_CLIPBOARD").is_none()
+            && let Ok(mut cb) = arboard::Clipboard::new()
+        {
             let _ = cb.set_text(text.clone());
         }
         self.set_echo(window_id, format!("Copied: {}", text.lines().next().unwrap_or("")));
@@ -3409,12 +3738,37 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     fn read_clipboard(&self) -> String {
-        if let Ok(mut cb) = arboard::Clipboard::new()
+        if std::env::var_os("SUNAMI_MEMORY_CLIPBOARD").is_none()
+            && let Ok(mut cb) = arboard::Clipboard::new()
             && let Ok(text) = cb.get_text()
         {
             return text;
         }
         self.clipboard_fallback.clone()
+    }
+
+    fn clamp_internal_selection(&mut self, window_id: WindowId) {
+        let all_bufs: Vec<&WebBuffer> = self.buffers.values().collect();
+        let Some(win) = self.windows.get_mut(&window_id) else {
+            return;
+        };
+        let PaneTarget::InternalBuffer(kind) = win.pane_tree.focused_leaf().target else {
+            return;
+        };
+        let focused_web = win.last_focused_web_buffer.and_then(|id| self.buffers.get(&id));
+        let view = build_internal_buffer_view(
+            kind,
+            &all_bufs,
+            focused_web,
+            &self.commands,
+            &self.keymaps,
+            &self.downloads,
+            &self.messages,
+        );
+        let len = view.lines.len();
+        let leaf = win.pane_tree.focused_leaf_mut();
+        leaf.internal_selected = leaf.internal_selected.min(len.saturating_sub(1));
+        leaf.internal_scroll = leaf.internal_scroll.min(leaf.internal_selected);
     }
 }
 
@@ -3464,6 +3818,36 @@ fn list_home_files_candidates() -> Vec<PromptCandidate> {
                     });
                 }
             }
+        }
+    }
+    out
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~"
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
         }
     }
     out
