@@ -17,7 +17,7 @@ Source spec: SPEC-e2e-refactor-safety.md
 - [x] C3 Verify Phase 3 runtime E2E suites
 - [x] T11 Add permissions lifecycle E2E tests
 - [x] T12 Add page prompt edge-case E2E tests
-- [ ] T13 Add browser security isolation E2E tests
+- [x] T13 Add browser security isolation E2E tests
 - [ ] T14 Add session recovery persistence E2E tests
 - [ ] T15 Add non-audible idle-sleeper protection E2E tests
 - [ ] T16 Add config extensibility E2E tests

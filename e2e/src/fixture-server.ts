@@ -650,6 +650,101 @@ const DIALOGS_EDGE_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const SECURITY_CHECK_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>SecurityPending</title>
+  <style>html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #cc3333; }</style>
+</head>
+<body>
+  <script>
+    const ua = navigator.userAgent || "";
+    const hasChrome = ua.includes("Chrome/");
+    const cleanUa = hasChrome && !/Electron\\//i.test(ua) && !/sunami/i.test(ua);
+    const sandboxed =
+      typeof require === "undefined" &&
+      typeof process === "undefined" &&
+      !("ipcRenderer" in window) &&
+      !("electron" in window);
+    document.title = "sec:ua=" + cleanUa + ":sb=" + sandboxed;
+    if (cleanUa && sandboxed) {
+      document.body.style.background = "#22aa44";
+    }
+  </script>
+</body>
+</html>`;
+
+const POPUP_BG_TEST_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>PopupBgTest</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #224466; color: #ffffff; font: 14px sans-serif; }
+    #blank-link { position: absolute; left: 20px; top: 20px; width: 160px; height: 30px; line-height: 30px; text-align: center; display: block; background: #aa5522; color: #ffffff; text-decoration: none; }
+    #feat-pop { position: absolute; left: 20px; top: 70px; width: 160px; height: 32px; }
+  </style>
+</head>
+<body>
+  <a id="blank-link" href="/page-b" target="_blank">Blank Link</a>
+  <button id="feat-pop" type="button">Featured Popup</button>
+  <script>
+    document.cookie = "sid=bgparent; path=/";
+    window.addEventListener("message", (ev) => {
+      document.title = "feat-ok:" + ev.data;
+    });
+    document.getElementById("feat-pop").addEventListener("click", () => {
+      window.open("/popup-child", "_blank", "width=400,height=300");
+    });
+  </script>
+</body>
+</html>`;
+
+const PRIVATE_PARENT_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>PrivateParent</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #335577; color: #ffffff; font: 14px sans-serif; }
+    #open-priv-pop { position: absolute; left: 20px; top: 20px; width: 180px; height: 32px; }
+  </style>
+</head>
+<body>
+  <button id="open-priv-pop" type="button">Open Private Popup</button>
+  <a id="open-priv-tab" href="/private-child" style="position:absolute;left:20px;top:70px;color:#ffffff">Open Private Tab</a>
+  <script>
+    const q = new URLSearchParams(location.search);
+    const val = q.get("set");
+    if (val) {
+      localStorage.setItem("privtag", val);
+      document.cookie = "pc=" + val + "; path=/";
+    }
+    document.title = "priv:" + (localStorage.getItem("privtag") || "none");
+    document.getElementById("open-priv-pop").addEventListener("click", () => {
+      window.open("/private-child", "_blank", "width=400,height=300");
+    });
+  </script>
+</body>
+</html>`;
+
+const PRIVATE_CHILD_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>PrivateChild</title>
+  <style>html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #884422; }</style>
+</head>
+<body>
+  <script>
+    const tag = localStorage.getItem("privtag") || "none";
+    const ck = document.cookie.includes("pc=secret42") ? "ck1" : "ck0";
+    document.title = "pchild:" + tag + ":" + ck;
+  </script>
+</body>
+</html>`;
+
 function buildToneWav(durationSecs = 8, sampleRate = 22050, freq = 440, amp = 0.025): ArrayBuffer {
   const numSamples = durationSecs * sampleRate;
   const dataBytes = numSamples * 2;
@@ -781,6 +876,14 @@ export function startFixtureServer(): FixtureServer {
           return html(PERM_IFRAME_HTML);
         case "/dialogs-edge":
           return html(DIALOGS_EDGE_HTML);
+        case "/security-check":
+          return html(SECURITY_CHECK_HTML);
+        case "/popup-bg-test":
+          return html(POPUP_BG_TEST_HTML);
+        case "/private-parent":
+          return html(PRIVATE_PARENT_HTML);
+        case "/private-child":
+          return html(PRIVATE_CHILD_HTML);
         default:
           return new Response("Not Found", { status: 404 });
       }
