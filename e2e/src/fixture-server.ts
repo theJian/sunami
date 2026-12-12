@@ -586,6 +586,70 @@ const PERM_IFRAME_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const DIALOGS_EDGE_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>DialogsEdge</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #eeeeee; font: 14px sans-serif; }
+    #btn-alert { position: absolute; left: 20px; top: 20px; width: 160px; height: 28px; }
+    #btn-confirm { position: absolute; left: 20px; top: 60px; width: 160px; height: 28px; }
+    #btn-prompt { position: absolute; left: 20px; top: 100px; width: 160px; height: 28px; }
+    #btn-overlap { position: absolute; left: 20px; top: 140px; width: 160px; height: 28px; }
+    #file-multi { position: absolute; left: 20px; top: 185px; }
+    #btn-check-files { position: absolute; left: 20px; top: 220px; width: 160px; height: 28px; }
+  </style>
+</head>
+<body>
+  <button id="btn-alert" type="button">Trigger Alert</button>
+  <button id="btn-confirm" type="button">Trigger Confirm</button>
+  <button id="btn-prompt" type="button">Trigger Prompt</button>
+  <button id="btn-overlap" type="button">Trigger Overlap</button>
+  <input id="file-multi" type="file" multiple aria-label="Upload Multi" />
+  <button id="btn-check-files" type="button">Check Files</button>
+  <script>
+    document.getElementById("btn-alert").addEventListener("click", () => {
+      setTimeout(() => {
+        alert("Hello Alert");
+        document.title = "alert:done";
+      }, 0);
+    });
+    document.getElementById("btn-confirm").addEventListener("click", () => {
+      setTimeout(() => {
+        const ok = confirm("Confirm Action?");
+        document.title = "confirm:" + ok;
+      }, 0);
+    });
+    document.getElementById("btn-prompt").addEventListener("click", () => {
+      setTimeout(() => {
+        const val = prompt("Enter Value?", "Init");
+        document.title = "prompt:" + String(val);
+      }, 0);
+    });
+    document.getElementById("btn-overlap").addEventListener("click", () => {
+      navigator.geolocation.getCurrentPosition(
+        () => {},
+        () => {},
+        { timeout: 600, maximumAge: 0 }
+      );
+      setTimeout(() => {
+        alert("Queued Second");
+        document.title = "overlap:done";
+      }, 150);
+    });
+    const fileMulti = document.getElementById("file-multi");
+    fileMulti.addEventListener("change", () => {
+      const names = Array.from(fileMulti.files || []).map((f) => f.name).sort().join(",");
+      document.title = "files:" + names + ":" + (fileMulti.files ? fileMulti.files.length : 0);
+    });
+    document.getElementById("btn-check-files").addEventListener("click", () => {
+      document.title = "filecount:" + (fileMulti.files ? fileMulti.files.length : 0);
+    });
+  </script>
+</body>
+</html>`;
+
 function buildToneWav(durationSecs = 8, sampleRate = 22050, freq = 440, amp = 0.025): ArrayBuffer {
   const numSamples = durationSecs * sampleRate;
   const dataBytes = numSamples * 2;
@@ -715,6 +779,8 @@ export function startFixtureServer(): FixtureServer {
           return html(PERM_GEO_HTML);
         case "/perm-iframe":
           return html(PERM_IFRAME_HTML);
+        case "/dialogs-edge":
+          return html(DIALOGS_EDGE_HTML);
         default:
           return new Response("Not Found", { status: 404 });
       }
