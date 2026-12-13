@@ -810,6 +810,47 @@ function escapeHtml(raw: string): string {
     .replaceAll('"', "&quot;");
 }
 
+const SHADOW_HINTS_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>ShadowHints</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #f0f0f0; font: 14px sans-serif; }
+    #plain-link {
+      position: absolute; left: 20px; top: 20px;
+      display: inline-block; padding: 4px 8px;
+      background: #335577; color: #ffffff; text-decoration: none;
+    }
+  </style>
+</head>
+<body>
+  <a id="plain-link" href="/page-a">Plain Alpha</a>
+  <div id="shadow-host"></div>
+  <script>
+    const host = document.getElementById("shadow-host");
+    const root = host.attachShadow({ mode: "open" });
+
+    const link = document.createElement("a");
+    link.id = "shadow-link";
+    link.href = "/page-b";
+    link.textContent = "Shadow Link Beta";
+    link.style.cssText = "position:fixed;left:20px;top:80px;display:inline-block;padding:4px 8px;background:#224488;color:#ffffff;text-decoration:none;";
+    root.appendChild(link);
+
+    const input = document.createElement("input");
+    input.id = "shadow-input";
+    input.type = "text";
+    input.setAttribute("aria-label", "Shadow Field");
+    input.style.cssText = "position:fixed;left:20px;top:140px;width:200px;height:28px;";
+    input.addEventListener("input", () => {
+      document.title = "shadow-val:" + input.value;
+    });
+    root.appendChild(input);
+  </script>
+</body>
+</html>`;
+
 function buildToneWav(durationSecs = 8, sampleRate = 22050, freq = 440, amp = 0.025): ArrayBuffer {
   const numSamples = durationSecs * sampleRate;
   const dataBytes = numSamples * 2;
@@ -980,6 +1021,8 @@ export function startFixtureServer(): FixtureServer {
           return html(HOMEPAGE_HTML);
         case "/auto-regex/123":
           return html(AUTO_REGEX_HTML);
+        case "/shadow-hints":
+          return html(SHADOW_HINTS_HTML);
         case "/search": {
           const engine = escapeHtml(parsedUrl.searchParams.get("engine") ?? "");
           const q = escapeHtml(parsedUrl.searchParams.get("q") ?? "");
