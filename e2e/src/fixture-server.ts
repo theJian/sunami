@@ -745,6 +745,21 @@ const PRIVATE_CHILD_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const DOWNLOAD_SLEEPER_PAGE_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>SleeperDlPage</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #223355; font: 14px sans-serif; }
+    a { position: absolute; left: 20px; top: 20px; color: #ffffff; }
+  </style>
+</head>
+<body>
+  <a id="dl-sleeper" href="/download-sleeper">Start Sleeper Download</a>
+</body>
+</html>`;
+
 function buildToneWav(durationSecs = 8, sampleRate = 22050, freq = 440, amp = 0.025): ArrayBuffer {
   const numSamples = durationSecs * sampleRate;
   const dataBytes = numSamples * 2;
@@ -853,6 +868,28 @@ export function startFixtureServer(): FixtureServer {
               "content-disposition": 'attachment; filename="test-dl.txt"',
             },
           });
+        case "/download-sleeper-page":
+          return html(DOWNLOAD_SLEEPER_PAGE_HTML);
+        case "/download-sleeper": {
+          const stream = new ReadableStream({
+            async start(controller) {
+              controller.enqueue(new TextEncoder().encode("sleeper " + "y".repeat(4090)));
+              await Bun.sleep(6000);
+              if (!req.signal.aborted) {
+                controller.enqueue(new TextEncoder().encode("done!"));
+                controller.close();
+              }
+            },
+          });
+          return new Response(stream, {
+            headers: {
+              "content-type": "application/octet-stream",
+              "x-content-type-options": "nosniff",
+              "content-length": "4103",
+              "content-disposition": 'attachment; filename="sleeper-dl.txt"',
+            },
+          });
+        }
         case "/audio.wav":
           return new Response(TONE_WAV, {
             headers: {

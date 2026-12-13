@@ -19,7 +19,7 @@ Source spec: SPEC-e2e-refactor-safety.md
 - [x] T12 Add page prompt edge-case E2E tests
 - [x] T13 Add browser security isolation E2E tests
 - [x] T14 Add session recovery persistence E2E tests
-- [ ] T15 Add non-audible idle-sleeper protection E2E tests
+- [x] T15 Add non-audible idle-sleeper protection E2E tests
 - [ ] T16 Add config extensibility E2E tests
 - [ ] T17 Add advanced prompt buffer UX E2E tests
 - [ ] T18 Add command coverage edge-case E2E tests
