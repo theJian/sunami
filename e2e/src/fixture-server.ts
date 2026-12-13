@@ -851,6 +851,44 @@ const SHADOW_HINTS_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const INPUT_EDGE_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>InputEdge</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #f2f2f2; font: 14px sans-serif; }
+    #edge-input { position: absolute; left: 20px; top: 20px; width: 260px; height: 36px; }
+  </style>
+</head>
+<body>
+  <input id="edge-input" type="text" value="hello world" />
+  <script>
+    window.__metaKeys = [];
+    const el = document.getElementById("edge-input");
+    const renderMeta = () => {
+      const active = (document.activeElement && document.activeElement.id) || "none";
+      return "meta:" + window.__metaKeys.join(",") + ":active=" + active;
+    };
+    el.addEventListener("focus", () => {
+      document.title = "focus:in";
+    });
+    el.addEventListener("blur", () => {
+      document.title = "focus:out";
+    });
+    el.addEventListener("input", () => {
+      document.title = (window.__metaKeys.length > 0 ? renderMeta() + "|val:" : "val:") + el.value;
+    });
+    el.addEventListener("keydown", (e) => {
+      if (e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1) {
+        window.__metaKeys.push(e.key.toLowerCase());
+        document.title = renderMeta();
+      }
+    });
+  </script>
+</body>
+</html>`;
+
 function buildToneWav(durationSecs = 8, sampleRate = 22050, freq = 440, amp = 0.025): ArrayBuffer {
   const numSamples = durationSecs * sampleRate;
   const dataBytes = numSamples * 2;
@@ -885,6 +923,7 @@ const TONE_WAV = buildToneWav();
 export function startFixtureServer(): FixtureServer {
   const seenRequests: string[] = [];
   let slowHits = 0;
+  let nocacheHits = 0;
 
   const html = (body: string) =>
     new Response(body, { headers: { "content-type": "text/html; charset=utf-8" } });
@@ -1023,6 +1062,23 @@ export function startFixtureServer(): FixtureServer {
           return html(AUTO_REGEX_HTML);
         case "/shadow-hints":
           return html(SHADOW_HINTS_HTML);
+        case "/input-edge":
+          return html(INPUT_EDGE_HTML);
+        case "/nocache": {
+          const pragma = req.headers.get("pragma") ?? "";
+          const cc = req.headers.get("cache-control") ?? "";
+          const bypass = pragma.includes("no-cache") || cc.includes("no-cache");
+          const hit = ++nocacheHits;
+          return new Response(
+            `<!doctype html><html><head><meta charset="utf-8" /><title>nocache:${hit}:bypass=${bypass}</title></head><body>nocache:${hit}</body></html>`,
+            {
+              headers: {
+                "content-type": "text/html; charset=utf-8",
+                "cache-control": "public, max-age=3600",
+              },
+            },
+          );
+        }
         case "/search": {
           const engine = escapeHtml(parsedUrl.searchParams.get("engine") ?? "");
           const q = escapeHtml(parsedUrl.searchParams.get("q") ?? "");

@@ -22,6 +22,6 @@ Source spec: SPEC-e2e-refactor-safety.md
 - [x] T15 Add non-audible idle-sleeper protection E2E tests
 - [x] T16 Add config extensibility E2E tests
 - [x] T17 Add advanced prompt buffer UX E2E tests
-- [ ] T18 Add command coverage edge-case E2E tests
+- [x] T18 Add command coverage edge-case E2E tests
 - [ ] T19 Add internal buffer action E2E tests
 - [ ] C4 Verify complete pre-refactor E2E suite
