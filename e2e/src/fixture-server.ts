@@ -760,6 +760,56 @@ const DOWNLOAD_SLEEPER_PAGE_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const US_TARGET_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>UsTarget</title>
+  <style>html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #ffffff; }</style>
+</head>
+<body><p>UserScript Target</p></body>
+</html>`;
+
+const US_OTHER_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>UsOther</title>
+  <style>html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #ffffff; }</style>
+</head>
+<body><p>UserScript Other</p></body>
+</html>`;
+
+const HOMEPAGE_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>CustomHome</title>
+  <style>html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #226688; }</style>
+</head>
+<body></body>
+</html>`;
+
+const AUTO_REGEX_HTML = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>AutoRegexPage</title>
+  <style>html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #ffffff; }</style>
+</head>
+<body>
+  <script src="/ad-banner.js"></script>
+</body>
+</html>`;
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
 function buildToneWav(durationSecs = 8, sampleRate = 22050, freq = 440, amp = 0.025): ArrayBuffer {
   const numSamples = durationSecs * sampleRate;
   const dataBytes = numSamples * 2;
@@ -802,7 +852,8 @@ export function startFixtureServer(): FixtureServer {
     port: 0,
     hostname: "127.0.0.1",
     fetch(req) {
-      const { pathname } = new URL(req.url);
+      const parsedUrl = new URL(req.url);
+      const { pathname } = parsedUrl;
       seenRequests.push(pathname);
       switch (pathname) {
         case "/interactive":
@@ -921,6 +972,19 @@ export function startFixtureServer(): FixtureServer {
           return html(PRIVATE_PARENT_HTML);
         case "/private-child":
           return html(PRIVATE_CHILD_HTML);
+        case "/us-target":
+          return html(US_TARGET_HTML);
+        case "/us-other":
+          return html(US_OTHER_HTML);
+        case "/homepage":
+          return html(HOMEPAGE_HTML);
+        case "/auto-regex/123":
+          return html(AUTO_REGEX_HTML);
+        case "/search": {
+          const engine = escapeHtml(parsedUrl.searchParams.get("engine") ?? "");
+          const q = escapeHtml(parsedUrl.searchParams.get("q") ?? "");
+          return html(`<!doctype html><html><head><meta charset="utf-8" /><title>search:${engine}:${q}</title></head><body>search:${engine}:${q}</body></html>`);
+        }
         default:
           return new Response("Not Found", { status: 404 });
       }
