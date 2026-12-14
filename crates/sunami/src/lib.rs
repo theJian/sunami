@@ -332,6 +332,38 @@ mod tests {
     }
 
     #[test]
+    fn prompt_cursor_tracks_command_and_scrolled_url_input() {
+        let mut renderer = TuiRenderer::default();
+        let mut prompt = PromptRenderSnapshot {
+            prompt_label: "Command".into(),
+            input: String::new(),
+            cursor_pos: 0,
+            total_candidates: 0,
+            filtered_candidates: 0,
+            selected_index: 0,
+            scroll_offset: 0,
+            max_rows: 10,
+            alt_actions_active: false,
+            candidates: vec![],
+        };
+        let out = renderer.render(&base_snap(vec![], Some(prompt.clone())));
+        assert!(out.contains("Command (0/0) > \x1b[7m \x1b[27m"));
+
+        prompt.prompt_label = "Open URL".into();
+        prompt.input = "https://example.com/路径/end".into();
+        prompt.cursor_pos = prompt.input.len();
+        let mut snap = base_snap(vec![], Some(prompt));
+        snap.cols = 27;
+        let out = renderer.render(&snap);
+        assert!(out.contains(" > 路径/end\x1b[7m \x1b[27m"));
+        assert!(!out.contains("Tab:mark"));
+
+        snap.prompt.as_mut().unwrap().cursor_pos = "https://example.com/路".len();
+        let out = renderer.render(&snap);
+        assert!(out.contains(" > .com/路\x1b[7m径\x1b[27m"));
+    }
+
+    #[test]
     fn renderer_outputs_sync_update_cropped_placement_prompt_and_status() {
         let mut renderer = TuiRenderer::default();
         renderer.on_frame_ready(

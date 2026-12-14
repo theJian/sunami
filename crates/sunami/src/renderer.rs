@@ -749,23 +749,48 @@ fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, 
     let cand_rows = status_row.saturating_sub(top_row + 1);
     let width = usize::from(term_cols);
 
-    // Input header row.
-    let header_left = format!(
-        " {} ({}/{}) > {}",
-        prompt.prompt_label, prompt.filtered_candidates, prompt.total_candidates, prompt.input
+    let label = format!(
+        " {} ({}/{}) > ",
+        prompt.prompt_label, prompt.filtered_candidates, prompt.total_candidates
     );
-    let header_right = "[Tab:mark M-o:action Esc:cancel]";
-    let right_w = display_width(header_right);
-    let left_budget = width.saturating_sub(right_w + 1);
-    let left_clipped = truncate_width(&header_left, left_budget);
-    let pad = width.saturating_sub(display_width(&left_clipped) + right_w);
+    let (before, after) = prompt.input.split_at(prompt.cursor_pos);
+    let hint = "[Tab:mark M-o:action Esc:cancel]";
+    // Keep room for the cursor, even at the end of a long URL.
+    let mut after = after.chars();
+    let cursor = after
+        .next()
+        .filter(|ch| ch.width().is_some_and(|w| w > 0 && w <= width))
+        .unwrap_or(' ');
+    let cursor_width = cursor.width().unwrap_or(1);
+    let label = truncate_width(&label, width.saturating_sub(cursor_width));
+    let available = width.saturating_sub(display_width(&label));
+    let hint = if display_width(&prompt.input) + 1 + display_width(hint) < available {
+        hint
+    } else {
+        ""
+    };
+    let mut remaining = available.saturating_sub(display_width(hint) + cursor_width);
+    let mut start = before.len();
+    for (index, ch) in before.char_indices().rev() {
+        let Some(rest) = remaining.checked_sub(ch.width().unwrap_or(0)) else {
+            break;
+        };
+        remaining = rest;
+        start = index;
+    }
+    let tail = truncate_width(after.as_str(), remaining);
+    let pad = remaining - display_width(&tail);
+    // Draw the cursor in the prompt so Kitty frame updates cannot move it.
     let _ = write!(
         out,
-        "\x1b[{};1H\x1b[38;5;255;48;5;236m{}{}{}\x1b[0m",
+        "\x1b[{};1H\x1b[38;5;255;48;5;236m{}{}\x1b[7m{}\x1b[27m{}{}{}\x1b[0m",
         top_row + 1,
-        left_clipped,
+        label,
+        &before[start..],
+        cursor,
+        tail,
         " ".repeat(pad),
-        header_right
+        hint
     );
 
     // Candidate rows.
