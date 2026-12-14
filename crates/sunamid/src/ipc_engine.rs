@@ -203,10 +203,7 @@ pub fn locate_engine_dir() -> Result<PathBuf> {
             return Ok(p);
         }
     }
-    let mut candidates = vec![
-        PathBuf::from("engine"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../engine"),
-    ];
+    let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("engine"));
@@ -214,6 +211,8 @@ pub fn locate_engine_dir() -> Result<PathBuf> {
             candidates.push(dir.join("../../engine"));
         }
     }
+    candidates.push(PathBuf::from("engine"));
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../engine"));
     for c in candidates {
         if c.join("dist/main.js").exists() {
             return Ok(c.canonicalize().unwrap_or(c));

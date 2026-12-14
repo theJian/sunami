@@ -1,0 +1,70 @@
+#!/bin/bash
+set -euo pipefail
+
+usage() {
+    echo "Usage: $0 [--prefix DIR]"
+    echo "Install commands in DIR/bin and runtime files in DIR/lib/sunami."
+    echo "Defaults to PREFIX or ~/.local. Relative paths use the current directory."
+}
+
+if (( $# == 0 )); then
+    prefix=${PREFIX:-"$HOME/.local"}
+elif [[ $# == 1 && ( $1 == -h || $1 == --help ) ]]; then
+    usage
+    exit 0
+elif [[ $# == 2 && $1 == --prefix && $2 != -* && -n $2 ]]; then
+    prefix=$2
+elif [[ $# == 1 && $1 == --prefix=?* ]]; then
+    prefix=${1#*=}
+else
+    usage >&2
+    exit 2
+fi
+if [[ $prefix != /* ]]; then
+    prefix="$PWD/$prefix"
+fi
+cd "$(dirname "$0")/.."
+
+app="$prefix/lib/sunami"
+bin="$prefix/bin"
+if [[ -L $app || ( -e $app && ! -f $app/.sunami-install ) ]]; then
+    echo "Refusing to replace unmanaged installation at $app" >&2
+    exit 1
+fi
+for name in sunami sunamid; do
+    link="$bin/$name"
+    if [[ -e $link || -L $link ]]; then
+        if [[ $(readlink "$link" || true) != "../lib/sunami/$name" ]]; then
+            echo "Move $link aside before installing Sunami." >&2
+            exit 1
+        fi
+    fi
+done
+
+./script/build
+
+mkdir -p "$prefix/lib" "$bin"
+stage=$(mktemp -d "$prefix/lib/.sunami.XXXXXXXX")
+cleanup() {
+    if [[ -d $stage/previous && ! -e $app ]]; then
+        mv "$stage/previous" "$app" || return 1
+    fi
+    rm -rf "$stage"
+}
+trap cleanup EXIT
+runtime="$stage/new/engine"
+mkdir -p "$runtime/native" "$runtime/node_modules/electron"
+install -m 755 target/release/{sunami,sunamid} "$stage/new/"
+cp -R engine/dist "$runtime/"
+cp engine/native/iosurface_shm.node "$runtime/native/"
+cp -R engine/node_modules/electron/dist "$runtime/node_modules/electron/"
+touch "$stage/new/.sunami-install"
+
+if [[ -d $app ]]; then
+    mv "$app" "$stage/previous"
+fi
+mv "$stage/new" "$app"
+for name in sunami sunamid; do
+    ln -sfn "../lib/sunami/$name" "$bin/$name"
+done
+printf 'Installed Sunami. Run %q https://example.com\n' "$bin/sunami"
