@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+cargo build --workspace --release --locked --target-dir target
+
+cd engine
+bun install --frozen-lockfile
+# Bun may skip Electron's postinstall script on a fresh checkout.
+node node_modules/electron/install.js
+if [[ ! -x node_modules/electron/dist/Electron.app/Contents/MacOS/Electron ]]; then
+    echo "Electron.app is missing. Check ELECTRON_SKIP_BINARY_DOWNLOAD." >&2
+    exit 1
+fi
+bun run build
+bun run copy-native
