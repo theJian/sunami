@@ -137,13 +137,15 @@ impl WebBuffer {
         self.active_runtime == Some(runtime_gen)
     }
 
-    pub fn mark_live(&mut self, runtime_gen: RuntimeGen) -> bool {
+    pub fn update_load_state(&mut self, runtime_gen: RuntimeGen, loading: bool, progress: u8) -> bool {
         if !self.accept_event(runtime_gen) {
             return false;
         }
-        self.lifecycle = BufferLifecycle::Live;
-        self.loading = false;
-        self.progress = 100;
+        self.loading = loading;
+        self.progress = progress;
+        if !loading {
+            self.lifecycle = BufferLifecycle::Live;
+        }
         true
     }
 

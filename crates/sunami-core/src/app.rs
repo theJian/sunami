@@ -2605,15 +2605,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 progress,
                 error,
             } => {
-                if let Some(buf) = self.buffers.get_mut(&buffer_id) {
-                    if !buf.accept_event(runtime_gen) {
-                        return Ok(effects);
-                    }
-                    buf.loading = loading;
-                    buf.progress = progress;
-                    if !loading && error.is_none() {
-                        buf.mark_live(runtime_gen);
-                    }
+                if !self.buffers.get_mut(&buffer_id).is_some_and(|buf| {
+                    buf.update_load_state(runtime_gen, loading, progress)
+                }) {
+                    return Ok(effects);
                 }
                 if let Some(err) = error {
                     self.push_message(format!("Load error on buffer #{}: {err}", buffer_id.0));

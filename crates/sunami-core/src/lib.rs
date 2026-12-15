@@ -45,9 +45,18 @@ mod tests {
         assert!(!buf.accept_event(gen1));
         assert!(buf.accept_event(gen2));
 
-        assert!(!buf.mark_live(gen1));
+        assert!(!buf.update_load_state(gen1, false, 100));
         assert_eq!(buf.lifecycle, BufferLifecycle::Loading);
-        assert!(buf.mark_live(gen2));
+        assert!(buf.update_load_state(gen2, true, 75));
+        assert!(buf.loading);
+        assert_eq!(buf.progress, 75);
+        assert!(buf.update_load_state(gen2, false, 0));
+        assert!(!buf.loading);
+        assert_eq!(buf.progress, 0, "stopping a load is not completion");
+        assert_eq!(buf.lifecycle, BufferLifecycle::Live);
+        assert!(buf.update_load_state(gen2, true, 8));
+        assert!(buf.update_load_state(gen2, false, 100));
+        assert_eq!(buf.progress, 100);
         assert_eq!(buf.lifecycle, BufferLifecycle::Live);
 
         assert!(!buf.mark_crashed(gen1, "old crash"));

@@ -19,6 +19,7 @@ import { cleanupShmPool, copyNativeImageToShm, copySharedTextureToShm, type ShmF
 type RuntimeRequest = Extract<EngineRequest, { type: "create_runtime" }>;
 const DOCUMENT_POLICY_TIMEOUT_MS = 5000;
 const MAX_FRAMES_IN_FLIGHT = 2;
+const LOAD_PROGRESS = { started: 8, committed: 45, domReady: 75, finished: 100, stopped: 0 };
 
 interface RuntimeSlot {
   bufferId: number;
@@ -1010,8 +1011,27 @@ export class RuntimeManager {
         });
     };
 
+    let loading = false;
+    const reportLoad = (progress: number, error: string | null = null) => {
+      if (this.runtimes.get(slot.bufferId) !== slot) return;
+      loading = progress > LOAD_PROGRESS.stopped && progress < LOAD_PROGRESS.finished;
+      emitEvent({
+        type: "load_state_changed",
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        loading,
+        progress,
+        error,
+      });
+    };
+
+    win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+      if (isMainFrame && !isSameDocument) reportLoad(LOAD_PROGRESS.started);
+    });
+
     win.webContents.on("did-navigate", (_e, url) => {
       if (this.runtimes.get(slot.bufferId) !== slot) return;
+      if (loading) reportLoad(LOAD_PROGRESS.committed);
       this.cancelPreloadRequests(slot);
       slot.mediaGranted = false;
       this.cdp.forgetDocument(slot.bufferId);
@@ -1036,39 +1056,24 @@ export class RuntimeManager {
       });
     });
 
-    win.webContents.on("did-start-loading", () => {
-      emitEvent({
-        type: "load_state_changed",
-        buffer_id: slot.bufferId,
-        runtime_gen: slot.runtimeGen,
-        loading: true,
-        progress: 25,
-        error: null,
-      });
+    win.webContents.on("dom-ready", () => {
+      if (loading) reportLoad(LOAD_PROGRESS.domReady);
     });
 
     win.webContents.on("did-finish-load", () => {
-      emitEvent({
-        type: "load_state_changed",
-        buffer_id: slot.bufferId,
-        runtime_gen: slot.runtimeGen,
-        loading: false,
-        progress: 100,
-        error: null,
-      });
+      if (loading) reportLoad(LOAD_PROGRESS.finished);
       scheduleRenderedInvalidate();
+    });
+
+    win.webContents.on("did-stop-loading", () => {
+      // ERR_ABORTED can belong to a superseded navigation. Wait for the spinner
+      // to stop before clearing a load that never reached did-finish-load.
+      if (loading) reportLoad(LOAD_PROGRESS.stopped);
     });
 
     win.webContents.on("did-fail-load", (_e, code, desc, _validatedUrl, isMainFrame) => {
       if (!isMainFrame || code === -3) return;
-      emitEvent({
-        type: "load_state_changed",
-        buffer_id: slot.bufferId,
-        runtime_gen: slot.runtimeGen,
-        loading: false,
-        progress: 0,
-        error: `${desc} (${code})`,
-      });
+      reportLoad(LOAD_PROGRESS.stopped, `${desc} (${code})`);
     });
 
     win.webContents.on("page-title-updated", (_e, title) => {
@@ -1104,6 +1109,9 @@ export class RuntimeManager {
     });
 
     const initialUrl = req.url || "about:blank";
+    if (adopted) {
+      reportLoad(win.webContents.isLoadingMainFrame() ? LOAD_PROGRESS.started : LOAD_PROGRESS.finished);
+    }
     try {
       await this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.id,
         () => this.getSlot(slot.bufferId, slot.runtimeGen) === slot);
@@ -1117,9 +1125,6 @@ export class RuntimeManager {
       emitEvent({ type: "navigation_committed", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen,
         url: contents.getURL() || initialUrl, is_in_page: false });
       emitEvent({ type: "title_updated", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen, title: contents.getTitle() });
-      const loading = contents.isLoadingMainFrame();
-      emitEvent({ type: "load_state_changed", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen,
-        loading, progress: loading ? 25 : 100, error: null });
       contents.invalidate();
     } else {
       void win.loadURL(initialUrl).catch(() => {});
