@@ -5,6 +5,7 @@ export interface DaemonStatusResult {
   pid: number;
   engine_pid: number;
   engine_alive: boolean;
+  gpu_osr: boolean;
   recovery_paused: boolean;
   buffers: number;
   live_runtimes: number;

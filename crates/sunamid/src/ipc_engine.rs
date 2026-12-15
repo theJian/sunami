@@ -225,6 +225,7 @@ pub fn locate_engine_dir() -> Result<PathBuf> {
 pub struct ElectronEngineAdapter {
     engine_dir: PathBuf,
     disable_gpu_osr: bool,
+    worker_gpu_osr: AtomicBool,
     stdin: AsyncMutex<Option<BufWriter<ChildStdin>>>,
     child: AsyncMutex<Option<Child>>,
     pending_rpcs: Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>,
@@ -236,6 +237,10 @@ pub struct ElectronEngineAdapter {
 }
 
 impl ElectronEngineAdapter {
+    pub fn gpu_osr_enabled(&self, configured: bool) -> bool {
+        configured && !self.disable_gpu_osr && self.worker_gpu_osr.load(Ordering::Relaxed)
+    }
+
     pub async fn spawn(
         engine_dir: PathBuf,
         disable_gpu_osr: bool,
@@ -245,6 +250,7 @@ impl ElectronEngineAdapter {
         let adapter = Arc::new(Self {
             engine_dir,
             disable_gpu_osr,
+            worker_gpu_osr: AtomicBool::new(false),
             stdin: AsyncMutex::new(None),
             child: AsyncMutex::new(None),
             pending_rpcs: Mutex::new(HashMap::new()),
@@ -323,8 +329,9 @@ impl ElectronEngineAdapter {
                 match read_frame::<_, EngineEvent>(&mut reader, &mut scratch).await {
                     Ok(Some(evt)) => {
                         match &evt {
-                            EngineEvent::EngineReady { pid, .. } => {
+                            EngineEvent::EngineReady { pid, gpu_osr, .. } => {
                                 let Some(tx) = ready_slot.lock().unwrap().take() else { continue };
+                                this.worker_gpu_osr.store(*gpu_osr, Ordering::Relaxed);
                                 if tx.send(()).is_err() { break; }
                                 reported_ready = true;
                                 this.alive.store(true, Ordering::Relaxed);
@@ -467,7 +474,7 @@ impl EngineAdapter for ElectronEngineAdapter {
             url: req.url,
             viewport: req.viewport,
             clean_user_agent: req.clean_user_agent,
-            gpu_osr: req.gpu_osr,
+            gpu_osr: self.gpu_osr_enabled(req.gpu_osr),
             max_fps: req.max_fps,
             blocker_enabled: req.blocker_enabled,
             no_script_enabled: req.no_script_enabled,

@@ -102,6 +102,8 @@ pub enum DaemonEvent {
         engine_pid: Option<u32>,
         engine_alive: bool,
         #[serde(default)]
+        gpu_osr: bool,
+        #[serde(default)]
         recovery_paused: bool,
         buffers: usize,
         live_runtimes: usize,

@@ -9,6 +9,7 @@ export interface DaemonStatusResult {
   pid: number;
   engine_pid: number;
   engine_alive: boolean;
+  gpu_osr: boolean;
   recovery_paused: boolean;
   buffers: number;
   live_runtimes: number;
@@ -139,6 +140,7 @@ async function waitForDaemonSocket(
 }
 
 export interface StartOptions {
+  disableGpuOsr?: boolean;
   engineDir?: string;
   dataDir?: string;
   configDir?: string;
@@ -304,7 +306,8 @@ export class SunamiSession {
     const logFd = fs.openSync(logPath, "w");
 
     const daemonProc = Bun.spawn(
-      [sunamid, "--socket", socketPath, "--data-dir", dataDir, "--config-dir", configDir],
+      [sunamid, "--socket", socketPath, "--data-dir", dataDir, "--config-dir", configDir,
+        ...(options.disableGpuOsr ? ["--disable-gpu-osr"] : [])],
       {
         stdin: "ignore",
         stdout: logFd,

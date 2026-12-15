@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DaemonIpcClient } from "../src/daemon-ipc";
 import { type DaemonStatusResult, withSunamiSession } from "../src/sunami";
 
 function writeExecWrapper(targetPath: string, scriptPath: string): void {
@@ -11,19 +12,25 @@ function writeExecWrapper(targetPath: string, scriptPath: string): void {
   fs.chmodSync(targetPath, 0o755);
 }
 
-async function runWorkerRecoveryTest(crash: boolean): Promise<void> {
+function createFakeEngine(mode: string): string {
   const fakeEngineDir = fs.mkdtempSync(path.join(os.tmpdir(), "sunami-fake-engine-"));
+  const electronBin = path.join(fakeEngineDir, "node_modules/.bin/electron");
+  fs.mkdirSync(path.dirname(electronBin), { recursive: true });
+  writeExecWrapper(electronBin, path.resolve(import.meta.dir, "../src/fake-electron.ts"));
+  fs.mkdirSync(path.join(fakeEngineDir, "dist"), { recursive: true });
+  fs.writeFileSync(path.join(fakeEngineDir, "dist/main.js"), "");
+  fs.writeFileSync(path.join(fakeEngineDir, "mode"), mode);
+  return fakeEngineDir;
+}
+
+async function runWorkerRecoveryTest(crash: boolean): Promise<void> {
+  const fakeEngineDir = createFakeEngine("healthy");
   try {
     const fakeElectron = path.resolve(import.meta.dir, "../src/fake-electron.ts");
     const electronBin = path.join(fakeEngineDir, "node_modules/.bin/electron");
-    fs.mkdirSync(path.dirname(electronBin), { recursive: true });
-    writeExecWrapper(electronBin, fakeElectron);
-    fs.mkdirSync(path.join(fakeEngineDir, "dist"), { recursive: true });
-    fs.writeFileSync(path.join(fakeEngineDir, "dist/main.js"), "");
 
     const modePath = path.join(fakeEngineDir, "mode");
     const startsPath = path.join(fakeEngineDir, "starts");
-    fs.writeFileSync(modePath, "healthy");
 
     await withSunamiSession(
       crash ? "worker-recovery-crash" : "worker-recovery-missing",
@@ -95,6 +102,55 @@ async function runWorkerRecoveryTest(crash: boolean): Promise<void> {
 }
 
 describe("sunami worker recovery E2E", () => {
+  for (const disabled of [false, true]) {
+    test(`delayed hints, attachment rollback and GPU override (disabled=${disabled})`, async () => {
+      const engineDir = createFakeEngine("controlled");
+      const marker = (name: string) => path.join(engineDir, name);
+      const waitFor = async (name: string) => {
+        const deadline = Date.now() + 2000;
+        while (!fs.existsSync(marker(name)) && Date.now() < deadline) await Bun.sleep(10);
+        expect(fs.existsSync(marker(name)), name).toBe(true);
+      };
+      try {
+        await withSunamiSession("delayed-hints", async (session) => {
+          const first = await DaemonIpcClient.connect(session.socketPath);
+          const second = await DaemonIpcClient.connect(session.socketPath);
+          const attach = {
+            cols: 80, rows: 25, cell_w: 10, cell_h: 20, dpr: 1, ssh_host: null,
+            initial_urls: ["https://ok.test/"], context: { kind: "profile", name: "default" },
+          };
+          try {
+            expect((await first.request("attach_window", attach)).type).toBe("window_attached");
+            expect(fs.readFileSync(marker("gpu"), "utf8")).toBe(String(!disabled));
+            first.send("run_command", { command: "follow-hint", args: [], buffer_id: null });
+            await waitFor("pending");
+            // No worker response can arrive until this independent status query succeeds.
+            expect(await second.request("daemon_status", {}, 1000)).toMatchObject({
+              windows: 1, buffers: 1, live_runtimes: 1, gpu_osr: !disabled,
+            });
+            expect(await second.request("attach_window", {
+              ...attach, initial_urls: ["https://reject.test/", "https://also-rolled-back.test/"],
+            })).toMatchObject({ type: "error", message: "create rejected" });
+            expect(await second.request("daemon_status")).toMatchObject({
+              windows: 1, buffers: 1, live_runtimes: 1,
+            });
+            first.send("run_command", { command: "list-buffers", args: [], buffer_id: null });
+            await first.waitForEvent(e => e.type === "command_result" &&
+              String(e.message).includes("list-buffers"), "switch away from pending hints");
+            fs.writeFileSync(marker("release"), "");
+            await waitFor("cleared");
+            expect((await second.request("attach_window", attach)).type).toBe("window_attached");
+          } finally {
+            first.close();
+            second.close();
+          }
+        }, { engineDir, disableGpuOsr: disabled, configToml: "[general]\ngpu_osr = true\n" });
+      } finally {
+        fs.rmSync(engineDir, { recursive: true, force: true });
+      }
+    }, 15_000);
+  }
+
   test(
     "recovery pauses after repeated worker crashes and resumes via reload-engine",
     async () => {

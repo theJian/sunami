@@ -449,6 +449,8 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                             pid: std::process::id(),
                             engine_pid: engine.worker_pid(),
                             engine_alive: engine.is_alive(),
+                            gpu_osr: engine.is_alive() && restart_electron.as_ref()
+                                .is_some_and(|el| el.gpu_osr_enabled(app.config.general.gpu_osr)),
                             recovery_paused,
                             buffers: app.buffers.len(),
                             live_runtimes,
