@@ -81,6 +81,22 @@ async function expectCleanTerminalRestore(term: TerminalHarness): Promise<void> 
 }
 
 describe("single-page renderer crash isolation E2E", () => {
+  test("closing the last private buffer immediately after a crash releases its partition", async () => {
+    await withSunamiSession("private-crash-close", async session => {
+      const term = await session.open(fixtures.url("/page-a"), { args: ["--private"] });
+      await term.waitForText("PageAlpha", 12_000);
+      const status = await session.daemonStatus();
+      const [renderer] = await waitForRendererPids(status.engine_pid, ids => ids.length === 1, "private page");
+      process.kill(renderer, "SIGKILL");
+      await term.waitForText("Renderer crashed");
+      await term.press("d");
+      await term.waitForTextGone("Renderer crashed");
+      expect(await session.daemonStatus()).toMatchObject({
+        engine_pid: status.engine_pid, engine_alive: true, buffers: 0, live_runtimes: 0,
+      });
+    });
+  }, 25_000);
+
   test(
     "killing Tab 1 renderer isolates Tab 2, supports [r] reload recovery, and [d] close",
     async () => {

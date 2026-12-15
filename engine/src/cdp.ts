@@ -110,16 +110,13 @@ export class CdpBridge {
   async attachForBuffer(
     bufferId: number,
     runtimeGen: number,
-    contentsId: number
+    contentsId: number,
+    isCurrent: () => boolean
   ): Promise<void> {
-    if (this.sessionByBuffer.has(bufferId)) {
-      return;
-    }
     await this.connect();
-    if (this.sessionByBuffer.has(bufferId)) {
-      return;
-    }
+    if (!isCurrent()) throw new Error("Runtime cancelled");
     const targets = await this.listPageTargets();
+    if (!isCurrent()) throw new Error("Runtime cancelled");
     const target = targets.find((page) => webContents.fromDevToolsTargetId(page.id)?.id === contentsId);
     if (!target) throw new Error("No DevTools target for web contents " + contentsId);
 
@@ -129,6 +126,12 @@ export class CdpBridge {
     })) as { sessionId: string };
 
     const sessionId = res.sessionId;
+    // The renderer may have gone away while Chrome was attaching. Never
+    // replace the session of its successor with a late reply.
+    if (!isCurrent()) {
+      await this.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+      throw new Error("Runtime cancelled");
+    }
     this.targetsBySession.set(sessionId, {
       targetId: target.id,
       sessionId,

@@ -457,7 +457,7 @@ fn resolve_electron_bin(engine_dir: &Path) -> Result<PathBuf> {
 #[async_trait]
 impl EngineAdapter for ElectronEngineAdapter {
     async fn create_runtime(&self, req: CreateRuntimeParams) -> Result<()> {
-        self.send_rpc(|req_id| EngineRequest::CreateRuntime {
+        let result = self.send_rpc(|req_id| EngineRequest::CreateRuntime {
             req_id,
             buffer_id: req.buffer_id,
             runtime_gen: req.runtime_gen,
@@ -473,7 +473,16 @@ impl EngineAdapter for ElectronEngineAdapter {
             no_script_enabled: req.no_script_enabled,
             allow_partial: req.allow_partial,
         })
-        .await?;
+        .await;
+        if let Err(err) = result {
+            // A timeout does not tell us whether Electron created the window.
+            let _ = self.send_only(&EngineRequest::DestroyRuntime {
+                req_id: self.next_req_id.fetch_add(1, Ordering::Relaxed),
+                buffer_id: req.buffer_id,
+                runtime_gen: req.runtime_gen,
+            }).await;
+            return Err(err);
+        }
         Ok(())
     }
 

@@ -76,7 +76,7 @@ export class RuntimeManager {
   private cdp: CdpBridge;
   private pendingPreloadRpcs = new Map<
     number,
-    { resolve: (payload: unknown) => void; reject: (err: Error) => void }
+    { slot: RuntimeSlot; resolve: (payload: unknown) => void; reject: (err: Error) => void }
   >();
   private pendingPermissions = new Map<number, (allow: boolean, remember: boolean) => void>();
   private pendingPrompts = new Map<
@@ -123,7 +123,7 @@ export class RuntimeManager {
         const slot = this.byWebContentsId.get(ev.sender.id);
         if (!slot) return;
         const pending = this.pendingPreloadRpcs.get(msg.reqId);
-        if (!pending) return;
+        if (pending?.slot !== slot) return;
         this.pendingPreloadRpcs.delete(msg.reqId);
         if (msg.ok) {
           pending.resolve(msg.payload);
@@ -848,7 +848,6 @@ export class RuntimeManager {
       },
     };
     const win = adopted ?? new BrowserWindow(windowOptions);
-    if (!adopted) await win.loadURL("about:blank");
     const slot: RuntimeSlot = {
       bufferId: req.buffer_id,
       runtimeGen: req.runtime_gen,
@@ -875,6 +874,15 @@ export class RuntimeManager {
 
     this.runtimes.set(req.buffer_id, slot);
     this.byWebContentsId.set(win.webContents.id, slot);
+    if (!adopted) {
+      try {
+        await win.loadURL("about:blank");
+        if (this.getSlot(slot.bufferId, slot.runtimeGen) !== slot) throw new Error("Runtime cancelled");
+      } catch (err) {
+        await this.destroyRuntime(slot.bufferId, slot.runtimeGen);
+        throw err;
+      }
+    }
     this.blocker.setBlockerEnabled(win.webContents.id, req.blocker_enabled);
     this.blocker.setNoScript(win.webContents.id, req.no_script_enabled);
 
@@ -904,6 +912,7 @@ export class RuntimeManager {
       const contentsId = win.webContents.id;
       win.once("closed", () => {
         if (this.runtimes.get(slot.bufferId) !== slot) return;
+        this.cancelPreloadRequests(slot);
         this.runtimes.delete(slot.bufferId);
         this.byWebContentsId.delete(contentsId);
         void this.cdp.detachBuffer(slot.bufferId).catch(() => {});
@@ -973,6 +982,8 @@ export class RuntimeManager {
     };
 
     win.webContents.on("did-navigate", (_e, url) => {
+      if (this.runtimes.get(slot.bufferId) !== slot) return;
+      this.cancelPreloadRequests(slot);
       slot.mediaGranted = false;
       this.cdp.forgetDocument(slot.bufferId);
       emitEvent({
@@ -1051,6 +1062,8 @@ export class RuntimeManager {
     });
 
     win.webContents.on("render-process-gone", (_e, details) => {
+      if (this.runtimes.get(slot.bufferId) !== slot) return;
+      void this.destroyRuntime(slot.bufferId, slot.runtimeGen);
       emitEvent({
         type: "runtime_crashed",
         buffer_id: slot.bufferId,
@@ -1062,7 +1075,9 @@ export class RuntimeManager {
 
     const initialUrl = req.url || "about:blank";
     try {
-      await this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.id);
+      await this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.id,
+        () => this.getSlot(slot.bufferId, slot.runtimeGen) === slot);
+      if (this.getSlot(slot.bufferId, slot.runtimeGen) !== slot) throw new Error("Runtime cancelled");
     } catch (err) {
       await this.destroyRuntime(slot.bufferId, slot.runtimeGen);
       throw err;
@@ -1098,6 +1113,7 @@ export class RuntimeManager {
     for (const popup of this.pendingPopups.values()) {
       if (popup.parent === slot && !popup.win.isDestroyed()) popup.win.destroy();
     }
+    this.cancelPreloadRequests(slot);
     this.runtimes.delete(bufferId);
     this.byWebContentsId.delete(slot.win.webContents.id);
     this.blocker.clearWebContents(slot.win.webContents.id);
@@ -1144,6 +1160,15 @@ export class RuntimeManager {
     return slot;
   }
 
+  private cancelPreloadRequests(slot: RuntimeSlot): void {
+    slot.hintRects.clear();
+    for (const [id, pending] of this.pendingPreloadRpcs) {
+      if (pending.slot !== slot) continue;
+      this.pendingPreloadRpcs.delete(id);
+      pending.reject(new Error("Document closed"));
+    }
+  }
+
   private invokePreload(
     slot: RuntimeSlot,
     channel: string,
@@ -1156,6 +1181,7 @@ export class RuntimeManager {
         reject(new Error(`preload RPC ${channel} timed out`));
       }, 3000);
       this.pendingPreloadRpcs.set(reqId, {
+        slot,
         resolve: (val) => {
           clearTimeout(timer);
           resolve(val);

@@ -406,6 +406,15 @@ async fn run_interactive_tui(
                             should_break = true;
                             break;
                         }
+                        DaemonEvent::Error { message } => {
+                            if renderer.last_snapshot().is_none() {
+                                anyhow::bail!("could not attach terminal: {message}");
+                            }
+                            if let Some(mut snapshot) = renderer.last_snapshot().cloned() {
+                                snapshot.status_bar.echo_message = Some(message);
+                                guard.write_frame(renderer.render(&snapshot).as_bytes())?;
+                            }
+                        }
                         _ => {}
                     }
                 }

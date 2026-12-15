@@ -282,11 +282,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
             let _ = self.sqlite.ensure_profile(profile, now);
         }
 
-        let restored = if initial_urls.is_empty() {
-            self.restored_windows.iter().position(|w| w.context == context).and_then(|i|
-                self.restored_windows.remove(i).layout.retained(&|id|
-                    self.buffers.get(&id).is_some_and(|b| b.context == context)))
-        } else { None };
+        let first_new_buffer = self.next_buffer_id;
+        let restore_index = self.restored_windows.iter()
+            .position(|w| initial_urls.is_empty() && w.context == context);
+        let restored = restore_index.and_then(|i|
+            self.restored_windows[i].layout.clone().retained(&|id|
+                self.buffers.get(&id).is_some_and(|b| b.context == context)));
         let mut target_buf_id = None;
         for raw_url in initial_urls {
             let url = self.config.resolve_url_or_search(&raw_url);
@@ -334,10 +335,42 @@ impl<E: EngineAdapter> BrowserApp<E> {
             last_focused_web_buffer: Some(buf_id),
             supports_patches,
         };
+        let prior_owners = self.viewport_owners.clone();
+        let mut started = Vec::new();
         self.windows.insert(win_id, win);
-        for (pane_id, id) in visible {
-            self.viewport_owners.set_owner(id, win_id, pane_id);
-            self.ensure_pane_buffer_awake(win_id, pane_id).await?;
+        let attached: Result<()> = async {
+            for &(pane_id, id) in &visible {
+                let existing = self.buffers[&id].active_runtime;
+                self.viewport_owners.set_owner(id, win_id, pane_id);
+                self.ensure_pane_buffer_awake(win_id, pane_id).await?;
+                if existing.is_none() && self.buffers[&id].active_runtime.is_some() {
+                    started.push(id);
+                }
+            }
+            Ok(())
+        }.await;
+        if let Err(err) = attached {
+            self.windows.remove(&win_id);
+            self.viewport_owners = prior_owners;
+            for id in started {
+                self.applied_viewports.remove(&id);
+                if let Some(generation) = self.buffers.get_mut(&id).and_then(WebBuffer::suspend) {
+                    let _ = self.engine.destroy_runtime(id, generation).await;
+                }
+            }
+            self.buffers.retain(|id, _| id.0 < first_new_buffer);
+            for (_, id) in visible {
+                if let Some((wid, pid)) = self.viewport_owners.owner(id)
+                    && self.buffers.get(&id).is_some_and(|b| b.active_runtime.is_some())
+                {
+                    let _ = self.ensure_pane_buffer_awake(wid, pid).await;
+                }
+            }
+            let _ = self.reconcile_visibility_and_painting().await;
+            return Err(err);
+        }
+        if let Some(i) = restore_index {
+            self.restored_windows.remove(i);
         }
         let snap = self.snapshot_for_window(win_id).unwrap();
         Ok((win_id, snap))
@@ -491,8 +524,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 height_px: pixel_rect.height.max(240),
                 dpr,
             });
-            self.engine
-                .create_runtime(CreateRuntimeParams {
+            if let Err(err) = self.engine.create_runtime(CreateRuntimeParams {
                     buffer_id: buf_id,
                     runtime_gen,
                     partition,
@@ -507,7 +539,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     no_script_enabled,
                     allow_partial: state.allow_partial,
                 })
-                .await?;
+                .await
+            {
+                self.buffers.get_mut(&buf_id).unwrap().suspend();
+                return Err(err);
+            }
             self.applied_viewports.insert(buf_id, state);
         } else {
             self.sync_viewport(buf_id).await?;

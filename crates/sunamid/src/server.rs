@@ -196,6 +196,10 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     ssh_host,
                     supports_patches,
                 } => {
+                    if clients.get(&conn_id).and_then(|ch| ch.window_id).is_some() {
+                        send_client_error(&clients, conn_id, "Window already attached".into());
+                        continue;
+                    }
                     if let Some(host) = ssh_host.as_deref() {
                         let part = context.partition_name();
                         match ssh_mgr
