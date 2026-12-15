@@ -1,9 +1,23 @@
 use std::collections::{BTreeMap, HashMap};
 
 use sunami_proto::{
-    BorderCell, BufferId, CellRect, Direction, InternalBufferKind, PaneId, PixelRect, SplitAxis,
-    WindowId,
+    BorderCell, BufferId, CellRect, Direction, InternalBufferKind, MouseEvent, PaneId, PixelRect,
+    SplitAxis, ViewportSpec, WindowId,
 };
+
+/// Undo the terminal's page placement, then convert to Chromium CSS pixels.
+/// A prompt clips both rectangles by the same fraction, so use their full sizes.
+pub fn map_mouse_to_viewport(mouse: MouseEvent, pane: PixelRect, viewport: ViewportSpec) -> MouseEvent {
+    let map = |offset: u32, displayed: u32, source: u32| {
+        let css_size = (f64::from(source) / viewport.dpr).floor().max(1.0);
+        (f64::from(offset) * css_size / f64::from(displayed.max(1))).min(css_size - 1.0) as u32
+    };
+    MouseEvent {
+        x_px: map(mouse.x_px.saturating_sub(pane.x), pane.width, viewport.width_px),
+        y_px: map(mouse.y_px.saturating_sub(pane.y), pane.height, viewport.height_px),
+        ..mouse
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneTarget {
@@ -544,14 +558,32 @@ impl PaneTree {
 }
 
 /// Ensures each live `WebBuffer` has exactly one viewport-owning pane driving Chromium size.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ViewportOwnershipMap {
     owners: HashMap<BufferId, (WindowId, PaneId)>,
+    focus_order: Vec<(WindowId, PaneId)>,
 }
 
 impl ViewportOwnershipMap {
     pub fn set_owner(&mut self, buffer_id: BufferId, window_id: WindowId, pane_id: PaneId) {
+        self.focus_order.retain(|&pane| pane != (window_id, pane_id));
+        self.focus_order.push((window_id, pane_id));
         self.owners.insert(buffer_id, (window_id, pane_id));
+    }
+
+    /// Keep the current owner while it still shows the buffer. Otherwise prefer
+    /// the most recently focused survivor, then a never-focused restored pane.
+    pub fn reconcile(&mut self, buffer_id: BufferId, viewers: &[(WindowId, PaneId)]) {
+        if self.owner(buffer_id).is_some_and(|owner| viewers.contains(&owner)) {
+            return;
+        }
+        let next = self.focus_order.iter().rev().find(|pane| viewers.contains(pane))
+            .or_else(|| viewers.first());
+        if let Some(&pane) = next {
+            self.owners.insert(buffer_id, pane);
+        } else {
+            self.owners.remove(&buffer_id);
+        }
     }
 
     pub fn owner(&self, buffer_id: BufferId) -> Option<(WindowId, PaneId)> {
@@ -563,10 +595,12 @@ impl ViewportOwnershipMap {
     }
 
     pub fn remove_window(&mut self, window_id: WindowId) {
+        self.focus_order.retain(|&(w, _)| w != window_id);
         self.owners.retain(|_, (w, _)| *w != window_id);
     }
 
     pub fn remove_pane(&mut self, window_id: WindowId, pane_id: PaneId) {
+        self.focus_order.retain(|&pane| pane != (window_id, pane_id));
         self.owners
             .retain(|_, (w, p)| !(*w == window_id && *p == pane_id));
     }

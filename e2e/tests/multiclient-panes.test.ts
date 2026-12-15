@@ -33,6 +33,20 @@ async function expectCleanTerminalRestore(term: TerminalHarness): Promise<void> 
 }
 
 describe("shared-buffer viewport ownership, split focus, and Emacs E2E", () => {
+  test("a final small paint reaches both native and scaled viewers", async () => {
+    await withSunamiSession("scaled-final-paint", async session => {
+      const scaled = await session.open(fixtures.url("/partial-reflow"), { cols: 100, rows: 31 });
+      await scaled.waitForText("geom:", 12_000);
+      const owner = await session.open("", { cols: 80, rows: 25 });
+      await owner.waitForPixel(80, 80, [30, 100, 230], 20);
+      await scaled.waitForPixel(100, 100, [30, 100, 230], 20);
+      await enableMouseCapture(owner);
+      await owner.mouseClick({ xPx: 80, yPx: 80 });
+      await owner.waitForPixel(80, 80, [34, 170, 68], 20);
+      await scaled.waitForPixel(100, 100, [34, 170, 68], 20);
+    });
+  }, 25_000);
+
   test(
     "two clients of differing dimensions transfer viewport_owner and resize Chromium frames",
     async () => {
@@ -65,6 +79,16 @@ describe("shared-buffer viewport ownership, split focus, and Emacs E2E", () => {
         );
         await term2.waitForPixel(300, 190, [204, 51, 51], 20);
 
+        await term2.type("ZZ");
+        expect((await term2.waitForExit()).exitCode).toBe(0);
+        await expectCleanTerminalRestore(term2);
+        await term1.waitForPlacement(
+          ps => ps.some(p => p.imageWidth === 1000 && p.imageHeight === 580),
+          "detaching the owner restores the surviving client's surface without input",
+        );
+        const term3 = await session.open("", { cols: 60, rows: 20 });
+        await term3.waitForPixel(300, 190, [204, 51, 51], 20);
+
         // Re-focus buffer in term1 so viewport_owner transfers back to term1 (1000x580).
         await term1.press("b");
         await term1.waitForText("Switch Buffer");
@@ -75,9 +99,9 @@ describe("shared-buffer viewport ownership, split focus, and Emacs E2E", () => {
           12_000,
         );
 
-        await term2.type("ZZ");
-        expect((await term2.waitForExit()).exitCode).toBe(0);
-        await expectCleanTerminalRestore(term2);
+        await term3.type("ZZ");
+        expect((await term3.waitForExit()).exitCode).toBe(0);
+        await expectCleanTerminalRestore(term3);
 
         await term1.type("ZQ");
         expect((await term1.waitForExit()).exitCode).toBe(0);

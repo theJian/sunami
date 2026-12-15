@@ -65,6 +65,14 @@ pub struct WindowState {
     pub supports_patches: bool,
 }
 
+#[derive(Debug, PartialEq)]
+struct ViewportState {
+    generation: RuntimeGen,
+    owner: Option<(WindowId, PaneId, ViewportSpec)>,
+    viewers: Vec<(WindowId, PaneId)>,
+    allow_partial: bool,
+}
+
 /// Side effects returned from `BrowserApp` to the daemon server loop.
 #[derive(Debug, Clone)]
 pub enum AppEffect {
@@ -117,6 +125,7 @@ pub struct BrowserApp<E: EngineAdapter> {
     pub buffers: BTreeMap<BufferId, WebBuffer>,
     pub windows: BTreeMap<WindowId, WindowState>,
     pub viewport_owners: ViewportOwnershipMap,
+    applied_viewports: BTreeMap<BufferId, ViewportState>,
     pub closed_stack: Vec<ClosedBufferRecord>,
     pub downloads: Vec<DownloadRecord>,
     pub messages: Vec<String>,
@@ -168,6 +177,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             buffers: BTreeMap::new(),
             windows: BTreeMap::new(),
             viewport_owners: ViewportOwnershipMap::default(),
+            applied_viewports: BTreeMap::new(),
             closed_stack: Vec::new(),
             downloads,
             messages: Vec::new(),
@@ -326,12 +336,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
         };
         self.windows.insert(win_id, win);
         for (pane_id, id) in visible {
-            let existing = self.buffers.get(&id).and_then(|buf| buf.active_runtime);
             self.viewport_owners.set_owner(id, win_id, pane_id);
             self.ensure_pane_buffer_awake(win_id, pane_id).await?;
-            if let Some(generation) = existing {
-                self.engine.request_full_frame(id, generation).await?;
-            }
         }
         let snap = self.snapshot_for_window(win_id).unwrap();
         Ok((win_id, snap))
@@ -345,6 +351,17 @@ impl<E: EngineAdapter> BrowserApp<E> {
         Ok(())
     }
 
+    pub async fn focus_window(&mut self, window_id: WindowId, focused: bool) -> Result<()> {
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            win.focused = focused;
+            if focused && let PaneTarget::WebBuffer(id) = win.pane_tree.focused_leaf().target {
+                self.viewport_owners.set_owner(id, window_id, win.pane_tree.focused_pane);
+                self.reconcile_visibility_and_painting().await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn resize_window(
         &mut self,
         window_id: WindowId,
@@ -355,7 +372,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
         dpr: f64,
     ) -> Result<Vec<AppEffect>> {
         let dpr = resolve_effective_dpr(dpr, self.engine_display_scale, cell_w, cell_h);
-        let mut to_resize = Vec::new();
         if let Some(win) = self.windows.get_mut(&window_id) {
             win.cols = cols;
             win.rows = rows;
@@ -365,31 +381,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
             win.pane_tree
                 .compute_layout(cols, rows, cell_w, cell_h, prompt_rows);
-            for leaf in win.pane_tree.root.leaves() {
-                if let PaneTarget::WebBuffer(buf_id) = leaf.target
-                    && self.viewport_owners.is_owner(buf_id, window_id, leaf.id)
-                {
-                    to_resize.push((buf_id, leaf.pixel_rect.width, leaf.pixel_rect.height, dpr));
-                }
-            }
-        }
-        for (buf_id, w, h, dpr) in to_resize {
-            if let Some(runtime_gen) = self.buffers.get(&buf_id).and_then(|b| b.active_runtime)
-                && w > 0
-                && h > 0
-            {
-                self.engine
-                    .resize_viewport(
-                        buf_id,
-                        runtime_gen,
-                        ViewportSpec {
-                            width_px: w,
-                            height_px: h,
-                            dpr,
-                        },
-                    )
-                    .await?;
-            }
+            self.reconcile_visibility_and_painting().await?;
         }
         Ok(vec![AppEffect::RenderWindow(window_id)])
     }
@@ -477,7 +469,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
             self.unrouted_partitions.contains(&b.context.partition_name())) {
             return Ok(());
         }
-        let is_owner = self.viewport_owners.is_owner(buf_id, window_id, pane_id);
         let need_create = self
             .buffers
             .get(&buf_id)
@@ -494,12 +485,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
             let url = buf.url.clone();
             let blocker_enabled = buf.has_mode("blocker-mode");
             let no_script_enabled = buf.has_mode("no-script-mode");
-            let vp = ViewportSpec {
+            let state = self.viewport_state(buf_id, Some(runtime_gen)).unwrap();
+            let vp = state.owner.map(|(_, _, spec)| spec).unwrap_or(ViewportSpec {
                 width_px: pixel_rect.width.max(320),
                 height_px: pixel_rect.height.max(240),
                 dpr,
-            };
-            let allow_partial = self.allow_partial_for_buffer(buf_id);
+            });
             self.engine
                 .create_runtime(CreateRuntimeParams {
                     buffer_id: buf_id,
@@ -514,67 +505,96 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     max_fps: self.config.general.max_fps,
                     blocker_enabled,
                     no_script_enabled,
-                    allow_partial,
+                    allow_partial: state.allow_partial,
                 })
                 .await?;
-        } else if is_owner
-            && let Some(runtime_gen) = self.buffers.get(&buf_id).and_then(|b| b.active_runtime)
-            && pixel_rect.width > 0
-            && pixel_rect.height > 0
-        {
-            self.engine
-                .resize_viewport(
-                    buf_id,
-                    runtime_gen,
-                    ViewportSpec {
-                        width_px: pixel_rect.width,
-                        height_px: pixel_rect.height,
-                        dpr,
-                    },
-                )
-                .await?;
-            let allow_partial = self.allow_partial_for_buffer(buf_id);
-            self.engine
-                .set_painting(buf_id, runtime_gen, true, allow_partial)
-                .await?;
+            self.applied_viewports.insert(buf_id, state);
+        } else {
+            self.sync_viewport(buf_id).await?;
         }
 
         Ok(())
     }
 
-    fn allow_partial_for_buffer(&self, buffer_id: BufferId) -> bool {
-        let mut visible = false;
-        for win in self.windows.values() {
-            let mut panes = win.pane_tree.root.leaves().into_iter()
-                .filter(|leaf| leaf.target == PaneTarget::WebBuffer(buffer_id));
-            if panes.next().is_some() {
-                if !win.supports_patches || panes.next().is_some() { return false; }
-                visible = true;
+    /// Chromium renders a single surface. Keep prompt cropping local to the TTY
+    /// and only allow deltas if every viewer can place that surface natively.
+    fn viewport_state(
+        &mut self,
+        id: BufferId,
+        generation: Option<RuntimeGen>,
+    ) -> Option<ViewportState> {
+        let mut viewers = Vec::new();
+        let mut allow_partial = true;
+        let mut first_spec = None;
+        for (&wid, win) in &self.windows {
+            let mut seen = false;
+            for leaf in win.pane_tree.root.leaves() {
+                if leaf.target != PaneTarget::WebBuffer(id) {
+                    continue;
+                }
+                let rect = leaf.pixel_rect;
+                let spec = (rect.width, rect.height, win.dpr);
+                allow_partial &= !seen && win.supports_patches
+                    && rect.width >= 320 && rect.height >= 240
+                    && first_spec.is_none_or(|first| first == spec);
+                first_spec.get_or_insert(spec);
+                seen = true;
+                viewers.push((wid, leaf.id));
             }
         }
-        visible
+        self.viewport_owners.reconcile(id, &viewers);
+        let generation = generation?;
+        let owner = self.viewport_owners.owner(id).map(|(wid, pid)| {
+            let win = &self.windows[&wid];
+            let rect = win.pane_tree.root.find_leaf(pid).unwrap().pixel_rect;
+            (wid, pid, ViewportSpec {
+                width_px: rect.width.max(320),
+                height_px: rect.height.max(240),
+                dpr: win.dpr,
+            })
+        });
+        Some(ViewportState { generation, owner, viewers, allow_partial: owner.is_some() && allow_partial })
+    }
+
+    async fn sync_viewport(&mut self, id: BufferId) -> Result<()> {
+        let generation = self.buffers.get(&id).and_then(|b| b.active_runtime);
+        let Some(next) = self.viewport_state(id, generation) else {
+            self.applied_viewports.remove(&id);
+            return Ok(());
+        };
+        if self.applied_viewports.get(&id) == Some(&next) {
+            return Ok(());
+        }
+        // Invalidate before the first RPC. A partially applied change (e.g. a
+        // failed second attach) must not prevent the old layout being restored.
+        let prior = self.applied_viewports.remove(&id).filter(|p| p.generation == next.generation);
+        let prev_owner = prior.as_ref().and_then(|p| p.owner);
+        if let Some((_, _, spec)) = next.owner && prev_owner.map(|(_, _, vp)| vp) != Some(spec) {
+            self.engine.resize_viewport(id, next.generation, spec).await?;
+        }
+        if prior.as_ref().is_none_or(|p| {
+            p.owner.is_some() != next.owner.is_some() || p.allow_partial != next.allow_partial
+        }) {
+            self.engine.set_painting(id, next.generation, next.owner.is_some(), next.allow_partial).await?;
+        }
+        // A resize invalidates the worker's surface already. A new viewer or
+        // ownership transfer may have no paint at all on a static page.
+        if let Some((wid, pid, _)) = next.owner
+            && (prev_owner.map(|(w, p, _)| (w, p)) != Some((wid, pid))
+                || prior.as_ref().is_some_and(|p| next.viewers.iter().any(|v| !p.viewers.contains(v))))
+        {
+            self.engine.request_full_frame(id, next.generation).await?;
+        }
+        self.applied_viewports.insert(id, next);
+        Ok(())
     }
 
     async fn reconcile_visibility_and_painting(&mut self) -> Result<()> {
-        let pairs: Vec<(BufferId, RuntimeGen, bool, bool)> = self
-            .buffers
-            .iter()
-            .filter_map(|(&id, b)| {
-                b.active_runtime.map(|rg| {
-                    let mut visible_count = 0usize;
-                    for win in self.windows.values() {
-                        for leaf in win.pane_tree.root.leaves() {
-                            if leaf.target == PaneTarget::WebBuffer(id) {
-                                visible_count += 1;
-                            }
-                        }
-                    }
-                    (id, rg, visible_count > 0, self.allow_partial_for_buffer(id))
-                })
-            })
+        let ids: Vec<_> = self.buffers.iter()
+            .filter_map(|(&id, b)| (b.active_runtime.is_some() || self.viewport_owners.owner(id).is_some()).then_some(id))
             .collect();
-        for (id, rg, en, allow_partial) in pairs {
-            let _ = self.engine.set_painting(id, rg, en, allow_partial).await;
+        for id in ids {
+            self.sync_viewport(id).await?;
         }
         Ok(())
     }
@@ -642,40 +662,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
         {
             prev_buf.last_active_at = now;
         }
-        if let Some(prev_id) = prev_buf_id
-            && self.viewport_owners.is_owner(prev_id, window_id, pane_id)
-        {
-            let other_owner = self.windows.iter().find_map(|(&wid, win)| {
-                win.pane_tree.root.leaves().into_iter().find_map(|leaf| {
-                    (leaf.target == PaneTarget::WebBuffer(prev_id)
-                        && (wid, leaf.id) != (window_id, pane_id))
-                        .then_some((wid, leaf.id))
-                })
-            });
-            if let Some((other_wid, other_pid)) = other_owner {
-                self.viewport_owners
-                    .set_owner(prev_id, other_wid, other_pid);
-                self.ensure_pane_buffer_awake(other_wid, other_pid).await?;
-            } else {
-                self.viewport_owners.remove_buffer(prev_id);
-            }
-        }
         if let Some(buf) = self.buffers.get_mut(&buffer_id) {
             buf.last_active_at = now;
         }
-        let had_runtime = self
-            .buffers
-            .get(&buffer_id)
-            .and_then(|b| b.active_runtime)
-            .is_some();
         self.viewport_owners.set_owner(buffer_id, window_id, pane_id);
         self.ensure_pane_buffer_awake(window_id, pane_id).await?;
         self.reconcile_visibility_and_painting().await?;
-        if had_runtime
-            && let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
-        {
-            let _ = self.engine.request_full_frame(buffer_id, rg).await;
-        }
         let _ = self.run_idle_sleep_sweep(now).await;
         Ok(())
     }
@@ -832,14 +824,16 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let mut effects = Vec::new();
         if mouse.kind == MouseEventKind::Down
             && let Some(win) = self.windows.get_mut(&window_id)
-            && win.pane_tree.focused_pane != clicked_pane_id
+            && (win.pane_tree.focused_pane != clicked_pane_id
+                || matches!(target, PaneTarget::WebBuffer(id)
+                    if !self.viewport_owners.is_owner(id, window_id, clicked_pane_id)))
         {
             win.pane_tree.focused_pane = clicked_pane_id;
             if let PaneTarget::WebBuffer(bid) = target {
                 win.last_focused_web_buffer = Some(bid);
                 self.viewport_owners
                     .set_owner(bid, window_id, clicked_pane_id);
-                let _ = self.ensure_pane_buffer_awake(window_id, clicked_pane_id).await;
+                self.ensure_pane_buffer_awake(window_id, clicked_pane_id).await?;
             }
             effects.push(AppEffect::RenderWindow(window_id));
         }
@@ -847,14 +841,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
         match target {
             PaneTarget::WebBuffer(bid) => {
                 if let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime) {
-                    let scale = if dpr > 0.0 { dpr } else { 1.0 };
-                    let local_x = ((mouse.x_px.saturating_sub(pane_px.x)) as f64 / scale).round() as u32;
-                    let local_y = ((mouse.y_px.saturating_sub(pane_px.y)) as f64 / scale).round() as u32;
-                    let scaled = MouseEvent {
-                        x_px: local_x,
-                        y_px: local_y,
-                        ..mouse
-                    };
+                    let viewport = self.applied_viewports.get(&bid)
+                        .and_then(|state| state.owner.map(|(_, _, spec)| spec))
+                        .unwrap_or(ViewportSpec { width_px: pane_px.width, height_px: pane_px.height, dpr });
+                    let scaled = crate::pane::map_mouse_to_viewport(mouse, pane_px, viewport);
                     self.engine
                         .send_input(bid, rg, EngineInputEvent::Mouse { mouse: scaled })
                         .await?;
@@ -1994,26 +1984,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     w.pane_tree.balance();
                 }
                 self.recompute_window_layout(window_id);
-                let resize_targets: Vec<(PaneId, BufferId)> = self
-                    .windows
-                    .get(&window_id)
-                    .map(|w| {
-                        w.pane_tree
-                            .root
-                            .leaves()
-                            .into_iter()
-                            .filter_map(|l| match l.target {
-                                PaneTarget::WebBuffer(bid) => Some((l.id, bid)),
-                                PaneTarget::InternalBuffer(_) => None,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for (pid, bid) in resize_targets {
-                    if self.viewport_owners.is_owner(bid, window_id, pid) {
-                        self.ensure_pane_buffer_awake(window_id, pid).await?;
-                    }
-                }
+                self.reconcile_visibility_and_painting().await?;
             }
             "toggle-mode" => {
                 if let Some(mode_name) = args.first()
@@ -2224,43 +2195,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
         win.pane_tree
             .compute_layout(win.cols, win.rows, win.cell_w, win.cell_h, prompt_rows);
 
-        let resize_pairs: Vec<(PaneId, BufferId, ViewportSpec)> = win
-            .pane_tree
-            .root
-            .leaves()
-            .into_iter()
-            .filter_map(|l| match l.target {
-                PaneTarget::WebBuffer(bid) => Some((
-                    l.id,
-                    bid,
-                    ViewportSpec {
-                        width_px: l.pixel_rect.width,
-                        height_px: l.pixel_rect.height,
-                        dpr: win.dpr,
-                    },
-                )),
-                PaneTarget::InternalBuffer(_) => None,
-            })
-            .collect();
-
         if let PaneTarget::WebBuffer(bid) = target {
-            if let Some(w) = self.windows.get_mut(&window_id) {
-                w.last_focused_web_buffer = Some(bid);
-            }
+            win.last_focused_web_buffer = Some(bid);
             self.viewport_owners.set_owner(bid, window_id, new_pane_id);
         }
 
         self.ensure_pane_buffer_awake(window_id, new_pane_id).await?;
-        for (pid, bid, vp) in resize_pairs {
-            if self.viewport_owners.is_owner(bid, window_id, pid)
-                && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
-                && vp.width_px > 0
-                && vp.height_px > 0
-            {
-                let _ = self.engine.resize_viewport(bid, rg, vp).await;
-            }
-        }
-        Ok(())
+        self.reconcile_visibility_and_painting().await
     }
 
     async fn navigate_buffer(&mut self, buffer_id: BufferId, url: &str) -> Result<()> {
@@ -2373,6 +2314,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             });
         }
         self.viewport_owners.remove_buffer(buffer_id);
+        self.applied_viewports.remove(&buffer_id);
 
         // Reassign any panes that were showing the deleted buffer.
         let mut panes_to_wake = Vec::new();
@@ -2395,18 +2337,17 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 if let Some(leaf) = win.pane_tree.root.find_leaf_mut(pid) {
                     if let Some(next_id) = replacement {
                         leaf.target = PaneTarget::WebBuffer(next_id);
-                        panes_to_wake.push((wid, pid, next_id));
+                        panes_to_wake.push((wid, pid));
                     } else {
                         leaf.target = PaneTarget::InternalBuffer(InternalBufferKind::Buffers);
                     }
                 }
             }
         }
-        for (wid, pid, bid) in panes_to_wake {
-            self.viewport_owners.set_owner(bid, wid, pid);
+        for (wid, pid) in panes_to_wake {
             let _ = self.ensure_pane_buffer_awake(wid, pid).await;
         }
-        Ok(())
+        self.reconcile_visibility_and_painting().await
     }
 
     pub async fn suspend_buffer(&mut self, buffer_id: BufferId) -> Result<()> {

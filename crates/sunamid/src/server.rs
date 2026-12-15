@@ -331,9 +331,9 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                 }
                 ClientRequest::FocusChanged { focused } => {
                     if let Some(wid) = clients.get(&conn_id).and_then(|c| c.window_id)
-                        && let Some(w) = app.windows.get_mut(&wid)
+                        && let Err(err) = app.focus_window(wid, focused).await
                     {
-                        w.focused = focused;
+                        send_client_error(&clients, conn_id, err.to_string());
                     }
                 }
                 ClientRequest::OpenUrls {
