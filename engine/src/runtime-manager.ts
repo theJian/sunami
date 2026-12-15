@@ -609,9 +609,11 @@ export class RuntimeManager {
         break;
       case "list_devtools_targets": {
         try {
-          const targets = await this.cdp.listPageTargets();
+          const targets = await this.cdp.attachedPageTargets();
           this.replyOk(req.req_id, {
             targets: targets.map((t) => ({
+              buffer_id: t.buffer_id,
+              runtime_gen: t.runtime_gen,
               id: t.id,
               title: t.title,
               url: t.url,

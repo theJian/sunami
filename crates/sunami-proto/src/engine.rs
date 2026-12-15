@@ -237,6 +237,8 @@ pub struct DocumentPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DevToolsTarget {
+    pub buffer_id: BufferId,
+    pub runtime_gen: RuntimeGen,
     pub id: String,
     pub title: String,
     pub url: String,

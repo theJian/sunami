@@ -1900,15 +1900,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 } else if let Some(bid) = target_buf_id
                     && let Some(buf) = self.buffers.get(&bid)
                 {
-                    let target_url = buf.url.clone();
                     let targets = self.engine.list_devtools_targets().await?;
                     if let Some(dev_url) = targets
                         .iter()
-                        .find(|t| t.url == target_url)
-                        .or_else(|| targets.first())
+                        .find(|t| t.buffer_id == bid && buf.accept_event(t.runtime_gen))
                         .and_then(|t| t.devtools_frontend_url.clone())
                     {
-                        let ctx = self.window_context(window_id);
+                        let ctx = buf.context.clone();
                         let dev_bid = self.create_buffer_record(ctx, dev_url);
                         if let Some(dbuf) = self.buffers.get_mut(&dev_bid) {
                             dbuf.is_devtools = true;

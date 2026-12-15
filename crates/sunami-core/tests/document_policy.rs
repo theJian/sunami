@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use sunami_core::{app::BrowserApp, engine::MockEngineAdapter, storage::SqliteStore};
-use sunami_proto::{BufferId, EngineEvent, RuntimeGen, StorageContext, WindowId};
+use sunami_proto::{BufferId, DevToolsTarget, EngineEvent, RuntimeGen, StorageContext, WindowId};
 
 type App = BrowserApp<MockEngineAdapter>;
 
@@ -99,4 +99,42 @@ async fn unsupported_modes_cannot_claim_success_or_change_the_session() {
     assert_eq!(app.buffers[&id].modes, initial);
     assert_eq!(app.session_snapshot().buffers[0].modes, initial);
     assert!(app.engine.calls().is_empty());
+}
+
+#[tokio::test]
+async fn devtools_requires_the_exact_profile_buffer_and_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = new_app(&dir);
+    let url = "https://shared.test/";
+    let (_, home) = attach(&mut app, "home", vec![url.into()]).await;
+    let (wid, work) = attach(&mut app, "work", vec![url.into()]).await;
+    let target = |buffer_id, generation, name: &str| DevToolsTarget {
+        buffer_id,
+        runtime_gen: RuntimeGen(generation),
+        id: name.into(),
+        title: name.into(),
+        url: url.into(),
+        web_socket_debugger_url: None,
+        devtools_frontend_url: Some(format!("devtools://devtools/{name}")),
+    };
+    app.engine.state.lock().unwrap().devtools_targets =
+        vec![target(home, 1, "home"), target(work, 2, "stale")];
+    let (_, msg, _, _) = app
+        .run_named_command(Some(wid), None, "toggle-devtools", &[])
+        .await
+        .unwrap();
+    assert!(msg.contains("No DevTools target"));
+    assert_eq!(app.buffers.len(), 2);
+    app.engine
+        .state
+        .lock()
+        .unwrap()
+        .devtools_targets
+        .push(target(work, 1, "work"));
+    app.run_named_command(Some(wid), None, "toggle-devtools", &[])
+        .await
+        .unwrap();
+    let dev = app.buffers.values().find(|b| b.is_devtools).unwrap();
+    assert_eq!(dev.url, "devtools://devtools/work");
+    assert_eq!(dev.context, app.buffers[&work].context);
 }

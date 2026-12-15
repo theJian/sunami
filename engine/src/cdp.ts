@@ -103,6 +103,15 @@ export class CdpBridge {
     return items.filter((t) => t.type === "page");
   }
 
+  async attachedPageTargets() {
+    const pages = await this.listPageTargets();
+    const owners = new Map([...this.targetsBySession.values()].map(s => [s.targetId, s]));
+    return pages.flatMap(page => {
+      const owner = owners.get(page.id);
+      return owner ? [{ ...page, buffer_id: owner.bufferId, runtime_gen: owner.runtimeGen }] : [];
+    });
+  }
+
   hasSession(bufferId: number): boolean {
     return this.sessionByBuffer.has(bufferId);
   }
