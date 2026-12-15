@@ -454,23 +454,12 @@ export class RuntimeManager {
       }
       case "scroll_to_y": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
-        if (slot) {
-          void slot.win.webContents
-            .executeJavaScript(`window.scrollTo(0, ${Number(req.y_px) || 0});`, true)
-            .catch(() => {});
-        }
+        slot?.win.webContents.send("sunami:scroll-to-y", req.y_px);
         break;
       }
       case "scroll_by": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
-        if (slot) {
-          void slot.win.webContents
-            .executeJavaScript(
-              `window.scrollBy(${Number(req.dx) || 0}, ${Number(req.dy) || 0});`,
-              true
-            )
-            .catch(() => {});
-        }
+        slot?.win.webContents.send("sunami:scroll-by", req.dx, req.dy);
         break;
       }
       case "extract_reader": {

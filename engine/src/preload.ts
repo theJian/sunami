@@ -247,6 +247,15 @@ function queryHints(chars: string): HintRecord[] {
   return records;
 }
 
+// executeJavaScript waits for the page to finish loading. Scroll as soon as it has layout.
+ipcRenderer.on("sunami:scroll-by", (_ev, dx: number, dy: number) => {
+  window.scrollBy(dx, dy);
+});
+
+ipcRenderer.on("sunami:scroll-to-y", (_ev, y: number) => {
+  window.scrollTo(0, y);
+});
+
 ipcRenderer.on("sunami:query-hints", (_ev, msg: { reqId: number; chars: string }) => {
   const hints = queryHints(msg.chars);
   ipcRenderer.send("sunami:reply", { reqId: msg.reqId, ok: true, payload: { hints } });

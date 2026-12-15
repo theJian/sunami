@@ -1314,21 +1314,17 @@ impl<E: EngineAdapter> BrowserApp<E> {
             "scroll-right" => self.scroll_step(target_buf_id, 80.0, 0.0).await?,
             "scroll-page-down" => self.scroll_step(target_buf_id, 0.0, 420.0).await?,
             "scroll-page-up" => self.scroll_step(target_buf_id, 0.0, -420.0).await?,
-            "scroll-to-top" => {
+            "scroll-to-top" | "scroll-to-bottom" => {
                 if let Some(bid) = target_buf_id
                     && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
                 {
-                    self.engine.scroll_to_y(bid, rg, 0.0).await?;
-                }
-            }
-            "scroll-to-bottom" => {
-                if let Some(bid) = target_buf_id
-                    && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
-                {
-                    let _ = self
-                        .engine
-                        .execute_script(bid, rg, "window.scrollTo(0, document.body.scrollHeight);")
-                        .await;
+                    // The browser clamps large offsets to the current end of the page.
+                    let y = if command == "scroll-to-bottom" {
+                        f64::from(i32::MAX)
+                    } else {
+                        0.0
+                    };
+                    self.engine.scroll_to_y(bid, rg, y).await?;
                 }
             }
             "history-backwards" => {
