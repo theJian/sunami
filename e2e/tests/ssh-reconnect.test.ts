@@ -122,6 +122,12 @@ describe("sunami SSH reconnect E2E", () => {
             expect(fs.readFileSync(servedPath, "utf8").trim()).toBe(String(newPid));
             await term.waitForPixel(400, 240, [34, 153, 102], 20, 12_000);
 
+            await runPromptCommand(term, "delete-current-buffer");
+            await waitUntil(() => !isPidAlive(newPid), "last buffer released its SSH tunnel");
+            const afterDelete = await session.daemonStatus();
+            expect(afterDelete.pid).toBe(status.pid);
+            expect(afterDelete.ssh_tunnels).toBe(0);
+
             await term.type("ZQ");
             const exited = await term.waitForExit();
             expect(exited.exitCode).toBe(0);

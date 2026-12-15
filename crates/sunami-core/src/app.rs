@@ -132,6 +132,7 @@ pub struct BrowserApp<E: EngineAdapter> {
     pub last_find: Option<(BufferId, String)>,
     pub engine_recovering: bool,
     pub unrouted_partitions: HashSet<String>,
+    released_ssh_partitions: Vec<String>,
     restored_windows: Vec<SavedWindow>,
     restored_active: Option<BufferId>,
     next_buffer_id: u64,
@@ -184,6 +185,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             last_find: None,
             engine_recovering: false,
             unrouted_partitions: HashSet::new(),
+            released_ssh_partitions: Vec::new(),
             restored_windows: vec![],
             restored_active: None,
             next_buffer_id: 1,
@@ -2329,6 +2331,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
         Ok(())
     }
 
+    pub fn take_released_ssh_partitions(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.released_ssh_partitions)
+    }
+
     pub async fn delete_buffer(&mut self, buffer_id: BufferId) -> Result<()> {
         let Some(buf) = self.buffers.get(&buffer_id) else {
             return Ok(());
@@ -2339,6 +2345,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
         self.suspend_buffer(buffer_id).await?;
         if final_owner {
             self.engine.release_partition(&context.partition_name()).await?;
+            if matches!(context, StorageContext::Ssh { .. }) {
+                self.released_ssh_partitions.push(context.partition_name());
+            }
         }
         let buf = self.buffers.remove(&buffer_id).unwrap();
         if !buf.context.is_ephemeral() && !buf.is_devtools {

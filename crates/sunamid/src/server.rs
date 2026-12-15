@@ -200,6 +200,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                         send_client_error(&clients, conn_id, "Window already attached".into());
                         continue;
                     }
+                    let ssh_partition = ssh_host.as_ref().map(|_| context.partition_name());
                     if let Some(host) = ssh_host.as_deref() {
                         let part = context.partition_name();
                         match ssh_mgr
@@ -210,6 +211,9 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                                 if let Err(err) =
                                     engine.set_partition_proxy(&part, proxy_cfg).await
                                 {
+                                    if !app.buffers.values().any(|b| b.context.partition_name() == part) {
+                                        ssh_mgr.close_partition(&part).await;
+                                    }
                                     send_client_error(&clients, conn_id, format!("{err}"));
                                     continue;
                                 }
@@ -246,7 +250,15 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                             window_to_conn.insert(wid, conn_id);
                             schedule_debounced_save(&mut save_pending, &msg_tx);
                         }
-                        Err(err) => send_client_error(&clients, conn_id, format!("{err}")),
+                        Err(err) => {
+                            if let Some(part) = ssh_partition
+                                && !app.buffers.values().any(|b| b.context.partition_name() == part)
+                            {
+                                ssh_mgr.close_partition(&part).await;
+                                let _ = engine.release_partition(&part).await;
+                            }
+                            send_client_error(&clients, conn_id, format!("{err}"));
+                        }
                     }
                 }
                 ClientRequest::DetachWindow => {
@@ -557,11 +569,22 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
             }
             ServerMsg::ReapShmTick => {
                 for partition in ssh_mgr.reap_exited() {
+                    app.unrouted_partitions.insert(partition.clone());
                     update_ssh_status(&mut app, &clients, &window_to_conn, &partition, true, "SSH tunnel disconnected");
                 }
                 let _ = shm_tracker.reap_expired(Duration::from_secs(4));
             }
             ServerMsg::SignalShutdown => break,
+        }
+        for part in app.take_released_ssh_partitions() {
+            ssh_mgr.close_partition(&part).await;
+            // A surviving window must reconnect before creating another runtime.
+            if app.windows.values().any(|w| w.default_context.partition_name() == part) {
+                app.unrouted_partitions.insert(part.clone());
+                update_ssh_status(&mut app, &clients, &window_to_conn, &part, true, "SSH tunnel closed");
+            } else {
+                app.unrouted_partitions.remove(&part);
+            }
         }
     }
 
