@@ -496,7 +496,7 @@ impl TuiRenderer {
         // 4. Draw 1-cell split borders (focused border highlighted in cyan).
         for b in &snap.borders {
             let color = if b.focused { "\x1b[38;5;45m" } else { "\x1b[38;5;240m" };
-            let _ = write!(out, "\x1b[{};{}H{}{}\x1b[0m", b.row + 1, b.col + 1, color, b.ch);
+            let _ = write!(out, "\x1b[{};{}H{}{}\x1b[0m", b.row + 1, b.col + 1, color, plain_cell(b.ch));
         }
 
         // 5. Render bottom-docked Prompt Buffer above the 1-row global status bar.
@@ -799,6 +799,9 @@ fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, 
         prompt.prompt_label, prompt.filtered_candidates, prompt.total_candidates
     );
     let (before, after) = prompt.input.split_at(prompt.cursor_pos);
+    // The cursor is a byte offset into the original UTF-8 input.
+    let before: String = before.chars().map(plain_cell).collect();
+    let after: String = after.chars().map(plain_cell).collect();
     let hint = "[Tab:mark M-o:action Esc:cancel]";
     // Keep room for the cursor, even at the end of a long URL.
     let mut after = after.chars();
@@ -809,7 +812,7 @@ fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, 
     let cursor_width = cursor.width().unwrap_or(1);
     let label = truncate_width(&label, width.saturating_sub(cursor_width));
     let available = width.saturating_sub(display_width(&label));
-    let hint = if display_width(&prompt.input) + 1 + display_width(hint) < available {
+    let hint = if display_width(&before) + display_width(after.as_str()) + cursor_width + display_width(hint) < available {
         hint
     } else {
         ""
@@ -906,8 +909,15 @@ fn render_status_bar(term_cols: u16, term_rows: u16, st: &StatusBarSnapshot, out
         st.url.clone()
     };
 
-    let mode_pill = format!(" {} ", st.input_mode.label());
-    let ctx_pill = format!(" [{}]{}{} ", st.context_badge, ssh_warn, spin);
+    let mode_pill = truncate_width(&format!(" {} ", st.input_mode.label()), width);
+    let ctx_pill = truncate_width(
+        &format!(" [{}]{}{} ", st.context_badge, ssh_warn, spin),
+        width.saturating_sub(display_width(&mode_pill)),
+    );
+    let right = truncate_width(
+        &right,
+        width.saturating_sub(display_width(&mode_pill) + display_width(&ctx_pill)),
+    );
     let reserved = display_width(&mode_pill) + display_width(&ctx_pill) + display_width(&right);
     let center_clipped = truncate_width(&center, width.saturating_sub(reserved));
     let pad = width.saturating_sub(reserved + display_width(&center_clipped));
@@ -923,10 +933,14 @@ fn display_width(s: &str) -> usize {
     s.chars().map(|c| c.width().unwrap_or(0)).sum()
 }
 
+fn plain_cell(ch: char) -> char {
+    if ch.is_control() { ' ' } else { ch }
+}
+
 fn truncate_width(s: &str, max_w: usize) -> String {
     let mut out = String::new();
     let mut used = 0usize;
-    for ch in s.chars() {
+    for ch in s.chars().map(plain_cell) {
         let w = ch.width().unwrap_or(0);
         if used + w > max_w {
             break;

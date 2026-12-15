@@ -1,7 +1,8 @@
 use sunami::renderer::TuiRenderer;
 use sunami_proto::{
-    BufferId, BufferLifecycle, CellRect, InputMode, PaneContentSnapshot, PaneId, PaneRenderSnapshot, PixelRect,
-    StatusBarSnapshot, WindowId,
+    BufferId, BufferLifecycle, CellRect, InputMode, InternalBufferKind,
+    InternalBufferRenderSnapshot, PaneContentSnapshot, PaneId, PaneRenderSnapshot, PixelRect,
+    PromptCandidateSnapshot, PromptRenderSnapshot, StatusBarSnapshot, WindowId,
     WindowRenderSnapshot,
 };
 
@@ -199,4 +200,43 @@ fn scaled_resize_reuses_uploaded_image_without_waiting_for_repaint() {
     assert!(renderer.take_refresh_requests().is_empty());
     assert!(patch(&mut renderer, id, 30, 2).is_none());
     assert_eq!(renderer.take_refresh_requests(), vec![id]);
+}
+
+#[test]
+fn terminal_text_normalizes_controls_before_clipping_and_preserves_unicode_cursor() {
+    let mut snap = snapshot(&[BufferId(1)]);
+    snap.status_bar.title = "Title\x1b]0;bad\x07".into();
+    snap.status_bar.context_badge = "work\r".into();
+    snap.status_bar.active_modes = vec!["test\u{009b}".into()];
+    snap.panes[0].content = PaneContentSnapshot::Internal(InternalBufferRenderSnapshot {
+        kind: InternalBufferKind::Buffers,
+        title: "Header\x1b]".into(),
+        scroll_offset: 0,
+        selected_line: 0,
+        lines: vec!["First\tline\n".into()],
+    });
+    snap.prompt = Some(PromptRenderSnapshot {
+        prompt_label: "Open\x1b]".into(),
+        input: "路\u{009b}径\n".into(),
+        cursor_pos: "路\u{009b}".len(),
+        total_candidates: 1,
+        filtered_candidates: 1,
+        selected_index: 0,
+        scroll_offset: 0,
+        max_rows: 10,
+        alt_actions_active: false,
+        candidates: vec![PromptCandidateSnapshot {
+            id: "1".into(),
+            source_label: "Web".into(),
+            primary: "One\x1b]".into(),
+            secondary: "Two\n".into(),
+            selected: true,
+            marked: false,
+        }],
+    });
+    let out = TuiRenderer::default().render(&snap);
+    assert!(!out.contains(['\r', '\n', '\x07', '\t', '\u{009b}']));
+    assert!(!out.contains("\x1b]"));
+    assert!(out.contains("First line"));
+    assert!(out.contains("路 \x1b[7m径\x1b[27m "));
 }
