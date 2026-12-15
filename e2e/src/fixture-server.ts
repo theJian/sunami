@@ -952,6 +952,11 @@ export function startFixtureServer(): FixtureServer {
           return html(PAGE_PREFIX_SUB_HTML);
         case "/long-page":
           return html(LONG_PAGE_HTML);
+        case "/loading-page":
+          return html(LONG_PAGE_HTML.replace("</body>", '<img src="/pending-image"></body>'));
+        case "/pending-image":
+          // Keep the load event pending until the browser closes the page.
+          return new Response(new ReadableStream(), { headers: { "content-type": "image/png" } });
         case "/forms":
           return html(FORMS_HTML);
         case "/modes":

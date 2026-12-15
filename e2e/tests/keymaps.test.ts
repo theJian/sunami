@@ -38,6 +38,25 @@ async function runPromptCommand(term: TerminalHarness, cmd: string): Promise<voi
 
 describe("sunami keymaps E2E", () => {
   test(
+    "vi scrolling works while an image is still loading",
+    async () => {
+      await withSunamiSession("keymaps-loading", async (session) => {
+        const term = await session.open(fixtures.url("/loading-page"), { profile: "ghostty" });
+        await term.waitForText("pos:0,0", 15_000);
+        await term.waitForPixel(400, 240, [230, 50, 30], 20, 15_000);
+        await term.press("j");
+        await term.waitForText(/pos:0,[1-9]\d*/);
+        await term.press("G");
+        await term.waitForPixel(400, 240, [30, 100, 230], 20);
+        await term.type("gg");
+        await term.waitForText(/⟳\d+% pos:0,0/);
+        await quitCleanly(term, () => session.waitForDaemonExit());
+      });
+    },
+    30_000,
+  );
+
+  test(
     "vi normal scrolling (j/k/h/l, C-d/C-u, G, gg) updates scroll title and pixels",
     async () => {
       await withSunamiSession("keymaps-vi-scroll", async (session) => {
