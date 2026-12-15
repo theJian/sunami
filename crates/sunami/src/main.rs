@@ -108,17 +108,26 @@ fn resolve_context(
 ) -> StorageContext {
     if private {
         StorageContext::Private {
-            id: format!("p_{}", std::process::id()),
+            id: uuid::Uuid::new_v4().to_string(),
         }
     } else if let Some(host) = ssh_host {
         StorageContext::Ssh {
             host: host.to_string(),
-            session_id: format!("s_{}", std::process::id()),
+            session_id: uuid::Uuid::new_v4().to_string(),
         }
     } else {
         StorageContext::Profile {
             name: profile.unwrap_or_else(|| "default".to_string()),
         }
+    }
+}
+
+#[test]
+fn ephemeral_contexts_are_unique_even_with_the_same_process_and_host() {
+    for (private, host) in [(true, None), (false, Some("example"))] {
+        let first = resolve_context(None, private, host);
+        let second = resolve_context(None, private, host);
+        assert_ne!(first.partition_name(), second.partition_name());
     }
 }
 

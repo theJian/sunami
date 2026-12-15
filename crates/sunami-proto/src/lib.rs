@@ -19,7 +19,7 @@ mod tests {
         let profile = StorageContext::Profile {
             name: "work.dev".to_string(),
         };
-        assert_eq!(profile.partition_name(), "persist:profile_work_dev");
+        assert_eq!(profile.partition_name(), "persist:profile_work~2edev");
         assert!(!profile.is_private());
         assert!(!profile.is_ephemeral());
 
@@ -34,9 +34,27 @@ mod tests {
             host: "prod@10.0.0.1".to_string(),
             session_id: "s1".to_string(),
         };
-        assert_eq!(ssh.partition_name(), "ssh_prod_10_0_0_1_s1");
+        assert_eq!(ssh.partition_name(), "ssh_prod~4010~2e0~2e0~2e1.s1");
         assert!(!ssh.is_private());
         assert!(ssh.is_ephemeral());
+    }
+
+    #[test]
+    fn partition_names_distinguish_utf8_case_escapes_and_ssh_components() {
+        let profile = |name: &str| StorageContext::Profile { name: name.into() }.partition_name();
+        assert_eq!(profile("work-dev-1"), "persist:profile_work-dev-1");
+        assert_eq!(profile("work_one"), "persist:profile_work~5fone");
+        assert_ne!(profile("work.one"), "persist:profile_work_one");
+        let names = ["work.one", "work_one", "work~2eone", "Work_one", "工作", "个人"];
+        let partitions: std::collections::HashSet<_> =
+            names.map(|name| profile(name).to_ascii_lowercase()).into();
+        assert_eq!(partitions.len(), names.len());
+
+        let ssh = |host: &str, session: &str| StorageContext::Ssh {
+            host: host.into(),
+            session_id: session.into(),
+        }.partition_name();
+        assert_ne!(ssh("host_a", "b"), ssh("host", "a_b"));
     }
 
     #[tokio::test]

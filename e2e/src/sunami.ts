@@ -311,6 +311,7 @@ export class SunamiSession {
         stderr: logFd,
         env: {
           ...process.env,
+          HOME: tempDir,
           SUNAMI_MEMORY_CLIPBOARD: "1",
           ...options.env,
           SUNAMI_ENGINE_DIR: engineDir,

@@ -41,10 +41,10 @@ impl StorageContext {
     /// Returns the Electron session partition string for this context.
     pub fn partition_name(&self) -> String {
         match self {
-            Self::Profile { name } => format!("persist:profile_{}", sanitize_token(name)),
-            Self::Private { id } => format!("private_{}", sanitize_token(id)),
+            Self::Profile { name } => format!("persist:profile_{}", partition_token(name)),
+            Self::Private { id } => format!("private_{}", partition_token(id)),
             Self::Ssh { host, session_id } => {
-                format!("ssh_{}_{}", sanitize_token(host), sanitize_token(session_id))
+                format!("ssh_{}.{}", partition_token(host), partition_token(session_id))
             }
         }
     }
@@ -77,16 +77,21 @@ impl StorageContext {
     }
 }
 
-fn sanitize_token(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+// Legacy storage replaced unsupported characters with '_', so even a
+// literal underscore may name a shared partition. Escape it, '~' and uppercase
+// bytes as well so filenames remain distinct on case-insensitive volumes.
+// A literal '.' can then separate components without occurring inside a token.
+fn partition_token(raw: &str) -> String {
+    use std::fmt::Write;
+
+    let mut token = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'a'..=b'z' | b'0'..=b'9' | b'-' => token.push(char::from(byte)),
+            _ => write!(token, "~{byte:02x}").unwrap(),
+        }
+    }
+    token
 }
 
 /// Lifecycle state of a `WebBuffer` independently of its live engine runtime.

@@ -49,6 +49,32 @@ async function expectCleanTerminalRestore(term: TerminalHarness): Promise<void> 
 
 describe("browser security and storage isolation E2E", () => {
   test(
+    "profiles with formerly colliding names isolate cookies and local storage at the same origin",
+    async () => {
+      await withSunamiSession("security-profile-storage-identity", async (session) => {
+        const writer = await session.open(fixtures.url("/private-parent?set=secret42"), {
+          args: ["--profile", "work.one"],
+          cols: 110,
+        });
+        await writer.waitForText("priv:secret42", 15_000);
+
+        const other = await session.open(fixtures.url("/private-child"), {
+          args: ["--profile", "work_one"],
+          cols: 110,
+        });
+        await other.waitForText("pchild:none:ck0", 10_000);
+
+        const same = await session.open(fixtures.url("/private-child"), {
+          args: ["--profile", "work.one"],
+          cols: 110,
+        });
+        await same.waitForText("pchild:secret42:ck1", 10_000);
+      });
+    },
+    40_000,
+  );
+
+  test(
     "clean User-Agent, sandbox isolation, and per-buffer blocker/no-script mode isolation",
     async () => {
       await withSunamiSession(
