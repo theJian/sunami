@@ -90,6 +90,20 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
     )?;
 
     let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<ServerMsg>();
+    let (saves, mut snapshots) = tokio::sync::watch::channel(None::<Arc<sunami_core::session::SessionSnapshot>>);
+    let store = app.session_store.clone();
+    let writer = tokio::spawn(async move {
+        // Serialize writes and keep only the newest snapshot while fsync is pending.
+        while snapshots.changed().await.is_ok() {
+            let Some(snapshot) = snapshots.borrow_and_update().clone() else { continue };
+            let store = store.clone();
+            match tokio::task::spawn_blocking(move || store.save(&snapshot)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::error!("could not save session: {err}"),
+                Err(err) => tracing::error!("session writer failed: {err}"),
+            }
+        }
+    });
 
     let eng_fwd_tx = msg_tx.clone();
     tokio::spawn(async move {
@@ -575,7 +589,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
             ServerMsg::DebouncedSaveTick => {
                 if save_pending {
                     save_pending = false;
-                    let _ = app.save_session_now();
+                    saves.send_replace(Some(Arc::new(app.session_snapshot())));
                 }
             }
             ServerMsg::ReapShmTick => {
@@ -599,7 +613,11 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
         }
     }
 
-    let _ = app.save_session_now();
+    saves.send_replace(Some(Arc::new(app.session_snapshot())));
+    drop(saves);
+    if let Err(err) = writer.await {
+        tracing::error!("session writer failed: {err}");
+    }
     if let Some(task) = restart_task {
         task.abort();
         let _ = task.await;
