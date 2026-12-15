@@ -183,6 +183,10 @@ async function main() {
   rl.on("line", (line) => {
     if (!line.trim()) return;
     const ev = JSON.parse(line);
+    if (ev.type === "document_policy_requested") {
+      send({ type: "respond_document_policy", req_id: ev.req_id,
+        policy: { blocker: null, no_script: null, start_scripts: [], end_scripts: [] } });
+    }
     events.push(ev);
     for (let i = waiters.length - 1; i >= 0; i--) {
       const w = waiters[i];

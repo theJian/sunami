@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use sunami_core::engine::{CreateRuntimeParams, EngineAdapter, FindQuery};
+use sunami_core::engine::{CreateRuntimeParams, DocumentRules, EngineAdapter, FindQuery};
 use sunami_proto::{
     BufferId, DevToolsTarget, DevToolsTargetsPayload, EngineEvent, EngineInputEvent, EngineRequest,
     HeadingItem, HeadingsPayload, HintItem, HintsPayload, ProxyConfig, ReaderContent, RuntimeGen,
@@ -223,6 +223,7 @@ pub fn locate_engine_dir() -> Result<PathBuf> {
 
 /// Supervised headless Electron OSR worker communicating over NDJSON stdio.
 pub struct ElectronEngineAdapter {
+    document_rules: Mutex<Arc<DocumentRules>>,
     engine_dir: PathBuf,
     disable_gpu_osr: bool,
     worker_gpu_osr: AtomicBool,
@@ -248,6 +249,7 @@ impl ElectronEngineAdapter {
         shm_tracker: Arc<ShmTracker>,
     ) -> Result<Arc<Self>> {
         let adapter = Arc::new(Self {
+            document_rules: Mutex::default(),
             engine_dir,
             disable_gpu_osr,
             worker_gpu_osr: AtomicBool::new(false),
@@ -339,6 +341,27 @@ impl ElectronEngineAdapter {
                             }
                             EngineEvent::FrameReady { shm_name, .. } => {
                                 this.shm_tracker.track(shm_name);
+                            }
+                            EngineEvent::DocumentPolicyRequested { req_id, url } => {
+                                // Navigation is paused. Never wait on BrowserApp or block
+                                // the reader that completes outstanding RPCs.
+                                let rules = this.document_rules.lock().unwrap().clone();
+                                let adapter = Arc::clone(&this);
+                                let req_id = *req_id;
+                                let url = url.clone();
+                                tokio::spawn(async move {
+                                    let policy = rules.policy_for(&url);
+                                    let mut guard = adapter.stdin.lock().await;
+                                    if adapter.worker_pid.load(Ordering::Relaxed) == pid
+                                        && let Some(writer) = guard.as_mut()
+                                        && let Err(err) = write_frame(writer, &EngineRequest::RespondDocumentPolicy {
+                                            req_id, policy,
+                                        }).await
+                                    {
+                                        tracing::warn!("Failed to send document policy: {err}");
+                                    }
+                                });
+                                continue;
                             }
                             EngineEvent::CommandResponse {
                                 req_id,
@@ -463,6 +486,10 @@ fn resolve_electron_bin(engine_dir: &Path) -> Result<PathBuf> {
 
 #[async_trait]
 impl EngineAdapter for ElectronEngineAdapter {
+    fn set_document_rules(&self, rules: Arc<DocumentRules>) {
+        *self.document_rules.lock().unwrap() = rules;
+    }
+
     async fn create_runtime(&self, req: CreateRuntimeParams) -> Result<()> {
         let result = self.send_rpc(|req_id| EngineRequest::CreateRuntime {
             req_id,

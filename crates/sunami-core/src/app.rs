@@ -14,8 +14,8 @@ use sunami_proto::{
 
 use crate::buffer::{FrameMeta, WebBuffer};
 use crate::command::{CommandRegistry, CommandScope};
-use crate::config::{Config, RestorePolicy, UserScript, UserScriptRunAt, UserStyle};
-use crate::engine::{CreateRuntimeParams, EngineAdapter, FindQuery};
+use crate::config::{Config, RestorePolicy, UserStyle};
+use crate::engine::{CreateRuntimeParams, DocumentRules, EngineAdapter, FindQuery};
 use crate::history::HistoryTree;
 use crate::internal_buffers::{InternalRowAction, build_internal_buffer_view, render_snapshot};
 use crate::keymap::{KeyStroke, KeymapManager, ResolveResult};
@@ -117,13 +117,12 @@ pub struct BrowserApp<E: EngineAdapter> {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub config: Config,
-    pub user_scripts: Vec<UserScript>,
+    pub document_rules: Arc<DocumentRules>,
     pub user_styles: Vec<UserStyle>,
     pub sqlite: SqliteStore,
     pub session_store: SessionStore,
     pub commands: CommandRegistry,
     pub modes: ModeRegistry,
-    pub auto_mode: AutoModeMatcher,
     pub keymaps: KeymapManager,
     pub hooks: HookBus,
     pub buffers: BTreeMap<BufferId, WebBuffer>,
@@ -165,19 +164,23 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let session_store = SessionStore::new(&data_dir);
         let downloads = sqlite.list_downloads().unwrap_or_default();
 
+        let document_rules = Arc::new(DocumentRules {
+            modes: AutoModeMatcher::new(bundle.auto_rules),
+            scripts: bundle.user_scripts,
+        });
+        engine.set_document_rules(document_rules.clone());
         let mut app = Self {
             engine,
             engine_display_scale: 1.0,
             config_dir,
             data_dir,
             config: bundle.config,
-            user_scripts: bundle.user_scripts,
+            document_rules,
             user_styles: bundle.user_styles,
             sqlite,
             session_store,
             commands: CommandRegistry::new(),
             modes: ModeRegistry::new(),
-            auto_mode: AutoModeMatcher::new(bundle.auto_rules),
             keymaps,
             hooks: HookBus::default(),
             buffers: BTreeMap::new(),
@@ -527,8 +530,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
             let runtime_gen = buf.begin_load();
             let partition = buf.context.partition_name();
             let url = buf.url.clone();
-            let blocker_enabled = buf.has_mode("blocker-mode");
-            let no_script_enabled = buf.has_mode("no-script-mode");
+            let blocker_enabled = buf.base_modes.iter().any(|m| m == "blocker-mode");
+            let no_script_enabled = buf.base_modes.iter().any(|m| m == "no-script-mode");
             let state = self.viewport_state(buf_id, Some(runtime_gen)).unwrap();
             let vp = state.owner.map(|(_, _, spec)| spec).unwrap_or(ViewportSpec {
                 width_px: pixel_rect.width.max(320),
@@ -1418,6 +1421,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
         if command == "reload-engine" && buffer_override.is_none() {
             return Ok((true, "Requested engine recovery".into(), None, vec![AppEffect::ReloadEngine]));
         }
+        if command == "toggle-mode" && !args.first().is_some_and(|name| ModeRegistry::can_toggle(name)) {
+            let name = args.first().map(String::as_str).unwrap_or("<missing>");
+            return Ok((false, format!("Unsupported buffer mode: {name}"), None, vec![]));
+        }
         let target = match self.resolve_command_target(window_id, buffer_override, command, args) {
             Ok(target) => target,
             Err(message) => return Ok((false, message, None, vec![])),
@@ -1906,6 +1913,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         if let Some(dbuf) = self.buffers.get_mut(&dev_bid) {
                             dbuf.is_devtools = true;
                             dbuf.modes.clear();
+                            dbuf.base_modes.clear();
                         }
                         self.split_window_with_target(
                             window_id,
@@ -2075,9 +2083,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
             "reload-config" => {
                 let bundle = Config::load_bundle(&self.config_dir)?;
                 self.config = bundle.config;
-                self.user_scripts = bundle.user_scripts;
+                self.document_rules = Arc::new(DocumentRules {
+                    modes: AutoModeMatcher::new(bundle.auto_rules),
+                    scripts: bundle.user_scripts,
+                });
+                self.engine.set_document_rules(self.document_rules.clone());
                 self.user_styles = bundle.user_styles;
-                self.auto_mode = AutoModeMatcher::new(bundle.auto_rules);
                 let mut km = KeymapManager::new(self.config.keymap.scheme);
                 let _ = km.apply_overrides(
                     &self.config.keymap.normal,
@@ -2126,16 +2137,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
         buffer_id: BufferId,
         mode_name: &str,
     ) -> Result<()> {
-        if self.modes.get(mode_name).is_none() {
-            self.set_echo(window_id, format!("Unknown mode: {mode_name}"));
+        if !ModeRegistry::can_toggle(mode_name) {
+            self.set_echo(window_id, format!("Unsupported buffer mode: {mode_name}"));
             return Ok(());
         }
         let (enabled, runtime_gen, prev_css_key) = {
             let Some(buf) = self.buffers.get_mut(&buffer_id) else {
                 return Ok(());
             };
-            buf.auto_enabled_modes.retain(|m| m != mode_name);
-            buf.auto_disabled_modes.retain(|m| m != mode_name);
             let enabled = if buf.has_mode(mode_name) {
                 buf.disable_mode(mode_name);
                 false
@@ -2370,7 +2379,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             self.closed_stack.push(ClosedBufferRecord {
                 context: buf.context.clone(),
                 history: buf.history.clone(),
-                modes: buf.modes.clone(),
+                modes: buf.base_modes.clone(),
                 is_pinned: buf.is_pinned,
             });
         }
@@ -2529,7 +2538,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     return Ok(effects);
                 }
                 let now = Utc::now().timestamp();
-                let (context, visit_title, parent_node_id, old_modes) = {
+                let (context, visit_title, parent_node_id) = {
                     let Some(buf) = self.buffers.get_mut(&buffer_id) else {
                         return Ok(effects);
                     };
@@ -2555,7 +2564,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         buf.title.clone()
                     };
                     buf.history.visit(&url, &cur_title, now);
-                    (buf.context.clone(), cur_title, Some(parent), buf.modes.clone())
+                    (buf.context.clone(), cur_title, Some(parent))
                 };
 
                 let _ = self.sqlite.record_visit(
@@ -2571,51 +2580,21 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     url: url.clone(),
                 });
 
-                // Evaluate auto-mode rules on non-devtools pages while preserving manual mode toggles.
-                if !self.buffers.get(&buffer_id).is_some_and(|b| b.is_devtools) {
-                    let (rule_enable, rule_disable) = self.auto_mode.matching_diffs(&url);
-                    let desired = {
-                        let buf = self.buffers.get_mut(&buffer_id).unwrap();
-                        for m in std::mem::take(&mut buf.auto_enabled_modes) {
-                            buf.disable_mode(&m);
-                        }
-                        for m in std::mem::take(&mut buf.auto_disabled_modes) {
-                            buf.enable_mode(&m);
-                        }
-                        for m in rule_enable {
-                            if buf.enable_mode(m.clone()) {
-                                buf.auto_enabled_modes.push(m);
-                            }
-                        }
-                        for m in rule_disable {
-                            if buf.disable_mode(&m) {
-                                buf.auto_disabled_modes.push(m);
-                            }
-                        }
-                        buf.modes.clone()
-                    };
-                    if desired != old_modes
-                        || (!is_in_page && desired.iter().any(|m| m == "dark-mode"))
+                // A hash or pushState transition keeps the current document and its policy.
+                if !is_in_page && let Some(buf) = self.buffers.get_mut(&buffer_id)
+                    && !buf.is_devtools
+                {
+                    let document_url = url.split('#').next().unwrap_or(&url);
+                    buf.modes = self.document_rules.modes.evaluate(document_url, &buf.base_modes).0;
+                    buf.css_keys.clear();
+                    if buf.has_mode("dark-mode")
+                        && let Ok(key) = self.engine.insert_css(buffer_id, runtime_gen, DEFAULT_DARK_MODE_CSS).await
                     {
-                        self.apply_mode_set(
-                            buffer_id,
-                            runtime_gen,
-                            old_modes,
-                            desired,
-                            is_in_page,
-                        )
-                        .await?;
+                        buf.css_keys.insert("dark-mode".into(), key);
                     }
-                }
-
-                // Run matching UserScripts & UserStyles.
-                for script in &self.user_scripts {
-                    if script.run_at == UserScriptRunAt::DocumentStart && script.matches_url(&url) {
-                        let _ = self.engine.execute_script(buffer_id, runtime_gen, &script.code).await;
+                    for style in &self.user_styles {
+                        let _ = self.engine.insert_css(buffer_id, runtime_gen, &style.css).await;
                     }
-                }
-                for style in &self.user_styles {
-                    let _ = self.engine.insert_css(buffer_id, runtime_gen, &style.css).await;
                 }
 
                 self.mark_windows_showing_buffer(buffer_id, &mut effects);
@@ -2628,7 +2607,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 progress,
                 error,
             } => {
-                let mut loaded_url = None;
                 if let Some(buf) = self.buffers.get_mut(&buffer_id) {
                     if !buf.accept_event(runtime_gen) {
                         return Ok(effects);
@@ -2637,19 +2615,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     buf.progress = progress;
                     if !loading && error.is_none() {
                         buf.mark_live(runtime_gen);
-                        loaded_url = Some(buf.url.clone());
-                    }
-                }
-                if let Some(url) = loaded_url {
-                    for script in &self.user_scripts {
-                        if script.run_at == UserScriptRunAt::DocumentEnd
-                            && script.matches_url(&url)
-                        {
-                            let _ = self
-                                .engine
-                                .execute_script(buffer_id, runtime_gen, &script.code)
-                                .await;
-                        }
                     }
                 }
                 if let Some(err) = error {
@@ -3001,51 +2966,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     self.engine_display_scale = display_scale;
                 }
             }
-            EngineEvent::CommandResponse { .. } => {}
+            EngineEvent::DocumentPolicyRequested { .. } | EngineEvent::CommandResponse { .. } => {}
         }
         Ok(effects)
-    }
-
-    async fn apply_mode_set(
-        &mut self,
-        buffer_id: BufferId,
-        runtime_gen: RuntimeGen,
-        prev: Vec<String>,
-        desired: Vec<String>,
-        is_in_page: bool,
-    ) -> Result<()> {
-        if let Some(buf) = self.buffers.get_mut(&buffer_id) {
-            buf.modes = desired.clone();
-        }
-        let blk = desired.iter().any(|m| m == "blocker-mode");
-        let _ = self.engine.set_blocker_enabled(buffer_id, runtime_gen, blk).await;
-        let ns = desired.iter().any(|m| m == "no-script-mode");
-        let _ = self.engine.set_no_script(buffer_id, runtime_gen, ns).await;
-
-        let had_dark = prev.iter().any(|m| m == "dark-mode");
-        let wants_dark = desired.iter().any(|m| m == "dark-mode");
-        if wants_dark && (!had_dark || !is_in_page) {
-            if let Some(buf) = self.buffers.get_mut(&buffer_id) {
-                buf.css_keys.remove("dark-mode");
-            }
-            if let Ok(key) = self
-                .engine
-                .insert_css(buffer_id, runtime_gen, DEFAULT_DARK_MODE_CSS)
-                .await
-                && let Some(buf) = self.buffers.get_mut(&buffer_id)
-            {
-                buf.css_keys.insert("dark-mode".to_string(), key);
-            }
-        } else if !wants_dark
-            && had_dark
-            && let Some(k) = self
-                .buffers
-                .get_mut(&buffer_id)
-                .and_then(|b| b.css_keys.remove("dark-mode"))
-        {
-            let _ = self.engine.remove_css(buffer_id, runtime_gen, &k).await;
-        }
-        Ok(())
     }
 
     pub async fn handle_engine_worker_exit(&mut self) -> Vec<AppEffect> {
@@ -3237,7 +3160,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 id: b.id,
                 context: b.context.clone(),
                 history: b.history.clone(),
-                modes: b.modes.clone(),
+                modes: b.base_modes.clone(),
                 is_pinned: b.is_pinned,
             })
             .collect();

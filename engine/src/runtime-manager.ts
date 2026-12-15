@@ -6,6 +6,7 @@ import { BlockerManager } from "./blocker";
 import { CdpBridge } from "./cdp";
 import {
   emitEvent,
+  type DocumentPolicy,
   type DownloadAction,
   type EngineInputEvent,
   type EngineRequest,
@@ -16,6 +17,7 @@ import { applyPartitionProxy } from "./proxy";
 import { cleanupShmPool, copyNativeImageToShm, copySharedTextureToShm, type ShmFrameOutput } from "./shm";
 
 type RuntimeRequest = Extract<EngineRequest, { type: "create_runtime" }>;
+const DOCUMENT_POLICY_TIMEOUT_MS = 5000;
 
 interface RuntimeSlot {
   bufferId: number;
@@ -72,7 +74,9 @@ export class RuntimeManager {
   private pendingPopups = new Map<number, { win: BrowserWindow; parent: RuntimeSlot; req: RuntimeRequest }>();
   private runtimes = new Map<number, RuntimeSlot>();
   private byWebContentsId = new Map<number, RuntimeSlot>();
-  private blocker = new BlockerManager();
+  private blocker = new BlockerManager(url => this.requestDocumentPolicy(url));
+  private nextDocumentRequest = 1;
+  private pendingPolicies = new Map<number, (policy: DocumentPolicy) => void>();
   private cdp: CdpBridge;
   private pendingPreloadRpcs = new Map<
     number,
@@ -117,6 +121,13 @@ export class RuntimeManager {
   }
 
   private registerPreloadIpcHandlers(): void {
+    ipcMain.on("sunami:document-scripts", ev => {
+      const frame = ev.senderFrame;
+      ev.returnValue = frame && frame === ev.sender.mainFrame
+        ? this.blocker.takeDocumentScripts(ev.sender.id, frame.url)
+        : null;
+    });
+
     ipcMain.on(
       "sunami:reply",
       (ev, msg: { reqId: number; ok: boolean; payload: unknown }) => {
@@ -210,8 +221,27 @@ export class RuntimeManager {
     );
   }
 
+  private requestDocumentPolicy(url: string): Promise<DocumentPolicy> {
+    const reqId = this.nextDocumentRequest++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingPolicies.delete(reqId);
+        reject(new Error("Document policy timed out"));
+      }, DOCUMENT_POLICY_TIMEOUT_MS);
+      this.pendingPolicies.set(reqId, policy => {
+        this.pendingPolicies.delete(reqId);
+        clearTimeout(timer);
+        resolve(policy);
+      });
+      emitEvent({ type: "document_policy_requested", req_id: reqId, url });
+    });
+  }
+
   async handleRequest(req: EngineRequest): Promise<void> {
     switch (req.type) {
+      case "respond_document_policy":
+        this.pendingPolicies.get(req.req_id)?.(req.policy);
+        break;
       case "create_runtime": {
         try {
           await this.createRuntime(req);
@@ -883,8 +913,7 @@ export class RuntimeManager {
         throw err;
       }
     }
-    this.blocker.setBlockerEnabled(win.webContents.id, req.blocker_enabled);
-    this.blocker.setNoScript(win.webContents.id, req.no_script_enabled);
+    if (!adopted) this.blocker.register(win.webContents.id, req.blocker_enabled, req.no_script_enabled);
 
     win.webContents.setFrameRate(Math.max(1, Math.min(240, req.max_fps || 60)));
     win.webContents.setWindowOpenHandler((details) => ({
@@ -896,8 +925,7 @@ export class RuntimeManager {
         const popupId = contents.id;
         // Chromium can run the child's scripts before the daemon assigns a buffer.
         contents.setWindowOpenHandler(() => ({ action: "deny" }));
-        this.blocker.setBlockerEnabled(popupId, req.blocker_enabled);
-        this.blocker.setNoScript(popupId, req.no_script_enabled);
+        this.blocker.register(popupId, req.blocker_enabled, req.no_script_enabled);
         this.pendingPopups.set(popupId, { win: child, parent: slot, req });
         child.once("closed", () => {
           this.pendingPopups.delete(popupId);
@@ -996,7 +1024,8 @@ export class RuntimeManager {
       scheduleRenderedInvalidate();
     });
 
-    win.webContents.on("did-navigate-in-page", (_e, url) => {
+    win.webContents.on("did-navigate-in-page", (_e, url, isMainFrame) => {
+      if (!isMainFrame) return;
       emitEvent({
         type: "navigation_committed",
         buffer_id: slot.bufferId,

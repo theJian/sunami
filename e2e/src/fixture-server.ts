@@ -765,9 +765,21 @@ const US_TARGET_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <title>UsTarget</title>
+  <script>window.beforeInline = window.__us?.join(",");</script>
   <style>html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #ffffff; }</style>
 </head>
-<body><p>UserScript Target</p></body>
+<body><p>UserScript Target</p>
+  <iframe src="/us-frame" hidden></iframe>
+  <script>
+    window.addEventListener("load", () => {
+      location.hash = "top";
+      frames[0].location.hash = "child";
+      setTimeout(() => {
+        document.title = "checked:" + window.beforeInline + ":" + window.__us?.join(",");
+      }, 150);
+    });
+  </script>
+</body>
 </html>`;
 
 const US_OTHER_HTML = `<!doctype html>
@@ -1059,6 +1071,14 @@ export function startFixtureServer(): FixtureServer {
           return html(PRIVATE_CHILD_HTML);
         case "/us-target":
           return html(US_TARGET_HTML);
+        case "/us-frame":
+          return html("<!doctype html><title>frame</title>");
+        case "/policy-hop":
+          return html('<script>location.replace("/policy-redirect")</script>');
+        case "/policy-redirect":
+          return Response.redirect(new URL("/policy-blocked", req.url));
+        case "/policy-blocked":
+          return html('<title>BlockedFirst</title><script>document.title="RanInline"</script><script src="/forbidden.js"></script>');
         case "/us-other":
           return html(US_OTHER_HTML);
         case "/homepage":

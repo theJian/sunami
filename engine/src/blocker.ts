@@ -1,4 +1,5 @@
 import type { Session } from "electron";
+import type { DocumentPolicy } from "./protocol";
 
 const DEFAULT_BLOCKED_DOMAINS = [
   "doubleclick.net",
@@ -19,13 +20,23 @@ const DEFAULT_BLOCKED_DOMAINS = [
   "amplitude.com",
 ];
 
+interface ContentsPolicy {
+  baseBlocker: boolean;
+  baseNoScript: boolean;
+  blocker: boolean;
+  noScript: boolean;
+  requestId?: number;
+  pending?: { url: string; policy: DocumentPolicy };
+}
+
 export class BlockerManager {
+  constructor(private readonly policyFor: (url: string) => Promise<DocumentPolicy>) {}
+
   private blockedDomains = new Set<string>(DEFAULT_BLOCKED_DOMAINS);
   private customSubstrings: string[] = [];
   private uploads = new Map<number, number>();
   private hookedSessions = new WeakSet<Session>();
-  private enabledContents = new Set<number>();
-  private noScriptWebContents = new Set<number>();
+  private contents = new Map<number, ContentsPolicy>();
 
   setRules(rules: string[]): void {
     this.blockedDomains = new Set(DEFAULT_BLOCKED_DOMAINS);
@@ -42,20 +53,26 @@ export class BlockerManager {
     }
   }
 
-  setBlockerEnabled(webContentsId: number, enabled: boolean): void {
-    if (enabled) {
-      this.enabledContents.add(webContentsId);
-    } else {
-      this.enabledContents.delete(webContentsId);
-    }
+  register(id: number, blocker: boolean, noScript: boolean): void {
+    this.contents.set(id, { baseBlocker: blocker, baseNoScript: noScript, blocker, noScript });
   }
 
-  setNoScript(webContentsId: number, enabled: boolean): void {
-    if (enabled) {
-      this.noScriptWebContents.add(webContentsId);
-    } else {
-      this.noScriptWebContents.delete(webContentsId);
-    }
+  setBlockerEnabled(id: number, enabled: boolean): void {
+    const state = this.contents.get(id);
+    if (state) state.baseBlocker = state.blocker = enabled;
+  }
+
+  setNoScript(id: number, enabled: boolean): void {
+    const state = this.contents.get(id);
+    if (state) state.baseNoScript = state.noScript = enabled;
+  }
+
+  takeDocumentScripts(id: number, url: string): DocumentPolicy | null {
+    const state = this.contents.get(id);
+    if (!state?.pending || state.pending.url !== url.split("#")[0]) return null;
+    const { policy } = state.pending;
+    state.pending = undefined;
+    return policy;
   }
 
   hasUpload(webContentsId: number): boolean {
@@ -69,25 +86,46 @@ export class BlockerManager {
     for (const [id, owner] of this.uploads) {
       if (owner === webContentsId) this.uploads.delete(id);
     }
-    this.enabledContents.delete(webContentsId);
-    this.noScriptWebContents.delete(webContentsId);
+    this.contents.delete(webContentsId);
   }
 
   ensureAttached(sess: Session): void {
     if (this.hookedSessions.has(sess)) return;
     this.hookedSessions.add(sess);
 
-    sess.webRequest.onBeforeRequest((details, callback) => {
+    sess.webRequest.onBeforeRequest(async (details, callback) => {
+      // Pause each main request (including redirects) until its own policy is
+      // installed. A failed lookup must not silently allow scripts to run.
+      const id = details.webContentsId;
+      const state = id === undefined ? undefined : this.contents.get(id);
+      let blocker = state?.blocker;
+      if (state && id !== undefined && details.resourceType === "mainFrame" && !details.url.startsWith("devtools:")) {
+        state.requestId = details.id;
+        state.pending = undefined;
+        try {
+          const url = details.url.split("#")[0];
+          const policy = await this.policyFor(url);
+          if (this.contents.get(id) !== state || state.requestId !== details.id) {
+            callback({ cancel: true });
+            return;
+          }
+          blocker = policy.blocker ?? state.baseBlocker;
+          state.pending = { url, policy };
+        } catch (err) {
+          process.stderr.write(`[sunami-engine] document policy failed: ${String(err)}\n`);
+          callback({ cancel: true });
+          return;
+        }
+      }
       if (
-        details.webContentsId !== undefined &&
-        this.noScriptWebContents.has(details.webContentsId) &&
+        state?.noScript &&
         details.resourceType === "script"
       ) {
         callback({ cancel: true });
         return;
       }
 
-      if (details.webContentsId !== undefined && this.enabledContents.has(details.webContentsId) && this.matchesBlocker(details.url)) {
+      if (blocker && this.matchesBlocker(details.url)) {
         callback({ cancel: true });
         return;
       }
@@ -98,16 +136,29 @@ export class BlockerManager {
       callback({});
     });
     sess.webRequest.onCompleted(details => { this.uploads.delete(details.id); });
-    sess.webRequest.onErrorOccurred(details => { this.uploads.delete(details.id); });
+    sess.webRequest.onErrorOccurred(details => {
+      this.uploads.delete(details.id);
+      const state = details.webContentsId === undefined ? undefined : this.contents.get(details.webContentsId);
+      if (state?.requestId === details.id) {
+        state.pending = undefined;
+        state.requestId = undefined;
+      }
+    });
 
     sess.webRequest.onHeadersReceived((details, callback) => {
-      if (
-        details.webContentsId !== undefined &&
-        this.noScriptWebContents.has(details.webContentsId) &&
-        (details.resourceType === "mainFrame" || details.resourceType === "subFrame")
-      ) {
+      const state = details.webContentsId === undefined ? undefined : this.contents.get(details.webContentsId);
+      // Chromium can start fetching scripts before preload runs. Install the
+      // matching final response's policy before releasing its headers.
+      if (details.resourceType === "mainFrame" && state?.requestId === details.id && state.pending
+          && !(details.statusCode >= 300 && details.statusCode < 400 && details.statusCode !== 304)) {
+        state.blocker = state.pending.policy.blocker ?? state.baseBlocker;
+        state.noScript = state.pending.policy.no_script ?? state.baseNoScript;
+      }
+      if (state?.noScript && (details.resourceType === "mainFrame" || details.resourceType === "subFrame")) {
         const headers = { ...(details.responseHeaders ?? {}) };
-        headers["Content-Security-Policy"] = ["script-src 'none';"];
+        const key = Object.keys(headers).find(k => k.toLowerCase() === "content-security-policy")
+          ?? "Content-Security-Policy";
+        headers[key] = [...(headers[key] ?? []), "script-src 'none';"];
         callback({ responseHeaders: headers });
         return;
       }

@@ -42,7 +42,8 @@ describe("config extensibility E2E", () => {
             cols: 100,
             rows: 25,
           });
-          await term.waitForText("us:start,end", 15_000);
+          await term.waitForText("checked:start:start,end", 15_000);
+          expect((await term.screen()).text).toContain("/us-target#top");
           await term.waitForPixel(400, 240, [17, 170, 136], 20, 15_000);
 
           // Non-matching URL must not execute us-target UserScripts, while UserStyle still applies.
@@ -108,6 +109,22 @@ describe("config extensibility E2E", () => {
     },
     30_000,
   );
+
+  test("no-script URL policy applies on the first response after a page navigation and redirect", async () => {
+    fixtures.clearRequests();
+    await withSunamiSession("config-first-response", async session => {
+      const term = await session.open(fixtures.url("/policy-hop"), { cols: 100 });
+      await term.waitForText("BlockedFirst", 10_000);
+      await term.waitForText("ns");
+      expect((await term.screen()).text).not.toContain("RanInline");
+      expect(fixtures.requests()).toContain("/policy-redirect");
+      expect(fixtures.requests()).not.toContain("/forbidden.js");
+      await term.type("ZQ");
+      expect(await session.waitForDaemonExit()).toBe(0);
+    }, {
+      configToml: '[[auto_mode]]\nmatch = "*/policy-blocked"\nenable = ["no-script-mode"]',
+    });
+  }, 20_000);
 
   test(
     "[search_engines] alias/default/homepage and [profiles.<name>].default_modes overrides",
@@ -223,13 +240,7 @@ describe("config extensibility E2E", () => {
               : false;
           }, "blocker-mode disabled by regex auto_mode");
 
-          // Reload ensures ad-banner.js is fetched without blocker-mode active.
-          fixtures.clearRequests();
-          await term.press("r");
-          await term.waitFor(
-            async () => fixtures.requests().includes("/auto-regex/123"),
-            "reload request observed by fixture server",
-          );
+          // The first document's resources must already see the URL override.
           await term.waitForText("script:ad-loaded", 10_000);
           expect((await term.screen()).text).not.toMatch(/\[[^\]]*\bblk\b[^\]]*\]/);
 

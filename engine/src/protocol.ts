@@ -67,7 +67,15 @@ export type DownloadAction =
   | { kind: "cancel"; id: string }
   | { kind: "retry"; id: string; partition: string; url: string; source: number | null };
 
+export interface DocumentPolicy {
+  blocker: boolean | null;
+  no_script: boolean | null;
+  start_scripts: string[];
+  end_scripts: string[];
+}
+
 export type EngineRequest =
+  | { type: "respond_document_policy"; req_id: number; policy: DocumentPolicy }
   | { type: "control_download"; req_id: number; action: DownloadAction }
   | {
       type: "create_runtime";
@@ -143,6 +151,7 @@ export type EngineRequest =
   | { type: "shutdown" };
 
 export type EngineEvent =
+  | { type: "document_policy_requested"; req_id: number; url: string }
   | { type: "engine_ready"; pid: number; debug_port: number; gpu_osr: boolean; display_scale: number }
   | {
       type: "command_response";

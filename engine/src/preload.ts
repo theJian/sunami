@@ -1,4 +1,18 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webFrame } from "electron";
+import type { DocumentPolicy } from "./protocol";
+
+// The browser prepared this batch before allowing the main request to proceed.
+// Keep the start hook synchronous with preload and the end hook in this document.
+if (process.isMainFrame && location.href !== "about:blank") {
+  const scripts = ipcRenderer.sendSync("sunami:document-scripts") as DocumentPolicy | null;
+  if (scripts) {
+    const run = (code: string) => {
+      void webFrame.executeJavaScript(code).catch(err => console.error("UserScript failed", err));
+    };
+    scripts.start_scripts.forEach(run);
+    window.addEventListener("load", () => scripts.end_scripts.forEach(run), { once: true });
+  }
+}
 
 try {
   contextBridge.executeInMainWorld({

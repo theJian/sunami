@@ -44,7 +44,6 @@ impl ModeRegistry {
             ModeSpec { name: "dark-mode", doc: "Applies high-contrast dark mode stylesheet.", badge: "drk" },
             ModeSpec { name: "no-script-mode", doc: "Blocks script requests and injects script-src 'none' CSP.", badge: "ns" },
             ModeSpec { name: "reader-mode", doc: "Extracts main article text into a clean offline view.", badge: "rdr" },
-            ModeSpec { name: "proxy-mode", doc: "Routes profile/partition requests through a configured proxy.", badge: "prx" },
             ModeSpec { name: "auto-mode", doc: "Applies mode enable/disable rules automatically by URL.", badge: "auto" },
         ];
         let mut modes = BTreeMap::new();
@@ -56,6 +55,10 @@ impl ModeRegistry {
 
     pub fn get(&self, name: &str) -> Option<&ModeSpec> {
         self.modes.get(name)
+    }
+
+    pub fn can_toggle(name: &str) -> bool {
+        matches!(name, "blocker-mode" | "no-script-mode" | "reader-mode" | "dark-mode")
     }
 
     pub fn badge_list(&self, active_modes: &[String]) -> Vec<String> {

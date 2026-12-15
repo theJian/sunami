@@ -4,10 +4,47 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use crate::config::{UserScript, UserScriptRunAt};
+use crate::modes::AutoModeMatcher;
 use sunami_proto::{
     BufferId, DevToolsTarget, EngineInputEvent, HeadingItem, HintItem, ProxyConfig, ReaderContent,
     RuntimeGen, SleepReadiness, ViewportSpec,
 };
+
+/// Shared by the coordinator and the engine IPC task so both use the same
+/// Rust regex/glob semantics, even during redirects or page-initiated loads.
+#[derive(Debug, Default)]
+pub struct DocumentRules {
+    pub modes: AutoModeMatcher,
+    pub scripts: Vec<UserScript>,
+}
+
+impl DocumentRules {
+    pub fn policy_for(&self, url: &str) -> sunami_proto::DocumentPolicy {
+        let (enable, disable) = self.modes.matching_diffs(url);
+        let override_for = |name: &str| {
+            if enable.iter().any(|m| m == name) {
+                Some(true)
+            } else if disable.iter().any(|m| m == name) {
+                Some(false)
+            } else {
+                None
+            }
+        };
+        let mut policy = sunami_proto::DocumentPolicy {
+            blocker: override_for("blocker-mode"),
+            no_script: override_for("no-script-mode"),
+            ..Default::default()
+        };
+        for script in self.scripts.iter().filter(|s| s.matches_url(url)) {
+            match script.run_at {
+                UserScriptRunAt::DocumentStart => policy.start_scripts.push(script.code.clone()),
+                UserScriptRunAt::DocumentEnd => policy.end_scripts.push(script.code.clone()),
+            }
+        }
+        policy
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CreateRuntimeParams {
@@ -38,6 +75,7 @@ pub struct FindQuery {
 /// Engine-agnostic boundary keeping Sunami's Nyxt core decoupled from Electron/CEF.
 #[async_trait]
 pub trait EngineAdapter: Send + Sync {
+    fn set_document_rules(&self, rules: Arc<DocumentRules>);
     async fn create_runtime(&self, req: CreateRuntimeParams) -> Result<()>;
     async fn destroy_runtime(
         &self,
@@ -256,6 +294,7 @@ pub enum MockCall {
 
 #[derive(Debug, Default)]
 pub struct MockEngineState {
+    pub document_rules: Arc<DocumentRules>,
     pub calls: Vec<MockCall>,
     pub hints: HashMap<BufferId, Vec<HintItem>>,
     pub headings: HashMap<BufferId, Vec<HeadingItem>>,
@@ -294,6 +333,10 @@ impl MockEngineAdapter {
 
 #[async_trait]
 impl EngineAdapter for MockEngineAdapter {
+    fn set_document_rules(&self, rules: Arc<DocumentRules>) {
+        self.state.lock().unwrap().document_rules = rules;
+    }
+
     async fn create_runtime(&self, req: CreateRuntimeParams) -> Result<()> {
         self.state.lock().unwrap().calls.push(MockCall::CreateRuntime {
             buffer_id: req.buffer_id,

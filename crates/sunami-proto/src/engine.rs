@@ -183,6 +183,10 @@ pub enum EngineRequest {
         partition: String,
         config: ProxyConfig,
     },
+    RespondDocumentPolicy {
+        req_id: u64,
+        policy: DocumentPolicy,
+    },
     SetNoScript {
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
@@ -220,6 +224,15 @@ pub enum EngineRequest {
         runtime_gen: RuntimeGen,
     },
     Shutdown,
+}
+
+/// A missing override leaves the buffer's manual preference in force.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentPolicy {
+    pub blocker: Option<bool>,
+    pub no_script: Option<bool>,
+    pub start_scripts: Vec<String>,
+    pub end_scripts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +285,10 @@ fn default_display_scale() -> f64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EngineEvent {
+    DocumentPolicyRequested {
+        req_id: u64,
+        url: String,
+    },
     EngineReady {
         pid: u32,
         debug_port: u16,

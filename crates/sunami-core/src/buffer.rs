@@ -22,9 +22,10 @@ pub struct WebBuffer {
     pub id: BufferId,
     pub context: StorageContext,
     pub history: HistoryTree,
+    /// Defaults and explicit toggles. Only this list survives a session restore.
+    pub base_modes: Vec<String>,
+    /// Effective modes for the current document, including URL rules.
     pub modes: Vec<String>,
-    pub auto_enabled_modes: Vec<String>,
-    pub auto_disabled_modes: Vec<String>,
     pub reader_origin_url: Option<String>,
     pub css_keys: HashMap<String, String>,
     pub title: String,
@@ -58,9 +59,8 @@ impl WebBuffer {
             id,
             context,
             history,
+            base_modes: default_modes.clone(),
             modes: default_modes,
-            auto_enabled_modes: Vec::new(),
-            auto_disabled_modes: Vec::new(),
             reader_origin_url: None,
             css_keys: HashMap::new(),
             title: url.clone(),
@@ -99,9 +99,8 @@ impl WebBuffer {
             id,
             context,
             history,
+            base_modes: modes.clone(),
             modes,
-            auto_enabled_modes: Vec::new(),
-            auto_disabled_modes: Vec::new(),
             reader_origin_url: None,
             css_keys: HashMap::new(),
             title,
@@ -196,6 +195,9 @@ impl WebBuffer {
 
     pub fn enable_mode(&mut self, name: impl Into<String>) -> bool {
         let name = name.into();
+        if !self.base_modes.contains(&name) {
+            self.base_modes.push(name.clone());
+        }
         if self.has_mode(&name) {
             false
         } else {
@@ -205,6 +207,7 @@ impl WebBuffer {
     }
 
     pub fn disable_mode(&mut self, name: &str) -> bool {
+        self.base_modes.retain(|m| m != name);
         let before = self.modes.len();
         self.modes.retain(|m| m != name);
         self.modes.len() != before
