@@ -693,6 +693,9 @@ async fn ack_consumed_frames(
             })
             .await;
     }
+    for buffer_id in renderer.take_refresh_requests() {
+        rpc_writer.send(&ClientRequest::RefreshFrame { buffer_id }).await?;
+    }
     Ok(())
 }
 

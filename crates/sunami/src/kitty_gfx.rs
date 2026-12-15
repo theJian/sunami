@@ -28,6 +28,15 @@ pub struct PlacementRect {
     pub placement_id: u32,
 }
 
+impl PlacementRect {
+    pub fn is_native(&self) -> bool {
+        self.pane_w_px > 0
+            && self.pane_vis_h_px > 0
+            && self.img_w.abs_diff(self.pane_w_px) <= 2
+            && self.crop_h.abs_diff(self.pane_vis_h_px) <= 2
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PatchRect {
     pub col: u16,
@@ -346,12 +355,7 @@ fn placement_keys(rect: PlacementRect, transient: bool) -> String {
     let img_h = rect.img_h.max(1);
     let img_w = rect.img_w.max(1);
     let crop_h = rect.crop_h.min(img_h).max(1);
-    let is_native_one_to_one = rect.pane_w_px > 0
-        && rect.pane_vis_h_px > 0
-        && img_w.abs_diff(rect.pane_w_px) <= 2
-        && crop_h.abs_diff(rect.pane_vis_h_px) <= 2;
-
-    let mut keys = if is_native_one_to_one {
+    let mut keys = if rect.is_native() {
         format!(
             "x=0,y=0,w={img_w},h={crop_h},i={},p={},C=1,z=0",
             rect.img_id, rect.placement_id

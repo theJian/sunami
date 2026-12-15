@@ -5,7 +5,7 @@ use crate::types::{
     PaneId, PixelRect, RuntimeGen, StorageContext, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Requests sent from a `sunami` TTY/CLI client to `sunamid`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +54,9 @@ pub enum ClientRequest {
     },
     DaemonStatus,
     DaemonStop,
+    RefreshFrame {
+        buffer_id: BufferId,
+    },
     AckFrame {
         buffer_id: BufferId,
         seq: u64,

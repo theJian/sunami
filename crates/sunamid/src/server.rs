@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use sunami_core::app::{AppEffect, BrowserApp, HintQuery};
 use sunami_core::engine::EngineAdapter;
+use sunami_core::pane::PaneTarget;
 use sunami_core::storage::SqliteStore;
 use sunami_proto::{
     BufferId, ClientRequest, DaemonEvent, PROTOCOL_VERSION, RuntimeGen, WindowId, read_frame, write_frame,
@@ -469,6 +470,14 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     }
                     break;
                 }
+                ClientRequest::RefreshFrame { buffer_id } => {
+                    if let Some(ch) = clients.get_mut(&conn_id)
+                        && let Some(generation) = app.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
+                    {
+                        ch.missing_frames.insert(buffer_id, generation);
+                        let _ = msg_tx.send(ServerMsg::RefreshFrame { conn: conn_id, buffer: buffer_id, generation });
+                    }
+                }
                 ClientRequest::AckFrame { shm_name, .. } => {
                     shm_tracker.ack(&shm_name, conn_id);
                 }
@@ -551,10 +560,14 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                 }
             }
             ServerMsg::RefreshFrame { conn, buffer, generation } => {
-                if clients.get(&conn).is_some_and(|ch| ch.missing_frames.get(&buffer) == Some(&generation))
-                    && app.buffers.get(&buffer).is_some_and(|b| b.active_runtime == Some(generation))
-                {
+                let Some(ch) = clients.get_mut(&conn) else { continue };
+                if ch.missing_frames.get(&buffer) != Some(&generation) { continue; }
+                let visible = ch.window_id.and_then(|wid| app.windows.get(&wid)).is_some_and(|win|
+                    win.pane_tree.root.leaves().iter().any(|leaf| leaf.target == PaneTarget::WebBuffer(buffer)));
+                if visible && app.buffers.get(&buffer).is_some_and(|b| b.active_runtime == Some(generation)) {
                     let _ = engine.request_full_frame(buffer, generation).await;
+                } else {
+                    ch.missing_frames.remove(&buffer);
                 }
             }
             ServerMsg::ResumeEngine => {

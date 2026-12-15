@@ -17,6 +17,13 @@ const PATCH_POOL_SIZE: usize = 64;
 const INITIAL_PATCH_Z: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    OnReveal,
+    Pending,
+    Requested,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LivePatch {
     id: u32,
     rect: PixelRect,
@@ -48,9 +55,12 @@ pub struct TuiRenderer {
     cell_h: u16,
     frames: HashMap<BufferId, CachedBufferFrame>,
     uploaded_seq: HashMap<BufferId, u64>,
+    base_ids: HashMap<BufferId, u32>,
+    refresh: HashMap<BufferId, Refresh>,
     placed_panes: HashMap<PaneId, PlacedPaneState>,
     pane_patches: HashMap<PaneId, Vec<LivePatch>>,
     next_patch_z: i32,
+    next_patch_id: u32,
     last_term_size: Option<(u16, u16)>,
     prev_prompt_rows: Option<(u16, u16)>,
     prev_border_coords: HashSet<(u16, u16)>,
@@ -76,9 +86,12 @@ impl TuiRenderer {
             cell_h: cell_px.1.max(1),
             frames: HashMap::new(),
             uploaded_seq: HashMap::new(),
+            base_ids: HashMap::new(),
+            refresh: HashMap::new(),
             placed_panes: HashMap::new(),
             pane_patches: HashMap::new(),
             next_patch_z: INITIAL_PATCH_Z,
+            next_patch_id: PATCH_ID_BASE,
             last_term_size: None,
             prev_prompt_rows: None,
             prev_border_coords: HashSet::new(),
@@ -124,6 +137,40 @@ impl TuiRenderer {
         std::mem::take(&mut self.acked_frames)
     }
 
+    /// An ack releases the transport slot. Only a new base lets us apply deltas again.
+    pub fn take_refresh_requests(&mut self) -> Vec<BufferId> {
+        let mut pending = Vec::new();
+        for (&bid, state) in &mut self.refresh {
+            if *state == Refresh::Pending {
+                pending.push(bid);
+                *state = Refresh::Requested;
+            }
+        }
+        pending
+    }
+
+    fn discard_unuploaded(&mut self, bid: BufferId) {
+        if !self.uploaded_seq.contains_key(&bid)
+            && let Some(frame) = self.frames.remove(&bid)
+        {
+            unlink_shm_best_effort(&frame.shm_name);
+            self.acked_frames.push((bid, frame.seq, frame.shm_name));
+        }
+    }
+
+    // Kitty IDs are terminal-wide. Buffer IDs can exceed u32 or fall in the
+    // range reserved for overlays, so never cast them to image IDs.
+    fn base_id(&mut self, bid: BufferId) -> u32 {
+        if let Some(&id) = self.base_ids.get(&bid) {
+            return id;
+        }
+        let id = (1..PATCH_ID_BASE)
+            .find(|id| !self.base_ids.values().any(|used| used == id))
+            .expect("more simultaneous web panes than available base image IDs");
+        self.base_ids.insert(bid, id);
+        id
+    }
+
     pub fn last_snapshot(&self) -> Option<&WindowRenderSnapshot> {
         self.last_snapshot.as_ref()
     }
@@ -132,27 +179,19 @@ impl TuiRenderer {
     /// without emitting synchronized-output delimiters.
     pub fn render_full_frame_into(&mut self, buffer_id: BufferId, out: &mut String) -> bool {
         let Some(snap) = self.last_snapshot.as_ref() else {
+            self.discard_unuploaded(buffer_id);
+            self.refresh.insert(buffer_id, Refresh::OnReveal);
             return false;
         };
         let target_panes: Vec<PaneRenderSnapshot> = snap
             .panes
             .iter()
-            .filter(|p| {
-                matches!(
-                    &p.content,
-                    PaneContentSnapshot::Web {
-                        buffer_id: bid,
-                        lifecycle,
-                        ..
-                    } if *bid == buffer_id
-                        && !matches!(lifecycle, BufferLifecycle::Crashed { .. })
-                        && p.visible_rows > 0
-                        && p.crop_height_px > 0
-                )
-            })
+            .filter(|p| visible_buffer(p) == Some(buffer_id))
             .cloned()
             .collect();
-        if target_panes.is_empty() || !self.frames.contains_key(&buffer_id) {
+        if target_panes.is_empty() {
+            self.discard_unuploaded(buffer_id);
+            self.refresh.insert(buffer_id, Refresh::OnReveal);
             return false;
         }
         let body_start = out.len();
@@ -179,50 +218,36 @@ impl TuiRenderer {
         let reject = |this: &mut Self, shm: String| {
             unlink_shm_best_effort(&shm);
             this.acked_frames.push((buffer_id, seq, shm));
+            this.refresh.entry(buffer_id).or_insert(Refresh::Pending);
             false
         };
 
+        if self.refresh.contains_key(&buffer_id) {
+            return reject(self, shm_name);
+        }
         let Some(snap) = self.last_snapshot.as_ref() else {
             return reject(self, shm_name);
         };
-        let target_panes: Vec<PaneRenderSnapshot> = snap
-            .panes
-            .iter()
-            .filter(|p| {
-                matches!(
-                    &p.content,
-                    PaneContentSnapshot::Web {
-                        buffer_id: bid,
-                        lifecycle,
-                        ..
-                    } if *bid == buffer_id
-                        && !matches!(lifecycle, BufferLifecycle::Crashed { .. })
-                        && p.visible_rows > 0
-                        && p.crop_height_px > 0
-                )
-            })
-            .cloned()
-            .collect();
-        if target_panes.len() != 1 {
+        let mut targets = snap.panes.iter().filter(|p| visible_buffer(p) == Some(buffer_id));
+        let Some(pane) = targets.next() else {
+            self.refresh.insert(buffer_id, Refresh::OnReveal);
+            return reject(self, shm_name);
+        };
+        if targets.next().is_some() {
             return reject(self, shm_name);
         }
-        let pane = &target_panes[0];
 
         let Some(placed) = self.placed_panes.get(&pane.pane_id) else {
             return reject(self, shm_name);
         };
-        let is_native_one_to_one = placed.rect.pane_w_px > 0
-            && placed.rect.pane_vis_h_px > 0
-            && placed.rect.img_w.abs_diff(placed.rect.pane_w_px) <= 2
-            && placed.rect.crop_h.abs_diff(placed.rect.pane_vis_h_px) <= 2;
         if placed.buffer_id != buffer_id
             || placed.rect.img_w != full_w
             || placed.rect.img_h != full_h
-            || !is_native_one_to_one
+            || !placed.rect.is_native()
             || dirty_rect.width == 0
             || dirty_rect.height == 0
-            || dirty_rect.x >= full_w
-            || dirty_rect.y >= full_h
+            || dirty_rect.width > full_w.saturating_sub(dirty_rect.x)
+            || dirty_rect.height > full_h.saturating_sub(dirty_rect.y)
             || dirty_rect.y >= pane.crop_height_px
         {
             return reject(self, shm_name);
@@ -249,14 +274,16 @@ impl TuiRenderer {
                 patches.remove(idx);
             }
             (keep_id, was_placed)
-        } else if let Some(free_id) = (PATCH_ID_BASE..PATCH_ID_BASE + PATCH_POOL_SIZE as u32)
-            .find(|cand| patches.iter().all(|p| p.id != *cand))
-        {
+        } else if patches.len() < PATCH_POOL_SIZE {
+            while self.pane_patches.values().flatten().any(|p| p.id == self.next_patch_id) {
+                self.next_patch_id = self.next_patch_id.checked_add(1).unwrap_or(PATCH_ID_BASE);
+            }
+            let free_id = self.next_patch_id;
+            self.next_patch_id = free_id.checked_add(1).unwrap_or(PATCH_ID_BASE);
             (free_id, false)
         } else {
-            let oldest = patches.remove(0);
-            out.push_str(&self.transmitter.delete_image(oldest.id));
-            (oldest.id, false)
+            // Evicting a still-visible patch would resurrect stale pixels.
+            return reject(self, shm_name);
         };
 
         let z = self.next_patch_z;
@@ -300,6 +327,7 @@ impl TuiRenderer {
         }
         if self.pane_patches.is_empty() {
             self.next_patch_z = INITIAL_PATCH_Z;
+            self.next_patch_id = PATCH_ID_BASE;
         }
     }
 
@@ -310,6 +338,7 @@ impl TuiRenderer {
             }
         }
         self.next_patch_z = INITIAL_PATCH_Z;
+        self.next_patch_id = PATCH_ID_BASE;
     }
 
     fn sync_pane_patch_crops(&mut self, pane: &PaneRenderSnapshot, out: &mut String) {
@@ -349,23 +378,17 @@ impl TuiRenderer {
         let mut out = String::with_capacity(8192);
         out.push_str("\x1b[?2026h");
 
-        // 0. If terminal grid resized, clear whole screen cleanly and drop old GPU image state.
+        // 0. Resize placements, retaining uploaded bases. A scaled viewer's
+        // resize does not cause a Chromium repaint.
         let term_size = (snap.cols, snap.rows);
         if self.last_term_size.is_some_and(|prev| prev != term_size) {
-            let old_ids: Vec<BufferId> = self.uploaded_seq.drain().collect::<Vec<_>>()
-                .into_iter()
-                .map(|(bid, seq)| {
-                    if self.frames.get(&bid).is_some_and(|f| f.seq == seq) {
-                        self.frames.remove(&bid);
-                    }
-                    bid
-                })
-                .collect();
-            for bid in old_ids {
-                out.push_str(&self.transmitter.delete_image(bid.0 as u32));
+            for (pid, state) in self.placed_panes.drain() {
+                if self.pane_patches.contains_key(&pid) {
+                    self.refresh.entry(state.buffer_id).or_insert(Refresh::Pending);
+                }
+                out.push_str(&self.transmitter.delete_placement(state.rect.img_id, state.rect.placement_id));
             }
             self.clear_all_patches(&mut out);
-            self.placed_panes.clear();
             self.prev_border_coords.clear();
             self.prev_prompt_rows = None;
             out.push_str("\x1b[2J");
@@ -374,20 +397,27 @@ impl TuiRenderer {
 
         // 1. Delete placements for panes that disappeared, switched buffers, switched to internal,
         // or now have 0 visible rows; free GPU images (`d=I`) once no pane displays that buffer.
-        let mut live_web_targets: HashMap<PaneId, BufferId> = HashMap::new();
-        for p in &snap.panes {
-            if let PaneContentSnapshot::Web {
-                buffer_id,
-                lifecycle,
-                ..
-            } = &p.content
+        let visible: HashSet<_> = snap.panes.iter().filter_map(visible_buffer).collect();
+        let mut live_web_targets = HashMap::new();
+        self.refresh.retain(|bid, _| visible.contains(bid));
+        for pane in &snap.panes {
+            if let Some(bid) = visible_buffer(pane) {
+                if self.refresh.get(&bid) == Some(&Refresh::OnReveal) {
+                    self.refresh.insert(bid, Refresh::Pending);
+                }
+                if self.frames.contains_key(&bid) {
+                    live_web_targets.insert(pane.pane_id, bid);
+                }
+            } else if let PaneContentSnapshot::Web { buffer_id, ref lifecycle, .. } = pane.content
                 && !matches!(lifecycle, BufferLifecycle::Crashed { .. })
-                && p.visible_rows > 0
-                && p.crop_height_px > 0
-                && self.frames.contains_key(buffer_id)
+                && !visible.contains(&buffer_id)
             {
-                live_web_targets.insert(p.pane_id, *buffer_id);
+                self.refresh.insert(buffer_id, Refresh::OnReveal);
             }
+        }
+        let hidden: Vec<_> = self.frames.keys().copied().filter(|b| !visible.contains(b)).collect();
+        for bid in hidden {
+            self.discard_unuploaded(bid);
         }
 
         let stale_panes: Vec<PaneId> = self
@@ -405,30 +435,23 @@ impl TuiRenderer {
                 out.push_str(
                     &self
                         .transmitter
-                        .delete_placement(prev.buffer_id.0 as u32, pid.0 as u32),
+                        .delete_placement(prev.rect.img_id, prev.rect.placement_id),
                 );
                 cleared_rects.push(prev.rect);
             }
         }
 
-        let live_bufs: HashSet<BufferId> = self
-            .placed_panes
-            .values()
-            .map(|st| st.buffer_id)
-            .chain(live_web_targets.values().copied())
-            .collect();
         let unused_bufs: Vec<BufferId> = self
-            .uploaded_seq
+            .base_ids
             .keys()
             .copied()
-            .filter(|bid| !live_bufs.contains(bid))
+            .filter(|bid| !visible.contains(bid))
             .collect();
         for bid in unused_bufs {
-            if let Some(seq) = self.uploaded_seq.remove(&bid) {
-                out.push_str(&self.transmitter.delete_image(bid.0 as u32));
-                if self.frames.get(&bid).is_some_and(|f| f.seq == seq) {
-                    self.frames.remove(&bid);
-                }
+            self.uploaded_seq.remove(&bid);
+            self.frames.remove(&bid);
+            if let Some(img_id) = self.base_ids.remove(&bid) {
+                out.push_str(&self.transmitter.delete_image(img_id));
             }
         }
 
@@ -592,7 +615,7 @@ impl TuiRenderer {
             crop_h,
             pane_w_px: pane.full_pixel_rect.width,
             pane_vis_h_px: pane.crop_height_px,
-            img_id: buffer_id.0 as u32,
+            img_id: self.base_id(buffer_id),
             placement_id: pane.pane_id.0 as u32,
         };
 
@@ -601,8 +624,13 @@ impl TuiRenderer {
             prev.rect.col != rect.col
                 || prev.rect.row != rect.row
                 || prev.rect.cols != rect.cols
+                || prev.rect.pane_w_px != rect.pane_w_px
+                || (prev.rect.is_native() && !rect.is_native())
         });
         if geometry_changed {
+            if self.pane_patches.contains_key(&pane.pane_id) {
+                self.refresh.entry(buffer_id).or_insert(Refresh::Pending);
+            }
             self.clear_pane_patches(pane.pane_id, out);
         }
         if prev_state.is_none() || geometry_changed {
@@ -629,6 +657,7 @@ impl TuiRenderer {
             if !seq.is_empty() {
                 out.push_str(&seq);
                 self.uploaded_seq.insert(buffer_id, frame.seq);
+                self.refresh.remove(&buffer_id);
                 self.acked_frames
                     .push((buffer_id, frame.seq, frame.shm_name));
                 self.placed_panes.insert(
@@ -639,6 +668,10 @@ impl TuiRenderer {
                         rect,
                     },
                 );
+            } else {
+                self.discard_unuploaded(buffer_id);
+                // The requested replacement itself can expire in transit.
+                self.refresh.insert(buffer_id, Refresh::Pending);
             }
         } else {
             let needs_place = prev_state
@@ -660,6 +693,18 @@ impl TuiRenderer {
                 }
             }
         }
+    }
+}
+
+fn visible_buffer(pane: &PaneRenderSnapshot) -> Option<BufferId> {
+    match &pane.content {
+        PaneContentSnapshot::Web { buffer_id, lifecycle, .. }
+            if !matches!(lifecycle, BufferLifecycle::Crashed { .. })
+                && pane.cell_rect.cols > 0 && pane.visible_rows > 0 && pane.crop_height_px > 0 =>
+        {
+            Some(*buffer_id)
+        }
+        _ => None,
     }
 }
 
