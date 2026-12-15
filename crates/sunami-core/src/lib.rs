@@ -772,9 +772,16 @@ mod tests {
                 rect: PixelRect::default(),
             }],
         );
-        app.run_named_command(Some(wid), None, "follow-hint", &[])
+        let (_, _, _, effects) = app.run_named_command(Some(wid), None, "follow-hint", &[])
             .await
             .unwrap();
+        let query = effects.into_iter().find_map(|effect| match effect {
+            crate::app::AppEffect::QueryHints(q) => Some(q),
+            _ => None,
+        }).unwrap();
+        use crate::engine::EngineAdapter;
+        let hints = mock.query_hints(query.buffer, query.generation, &query.characters).await;
+        app.finish_hint_query(query, hints).await.unwrap();
         assert!(app.windows[&wid].prompt.is_some());
         app.handle_text_input(wid, "a".to_string()).await.unwrap();
         assert!(app.windows[&wid].prompt.is_none());

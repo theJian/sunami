@@ -186,6 +186,60 @@ async fn foreground_popup_uses_the_current_viewer_of_a_shared_buffer() {
 }
 
 #[tokio::test]
+async fn hint_typeahead_belongs_only_to_the_original_document_and_focus() {
+    use sunami_core::engine::MockCall;
+    use sunami_proto::{EngineEvent, HintItem};
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app(&root);
+    let wid = attach(&mut app, "home").await;
+    let id = focused(&app, wid);
+    for action in ["reload", "blur", "stay"] {
+        app.engine.clear_calls();
+        let (_, _, _, effects) = app
+            .run_named_command(Some(wid), None, "follow-hint", &[])
+            .await
+            .unwrap();
+        let query = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                AppEffect::QueryHints(q) => Some(q),
+                _ => None,
+            })
+            .unwrap();
+        app.handle_text_input(wid, "a".into()).await.unwrap();
+        if action == "reload" {
+            app.handle_engine_event(EngineEvent::NavigationCommitted {
+                buffer_id: id,
+                runtime_gen: query.generation,
+                url: app.buffers[&id].url.clone(),
+                is_in_page: false,
+            })
+            .await
+            .unwrap();
+        } else if action == "blur" {
+            app.focus_window(wid, false).await.unwrap();
+            app.focus_window(wid, true).await.unwrap();
+        }
+        let item = HintItem {
+            hint_id: 77,
+            code: "a".into(),
+            text: "Link".into(),
+            url: "https://next.test/".into(),
+            tag: "a".into(),
+            rect: Default::default(),
+        };
+        app.finish_hint_query(query, Ok(vec![item])).await.unwrap();
+        assert!(app.windows[&wid].prompt.is_none());
+        let clicked = app
+            .engine
+            .calls()
+            .iter()
+            .any(|call| matches!(call, MockCall::ClickHint { hint_id: 77, .. }));
+        assert_eq!(clicked, action == "stay", "{action}");
+    }
+}
+
+#[tokio::test]
 async fn unqualified_cli_delete_keeps_single_window_behavior() {
     let root = tempfile::tempdir().unwrap();
     let mut app = app(&root);

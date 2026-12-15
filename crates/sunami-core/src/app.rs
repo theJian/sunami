@@ -29,6 +29,9 @@ use crate::prompt::{
 use crate::session::{SavedBuffer, SavedPane, SavedWindow, SessionSnapshot, SessionStore};
 use crate::storage::{DownloadRecord, SqliteStore};
 
+mod hints;
+pub use hints::HintQuery;
+
 #[derive(Clone, Copy)]
 struct CommandTarget {
     window_id: WindowId,
@@ -76,6 +79,7 @@ struct ViewportState {
 /// Side effects returned from `BrowserApp` to the daemon server loop.
 #[derive(Debug, Clone)]
 pub enum AppEffect {
+    QueryHints(HintQuery),
     RenderWindow(WindowId),
     BroadcastFrame {
         windows: Vec<WindowId>,
@@ -133,6 +137,7 @@ pub struct BrowserApp<E: EngineAdapter> {
     pub engine_recovering: bool,
     pub unrouted_partitions: HashSet<String>,
     released_ssh_partitions: Vec<String>,
+    pending_hints: BTreeMap<BufferId, hints::PendingHints>,
     restored_windows: Vec<SavedWindow>,
     restored_active: Option<BufferId>,
     next_buffer_id: u64,
@@ -186,6 +191,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             engine_recovering: false,
             unrouted_partitions: HashSet::new(),
             released_ssh_partitions: Vec::new(),
+            pending_hints: BTreeMap::new(),
             restored_windows: vec![],
             restored_active: None,
             next_buffer_id: 1,
@@ -387,6 +393,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     pub async fn focus_window(&mut self, window_id: WindowId, focused: bool) -> Result<()> {
+        if !focused {
+            self.cancel_window_hints(window_id);
+        }
         if let Some(win) = self.windows.get_mut(&window_id) {
             win.focused = focused;
             if focused && let PaneTarget::WebBuffer(id) = win.pane_tree.focused_leaf().target {
@@ -723,6 +732,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
             false
         };
 
+        if self.queue_hint_input(window_id, hints::Input::Key(&key)) {
+            return Ok(vec![]);
+        }
+
         // Prompt Buffer owns all keyboard input while open.
         if self
             .windows
@@ -832,6 +845,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
         window_id: WindowId,
         text: String,
     ) -> Result<Vec<AppEffect>> {
+        if self.queue_hint_input(window_id, hints::Input::Text(&text)) {
+            return Ok(vec![]);
+        }
         if let Some(win) = self.windows.get_mut(&window_id)
             && let Some(prompt) = &mut win.prompt
         {
@@ -1554,8 +1570,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         bid,
                         command == "follow-hint-new-buffer",
                         command == "copy-hint-url",
-                    )
-                    .await?;
+                        &mut effects,
+                    );
                 }
             }
             "copy-url" => {
@@ -2497,6 +2513,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 url,
                 is_in_page,
             } => {
+                self.invalidate_hints(buffer_id, runtime_gen);
                 if !is_in_page {
                     effects.extend(
                         self.cancel_page_requests(None, Some((buffer_id, runtime_gen)), true)
@@ -3721,24 +3738,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
         self.install_prompt(window_id, session);
     }
 
-    async fn start_hint_prompt(
+    fn show_hint_prompt(
         &mut self,
         window_id: WindowId,
         buffer_id: BufferId,
         new_tab: bool,
         copy_only: bool,
-    ) -> Result<()> {
-        let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime) else {
-            return Ok(());
-        };
-        let hints = self
-            .engine
-            .query_hints(buffer_id, rg, &self.config.hints.characters)
-            .await?;
-        if hints.is_empty() {
-            self.set_echo(window_id, "No visible links to hint");
-            return Ok(());
-        }
+        hints: Vec<sunami_proto::HintItem>,
+    ) {
         let cands: Vec<PromptCandidate> = hints
             .into_iter()
             .map(|h| PromptCandidate {
@@ -3792,7 +3799,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
         );
         session.auto_follow_hints = self.config.hints.auto_follow;
         self.install_prompt(window_id, session);
-        Ok(())
     }
 
     fn copy_text_effect(

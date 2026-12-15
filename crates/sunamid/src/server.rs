@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use sunami_core::app::{AppEffect, BrowserApp};
+use sunami_core::app::{AppEffect, BrowserApp, HintQuery};
 use sunami_core::engine::EngineAdapter;
 use sunami_core::storage::SqliteStore;
 use sunami_proto::{
@@ -41,6 +41,7 @@ enum ServerMsg {
         conn_id: u64,
     },
     Supervisor(SupervisorEvent),
+    HintsReady(HintQuery, Result<Vec<sunami_proto::HintItem>>),
     RefreshFrame { conn: u64, buffer: BufferId, generation: RuntimeGen },
     ResumeEngine,
     ReconnectSsh(WindowId),
@@ -157,7 +158,17 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
     let mut restart_task = None::<tokio::task::JoinHandle<()>>;
 
     while let Some(msg) = msg_rx.recv().await {
+        app.invalidate_inactive_hints();
         match msg {
+            ServerMsg::HintsReady(query, result) => {
+                match app.finish_hint_query(query, result).await {
+                    Ok(eff) => {
+                        dispatch_effects(eff, &mut app, &mut clients, &mut window_to_conn,
+                            &shm_tracker, &mut save_pending, &msg_tx);
+                    }
+                    Err(err) => tracing::warn!("could not finish hint action: {err}"),
+                }
+            }
             ServerMsg::ClientConnected { conn_id, tx } => {
                 clients.insert(
                     conn_id,
@@ -660,7 +671,7 @@ fn spawn_client_connection(
     });
 }
 
-fn dispatch_effects<E: EngineAdapter>(
+fn dispatch_effects<E: EngineAdapter + 'static>(
     effects: Vec<AppEffect>,
     app: &mut BrowserApp<E>,
     clients: &mut HashMap<u64, ClientHandle>,
@@ -674,6 +685,14 @@ fn dispatch_effects<E: EngineAdapter>(
 
     for eff in effects {
         match eff {
+            AppEffect::QueryHints(query) => {
+                let engine = app.engine.clone();
+                let tx = msg_tx.clone();
+                tokio::spawn(async move {
+                    let result = engine.query_hints(query.buffer, query.generation, &query.characters).await;
+                    let _ = tx.send(ServerMsg::HintsReady(query, result));
+                });
+            }
             AppEffect::RenderWindow(wid) => {
                 if !rendered_windows.contains(&wid) {
                     rendered_windows.push(wid);
