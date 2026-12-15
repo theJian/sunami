@@ -190,7 +190,10 @@ async fn handle_subcommand(
             .await?;
             if let Some(reply) = conn.recv().await? {
                 println!("{}", serde_json::to_string_pretty(&reply)?);
-                if matches!(reply, DaemonEvent::CommandResult { ok: false, .. }) {
+                if matches!(
+                    reply,
+                    DaemonEvent::CommandResult { ok: false, .. } | DaemonEvent::Error { .. }
+                ) {
                     std::process::exit(1);
                 }
             }

@@ -340,7 +340,11 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     urls,
                     context,
                     background,
-                } => match app.open_urls(urls, context, background).await {
+                } => match if let Some(wid) = clients.get(&conn_id).and_then(|c| c.window_id) {
+                    app.open_urls_at((!background).then_some(wid), urls, context).await
+                } else {
+                    app.open_urls(urls, context, background).await
+                } {
                     Ok((ids, eff)) => {
                         if let Some(ch) = clients.get(&conn_id) {
                             let _ = ch.tx.send(DaemonEvent::CommandResult {

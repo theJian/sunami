@@ -1,0 +1,199 @@
+use std::sync::Arc;
+
+use sunami_core::{
+    app::{AppEffect, BrowserApp},
+    engine::MockEngineAdapter,
+    pane::PaneTarget,
+    storage::SqliteStore,
+};
+use sunami_proto::{
+    BufferId, KeyCode, KeyEvent, KeyEventKind, Modifiers, StorageContext, WindowId,
+};
+
+type App = BrowserApp<MockEngineAdapter>;
+
+fn app(root: &tempfile::TempDir) -> App {
+    BrowserApp::new(
+        Arc::new(MockEngineAdapter::new()),
+        root.path().into(),
+        root.path().into(),
+        SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap()
+}
+
+async fn attach(app: &mut App, profile: &str) -> WindowId {
+    app.attach_window(
+        80,
+        30,
+        10,
+        20,
+        1.0,
+        vec![format!("https://{profile}.test/")],
+        StorageContext::Profile {
+            name: profile.into(),
+        },
+        None,
+        true,
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+fn focused(app: &App, wid: WindowId) -> BufferId {
+    let PaneTarget::WebBuffer(id) = app.windows[&wid].pane_tree.focused_leaf().target else {
+        panic!("expected web buffer in {wid:?}");
+    };
+    id
+}
+
+fn assert_rendered(effects: &[AppEffect], wid: WindowId) {
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, AppEffect::RenderWindow(id) if *id == wid))
+    );
+}
+
+#[tokio::test]
+async fn foreground_open_and_prompt_submission_keep_the_calling_window_and_profile() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app(&root);
+    let first = attach(&mut app, "home").await;
+    let second = attach(&mut app, "work").await;
+    let original = focused(&app, first);
+    for url in ["https://direct.test/", "https://prompt.test/"] {
+        let via_prompt = url.contains("prompt");
+        let args = if via_prompt { vec![] } else { vec![url.into()] };
+        let (ok, msg, _, mut effects) = app
+            .run_named_command(Some(second), None, "set-url-new-buffer", &args)
+            .await
+            .unwrap();
+        assert!(ok, "{msg}");
+        if via_prompt {
+            app.handle_text_input(second, url.into()).await.unwrap();
+            effects = app
+                .handle_key_input(
+                    second,
+                    KeyEvent {
+                        code: KeyCode::Enter,
+                        modifiers: Modifiers::none(),
+                        kind: KeyEventKind::Press,
+                        text: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_rendered(&effects, first);
+        assert_rendered(&effects, second);
+        assert_eq!(focused(&app, first), original);
+        let opened = &app.buffers[&focused(&app, second)];
+        assert_eq!(opened.url, url);
+        assert_eq!(opened.context.profile_id(), Some("work"));
+    }
+}
+
+#[tokio::test]
+async fn explicit_delete_handles_background_and_visible_buffers_and_rejects_bad_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app(&root);
+    let first = attach(&mut app, "home").await;
+    let home = focused(&app, first);
+    let (created, _) = app
+        .open_urls(
+            vec!["https://background.test/".into()],
+            StorageContext::Profile {
+                name: "work".into(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    let background = created[0];
+    let second = attach(&mut app, "work").await;
+    let work = focused(&app, second);
+
+    for (caller, buffer, command) in [
+        (None, None, "delete-current-buffer"),
+        (None, Some(BufferId(999)), "delete-current-buffer"),
+        (Some(WindowId(999)), Some(home), "delete-current-buffer"),
+        (None, Some(work), "split-vertical"),
+        (None, Some(background), "reload-current-buffer"),
+        (Some(first), Some(work), "follow-hint"),
+        (None, Some(background), "follow-hint"),
+    ] {
+        let (ok, _, _, effects) = app
+            .run_named_command(caller, buffer, command, &[])
+            .await
+            .unwrap();
+        assert!(!ok, "{command}");
+        assert!(effects.is_empty());
+        assert_eq!(focused(&app, first), home);
+        assert_eq!(focused(&app, second), work);
+        assert_eq!(app.buffers.len(), 3);
+    }
+
+    let (ok, msg, _, _) = app
+        .run_named_command(None, Some(background), "delete-current-buffer", &[])
+        .await
+        .unwrap();
+    assert!(ok, "{msg}");
+    assert_eq!(
+        app.buffers.keys().copied().collect::<Vec<_>>(),
+        [home, work]
+    );
+    assert_eq!(focused(&app, first), home);
+    assert_eq!(focused(&app, second), work);
+
+    let (ok, msg, _, effects) = app
+        .run_named_command(Some(first), Some(work), "delete-current-buffer", &[])
+        .await
+        .unwrap();
+    assert!(ok, "{msg}");
+    assert_rendered(&effects, second);
+    assert_eq!(focused(&app, first), home);
+    assert!(matches!(
+        app.windows[&second].pane_tree.focused_leaf().target,
+        PaneTarget::InternalBuffer(_)
+    ));
+    assert!(!app.buffers.contains_key(&work));
+}
+
+#[tokio::test]
+async fn foreground_popup_uses_the_current_viewer_of_a_shared_buffer() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app(&root);
+    let first = attach(&mut app, "home").await;
+    let shared = focused(&app, first);
+    let second = attach(&mut app, "work").await;
+    app.focus_buffer_in_window(second, shared).await.unwrap();
+    let parent = &app.buffers[&shared];
+    let event = sunami_proto::EngineEvent::OpenPopupRequested {
+        parent_buffer_id: shared,
+        runtime_gen: parent.active_runtime.unwrap(),
+        url: "https://popup.test/".into(),
+        disposition: "new-window".into(),
+        partition: parent.context.partition_name(),
+        popup_id: None,
+    };
+    app.handle_engine_event(event).await.unwrap();
+    assert_eq!(focused(&app, first), shared);
+    let opened = &app.buffers[&focused(&app, second)];
+    assert_eq!(opened.url, "https://popup.test/");
+    assert_eq!(opened.context.profile_id(), Some("home"));
+}
+
+#[tokio::test]
+async fn unqualified_cli_delete_keeps_single_window_behavior() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app(&root);
+    attach(&mut app, "work").await;
+    let (ok, msg, _, _) = app
+        .run_named_command(None, None, "delete-current-buffer", &[])
+        .await
+        .unwrap();
+    assert!(ok, "{msg}");
+    assert!(app.buffers.is_empty());
+}

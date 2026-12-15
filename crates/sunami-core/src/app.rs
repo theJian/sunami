@@ -13,7 +13,7 @@ use sunami_proto::{
 };
 
 use crate::buffer::{FrameMeta, WebBuffer};
-use crate::command::CommandRegistry;
+use crate::command::{CommandRegistry, CommandScope};
 use crate::config::{Config, RestorePolicy, UserScript, UserScriptRunAt, UserStyle};
 use crate::engine::{CreateRuntimeParams, EngineAdapter, FindQuery};
 use crate::history::HistoryTree;
@@ -28,6 +28,12 @@ use crate::prompt::{
 };
 use crate::session::{SavedBuffer, SavedPane, SavedWindow, SessionSnapshot, SessionStore};
 use crate::storage::{DownloadRecord, SqliteStore};
+
+#[derive(Clone, Copy)]
+struct CommandTarget {
+    window_id: WindowId,
+    buffer_id: Option<BufferId>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ClosedBufferRecord {
@@ -394,6 +400,21 @@ impl<E: EngineAdapter> BrowserApp<E> {
         context: StorageContext,
         background: bool,
     ) -> Result<(Vec<BufferId>, Vec<AppEffect>)> {
+        // Only standalone CLI requests lack an invoking window.
+        let target = self.windows.keys().next().copied().filter(|_| !background);
+        self.open_urls_at(target, urls, context).await
+    }
+
+    /// Open in the specified window, or in the background when `foreground` is None.
+    pub async fn open_urls_at(
+        &mut self,
+        foreground: Option<WindowId>,
+        urls: Vec<String>,
+        context: StorageContext,
+    ) -> Result<(Vec<BufferId>, Vec<AppEffect>)> {
+        if let Some(wid) = foreground && !self.windows.contains_key(&wid) {
+            anyhow::bail!("unknown window {}", wid.0);
+        }
         let mut created = Vec::new();
         for raw in urls {
             let resolved = self.config.resolve_url_or_search(&raw);
@@ -401,19 +422,17 @@ impl<E: EngineAdapter> BrowserApp<E> {
             created.push(id);
         }
         let mut effects = Vec::new();
-        if !background && let Some(&first_id) = created.first() {
-            let win_ids: Vec<WindowId> = self.windows.keys().copied().collect();
-            if let Some(win_id) = win_ids.first().copied() {
-                self.focus_buffer_in_window(win_id, first_id).await?;
-                effects.push(AppEffect::RenderWindow(win_id));
-            }
-        } else {
-            for wid in self.windows.keys().copied() {
-                effects.push(AppEffect::RenderWindow(wid));
-            }
+        if let (Some(wid), Some(&first_id)) = (foreground, created.first()) {
+            self.focus_buffer_in_window(wid, first_id).await?;
         }
-        effects.push(AppEffect::SaveSession);
+        self.buffer_list_changed(&mut effects);
         Ok((created, effects))
+    }
+
+    fn buffer_list_changed(&self, effects: &mut Vec<AppEffect>) {
+        // The buffer count and *Buffers* view are shared across windows.
+        effects.extend(self.windows.keys().copied().map(AppEffect::RenderWindow));
+        effects.push(AppEffect::SaveSession);
     }
 
     fn create_buffer_record(&mut self, context: StorageContext, url: String) -> BufferId {
@@ -731,8 +750,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         .execute_script(bid, rg, "document.activeElement?.blur?.();")
                         .await;
                 }
-                self.execute_command_effects(window_id, None, &cmd, &[])
-                    .await
+                let target = self.focused_command_target(window_id);
+                self.execute_command_effects(target, &cmd, &[]).await
             }
             ResolveResult::Prefix => {
                 if let Some(w) = self.windows.get_mut(&window_id) {
@@ -1007,7 +1026,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     effects.push(AppEffect::SaveSession);
                 } else {
                     let ctx = self.window_context(window_id);
-                    let (_, mut open_eff) = self.open_urls(vec![url], ctx, false).await?;
+                    let (_, mut open_eff) = self.open_urls_at(Some(window_id), vec![url], ctx).await?;
                     effects.append(&mut open_eff);
                 }
             }
@@ -1021,7 +1040,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         .filter_map(|t| t.payload.get("url").and_then(|u| u.as_str()).map(str::to_string))
                         .collect()
                 };
-                let (_, mut open_eff) = self.open_urls(urls, ctx, background).await?;
+                let target = (!background).then_some(window_id);
+                let (_, mut open_eff) = self.open_urls_at(target, urls, ctx).await?;
                 effects.append(&mut open_eff);
             }
             PromptActionKind::OpenNewPrivateBuffer => {
@@ -1033,7 +1053,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 let ctx = StorageContext::Private {
                     id: uuid::Uuid::new_v4().to_string(),
                 };
-                let (_, mut open_eff) = self.open_urls(vec![raw], ctx, false).await?;
+                let (_, mut open_eff) = self.open_urls_at(Some(window_id), vec![raw], ctx).await?;
                 effects.append(&mut open_eff);
             }
             PromptActionKind::OpenInSplit => {
@@ -1051,6 +1071,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     PaneTarget::WebBuffer(bid),
                 )
                 .await?;
+                self.buffer_list_changed(&mut effects);
             }
             PromptActionKind::SwitchBuffer => {
                 if let Some(t) = targets.first()
@@ -1072,13 +1093,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         self.delete_buffer(BufferId(bid)).await?;
                     }
                 }
-                effects.push(AppEffect::SaveSession);
+                self.buffer_list_changed(&mut effects);
             }
             PromptActionKind::RunCommand => {
                 if let Some(t) = targets.first()
                     && let Some(cmd) = t.payload.get("command").and_then(|v| v.as_str())
                 {
-                    let mut cmd_eff = self.execute_command_effects(window_id, None, cmd, &[]).await?;
+                    let target = self.focused_command_target(window_id);
+                    let mut cmd_eff = self.execute_command_effects(target, cmd, &[]).await?;
                     effects.append(&mut cmd_eff);
                 }
             }
@@ -1260,6 +1282,88 @@ impl<E: EngineAdapter> BrowserApp<E> {
         Ok(effects)
     }
 
+    fn focused_command_target(&self, window_id: WindowId) -> CommandTarget {
+        CommandTarget {
+            window_id,
+            buffer_id: self.focused_web_buffer_id(window_id),
+        }
+    }
+
+    fn resolve_command_target(
+        &self,
+        caller: Option<WindowId>,
+        explicit: Option<BufferId>,
+        command: &str,
+        args: &[String],
+    ) -> Result<CommandTarget, String> {
+        if let Some(wid) = caller && !self.windows.contains_key(&wid) {
+            return Err(format!("unknown window {}", wid.0));
+        }
+        let scope = self.commands.get(command).map(|spec| spec.scope);
+        if scope.is_none() && !command.starts_with("internal-") {
+            return Err(format!("unknown command '{command}'"));
+        }
+        let fallback = caller.or_else(|| self.windows.keys().next().copied());
+        let Some(bid) = explicit else {
+            if caller.is_none() && self.windows.len() > 1 && matches!(
+                command,
+                "delete-current-buffer" | "close-pane" | "close-other-panes" | "quit-client"
+                | "internal-delete" | "internal-cancel-download"
+            ) {
+                return Err(format!("ambiguous target for '{command}' across multiple windows"));
+            }
+            let target = self.focused_command_target(fallback.ok_or("no attached window")?);
+            if (scope == Some(CommandScope::WebBuffer) || command == "delete-current-buffer")
+                && target.buffer_id.is_none()
+            {
+                return Err(format!("'{command}' requires a web buffer"));
+            }
+            return Ok(target);
+        };
+
+        let buffer = self.buffers.get(&bid).ok_or_else(|| format!("unknown buffer {bid}"))?;
+        if scope != Some(CommandScope::WebBuffer) && !matches!(
+            command,
+            "delete-current-buffer" | "set-url" | "paste-url" | "vi-normal-mode" | "toggle-blocker-mode"
+        ) {
+            return Err(format!("'{command}' does not accept --buffer"));
+        }
+        if matches!(command, "next-match" | "prev-match")
+            && self.last_find.as_ref().is_none_or(|(id, _)| *id != bid)
+        {
+            return Err(format!("no search in buffer {bid}"));
+        }
+        // Prompts, clipboard delivery, and waking a sleeping pane all need a
+        // specific terminal. A direct buffer mutation can also target a hidden page.
+        let needs_focus = match command {
+            "set-url" | "set-url-prefill" | "find-in-page" | "find-prev" => args.is_empty(),
+            "reload-current-buffer" | "reload-no-cache" => buffer.active_runtime.is_none(),
+            "history-forwards-all-query" | "history-all-query" | "follow-hint"
+            | "follow-hint-new-buffer" | "copy-hint-url" | "jump-to-heading"
+            | "copy-url" | "copy-title" | "set-bookmark" | "toggle-devtools" => true,
+            _ => false,
+        };
+        if buffer.active_runtime.is_none() && (command.starts_with("scroll-") || matches!(
+            command, "find-in-page" | "find-prev" | "next-match" | "prev-match" | "jump-to-heading"
+            | "follow-hint" | "follow-hint-new-buffer" | "copy-hint-url"
+        )) {
+            return Err(format!("buffer {bid} is not live"));
+        }
+        let mut focused = self.windows.keys().copied().filter(|&wid| {
+            caller.is_none_or(|id| id == wid) && self.focused_web_buffer_id(wid) == Some(bid)
+        });
+        let first = focused.next();
+        let window_id = if needs_focus {
+            if focused.next().is_some() {
+                return Err(format!("multiple windows focus buffer {bid}"));
+            }
+            first.ok_or_else(|| format!("'{command}' requires focus on buffer {bid}"))?
+        } else {
+            first.or(fallback).ok_or("no attached window")?
+        };
+        Ok(CommandTarget { window_id, buffer_id: Some(bid) })
+    }
+
     pub async fn run_named_command(
         &mut self,
         window_id: Option<WindowId>,
@@ -1267,28 +1371,21 @@ impl<E: EngineAdapter> BrowserApp<E> {
         command: &str,
         args: &[String],
     ) -> Result<(bool, String, Option<serde_json::Value>, Vec<AppEffect>)> {
-        if command == "reload-engine" {
+        if command == "reload-engine" && buffer_override.is_none() {
             return Ok((true, "Requested engine recovery".into(), None, vec![AppEffect::ReloadEngine]));
         }
-        let Some(wid) = window_id.or_else(|| self.windows.keys().next().copied()) else {
-            return Ok((false, "no attached window".to_string(), None, vec![]));
+        let target = match self.resolve_command_target(window_id, buffer_override, command, args) {
+            Ok(target) => target,
+            Err(message) => return Ok((false, message, None, vec![])),
         };
-        if self.commands.get(command).is_none()
-            && !command.starts_with("internal-")
-        {
-            return Ok((
-                false,
-                format!("unknown command '{command}'"),
-                None,
-                vec![],
-            ));
-        }
+        let wid = target.window_id;
         if let Some(win) = self.windows.get_mut(&wid) {
             win.echo_message = None;
         }
-        let effects = self
-            .execute_command_effects(wid, buffer_override, command, args)
-            .await?;
+        let mut effects = self.execute_command_effects(target, command, args).await?;
+        if let Some(bid) = buffer_override {
+            self.mark_windows_showing_buffer(bid, &mut effects);
+        }
         let msg = self
             .windows
             .get(&wid)
@@ -1299,13 +1396,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
 
     async fn execute_command_effects(
         &mut self,
-        window_id: WindowId,
-        buffer_override: Option<BufferId>,
+        target: CommandTarget,
         command: &str,
         args: &[String],
     ) -> Result<Vec<AppEffect>> {
+        let CommandTarget { window_id, buffer_id: target_buf_id } = target;
         let mut effects = vec![AppEffect::RenderWindow(window_id)];
-        let target_buf_id = buffer_override.or_else(|| self.focused_web_buffer_id(window_id));
 
         match command {
             "scroll-down" => self.scroll_step(target_buf_id, 0.0, 90.0).await?,
@@ -1387,13 +1483,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     let resolved = self.config.resolve_url_or_search(arg_url);
                     if command == "set-url-new-buffer" {
                         let ctx = self.window_context(window_id);
-                        let (_, mut eff) = self.open_urls(vec![resolved], ctx, false).await?;
+                        let (_, mut eff) = self.open_urls_at(Some(window_id), vec![resolved], ctx).await?;
                         effects.append(&mut eff);
                     } else if let Some(bid) = target_buf_id {
                         self.navigate_buffer(bid, &resolved).await?;
                     } else {
                         let ctx = self.window_context(window_id);
-                        let (_, mut eff) = self.open_urls(vec![resolved], ctx, false).await?;
+                        let (_, mut eff) = self.open_urls_at(Some(window_id), vec![resolved], ctx).await?;
                         effects.append(&mut eff);
                     }
                 } else {
@@ -1420,7 +1516,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 let ctx = StorageContext::Private {
                     id: uuid::Uuid::new_v4().to_string(),
                 };
-                let (_, mut eff) = self.open_urls(vec![url], ctx, false).await?;
+                let (_, mut eff) = self.open_urls_at(Some(window_id), vec![url], ctx).await?;
                 effects.append(&mut eff);
             }
             "follow-hint" | "follow-hint-new-buffer" | "copy-hint-url" => {
@@ -1450,13 +1546,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     let resolved = self.config.resolve_url_or_search(&text);
                     if command == "paste-url-new-buffer" {
                         let ctx = self.window_context(window_id);
-                        let (_, mut eff) = self.open_urls(vec![resolved], ctx, false).await?;
+                        let (_, mut eff) = self.open_urls_at(Some(window_id), vec![resolved], ctx).await?;
                         effects.append(&mut eff);
                     } else if let Some(bid) = target_buf_id {
                         self.navigate_buffer(bid, &resolved).await?;
                     } else {
                         let ctx = self.window_context(window_id);
-                        let (_, mut eff) = self.open_urls(vec![resolved], ctx, false).await?;
+                        let (_, mut eff) = self.open_urls_at(Some(window_id), vec![resolved], ctx).await?;
                         effects.append(&mut eff);
                     }
                 }
@@ -1499,6 +1595,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             }
             "next-match" | "prev-match" => {
                 if let Some((bid, q)) = self.last_find.clone()
+                    && target_buf_id == Some(bid)
                     && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
                 {
                     self.engine
@@ -1547,26 +1644,16 @@ impl<E: EngineAdapter> BrowserApp<E> {
             "switch-buffer" => self.open_switch_buffer_prompt(window_id),
             "execute-command" => self.open_execute_command_prompt(window_id),
             "delete-current-buffer" => {
-                let target = self
+                if let Some(bid) = target_buf_id {
+                    self.delete_buffer(bid).await?;
+                    self.buffer_list_changed(&mut effects);
+                } else if let Some(fallback) = self
                     .windows
                     .get(&window_id)
-                    .map(|w| w.pane_tree.focused_leaf().target.clone());
-                match target {
-                    Some(PaneTarget::InternalBuffer(_)) => {
-                        if let Some(fallback) = self
-                            .windows
-                            .get(&window_id)
-                            .and_then(|w| w.last_focused_web_buffer)
-                            .or_else(|| self.buffers.keys().next().copied())
-                        {
-                            self.focus_buffer_in_window(window_id, fallback).await?;
-                        }
-                    }
-                    Some(PaneTarget::WebBuffer(bid)) => {
-                        self.delete_buffer(bid).await?;
-                        effects.push(AppEffect::SaveSession);
-                    }
-                    None => {}
+                    .and_then(|w| w.last_focused_web_buffer)
+                    .or_else(|| self.buffers.keys().next().copied())
+                {
+                    self.focus_buffer_in_window(window_id, fallback).await?;
                 }
             }
             "reopen-last-buffer" => {
@@ -1583,7 +1670,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     );
                     self.buffers.insert(id, buf);
                     self.focus_buffer_in_window(window_id, id).await?;
-                    effects.push(AppEffect::SaveSession);
+                    self.buffer_list_changed(&mut effects);
                 } else {
                     self.set_echo(window_id, "No recently closed buffer");
                 }
@@ -2616,7 +2703,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     }
                     effects.push(AppEffect::SaveSession);
                 } else {
-                    let (_, mut open_eff) = self.open_urls(vec![url], ctx, background).await?;
+                    let target = self.window_showing_buffer(parent_buffer_id).filter(|_| !background);
+                    let (_, mut open_eff) = self.open_urls_at(target, vec![url], ctx).await?;
                     effects.append(&mut open_eff);
                 }
             }
@@ -3213,6 +3301,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     fn window_showing_buffer(&self, buffer_id: BufferId) -> Option<WindowId> {
+        // A shared page's current input and viewport owner gets its popups
+        // and page prompts, even when another terminal attached first.
+        if let Some((wid, pid)) = self.viewport_owners.owner(buffer_id)
+            && self.windows.get(&wid).and_then(|w| w.pane_tree.root.find_leaf(pid))
+                .is_some_and(|leaf| leaf.target == PaneTarget::WebBuffer(buffer_id))
+        {
+            return Some(wid);
+        }
         self.windows.iter().find_map(|(&wid, w)| {
             w.pane_tree
                 .root
@@ -3429,7 +3525,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             Some(InternalRowAction::DeleteBuffer(bid)) => {
                 self.delete_buffer(bid).await?;
                 self.clamp_internal_selection(window_id);
-                effects.push(AppEffect::SaveSession);
+                self.buffer_list_changed(effects);
             }
             Some(InternalRowAction::JumpHistoryNode(bid, nid)) => {
                 self.jump_to_history_node(bid, nid).await?;
