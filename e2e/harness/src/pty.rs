@@ -344,6 +344,8 @@ impl PtySession {
             "SIGINT" | "INT" => libc::SIGINT,
             "SIGTERM" | "TERM" => libc::SIGTERM,
             "SIGHUP" | "HUP" => libc::SIGHUP,
+            "SIGSTOP" | "STOP" => libc::SIGSTOP,
+            "SIGCONT" | "CONT" => libc::SIGCONT,
             other => bail!("unsupported signal '{other}'"),
         };
         if !self.status()?.alive {

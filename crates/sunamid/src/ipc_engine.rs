@@ -45,11 +45,13 @@ impl ShmTracker {
         }
     }
 
-    pub fn ack(&self, name: &str, conn: u64) {
+    pub fn ack(&self, name: &str, conn: u64) -> bool {
         let mut entries = self.entries.lock().unwrap();
         if entries.get(name).is_some_and(|entry| entry.1 == Some(conn)) {
             entries.remove(name);
+            return true;
         }
+        false
     }
 
     pub fn discard(&self, name: &str) {
@@ -435,6 +437,10 @@ impl ElectronEngineAdapter {
             }
         }
         self.alive.store(false, Ordering::Relaxed);
+    }
+
+    pub async fn frame_consumed(&self, buffer_id: BufferId, runtime_gen: RuntimeGen, seq: u64) -> Result<()> {
+        self.send_only(&EngineRequest::FrameConsumed { buffer_id, runtime_gen, seq }).await
     }
 
     async fn send_only(&self, req: &EngineRequest) -> Result<()> {

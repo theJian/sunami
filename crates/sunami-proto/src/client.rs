@@ -110,6 +110,12 @@ pub enum DaemonEvent {
         recovery_paused: bool,
         buffers: usize,
         live_runtimes: usize,
+        #[serde(default)]
+        frames_in_flight: usize,
+        #[serde(default)]
+        frame_bytes_in_flight: usize,
+        #[serde(default)]
+        frames_deferred: u64,
         windows: usize,
         ssh_tunnels: usize,
     },

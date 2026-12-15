@@ -18,6 +18,7 @@ import { cleanupShmPool, copyNativeImageToShm, copySharedTextureToShm, type ShmF
 
 type RuntimeRequest = Extract<EngineRequest, { type: "create_runtime" }>;
 const DOCUMENT_POLICY_TIMEOUT_MS = 5000;
+const MAX_FRAMES_IN_FLIGHT = 2;
 
 interface RuntimeSlot {
   bufferId: number;
@@ -34,6 +35,9 @@ interface RuntimeSlot {
   focused: boolean;
   dpr: number;
   wholeSurfaceNext: boolean;
+  framesInFlight: Set<number>;
+  paintDeferred: boolean;
+  capturing: boolean;
   lastFullSize: { width: number; height: number } | null;
   patchesSinceFull: number;
   lastMouseX: number;
@@ -327,20 +331,16 @@ export class RuntimeManager {
         if (slot) slot.win.webContents.stop();
         break;
       }
+      case "frame_consumed": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot?.framesInFlight.delete(req.seq) && slot.painting && slot.paintDeferred) {
+          await this.refreshFrame(slot);
+        }
+        break;
+      }
       case "request_full_frame": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
-        if (slot?.painting) {
-          slot.wholeSurfaceNext = true;
-          const contents = slot.win.webContents;
-          contents.invalidate();
-          // A static page may have no new compositor paint after invalidation.
-          const image = await contents.capturePage();
-          if (slot.wholeSurfaceNext && slot.painting && this.getSlot(req.buffer_id, req.runtime_gen) === slot) {
-            const frame = copyNativeImageToShm(image, { x: 0, y: 0, ...image.getSize() },
-              slot.dpr, false, true, slot.lastFullSize, 0);
-            if (frame) this.emitFrame(slot, frame);
-          }
-        }
+        if (slot?.painting) await this.refreshFrame(slot);
         break;
       }
       case "resize_viewport": {
@@ -895,6 +895,9 @@ export class RuntimeManager {
       focused: false,
       dpr,
       wholeSurfaceNext: true,
+      framesInFlight: new Set(),
+      paintDeferred: false,
+      capturing: false,
       lastFullSize: null,
       patchesSinceFull: 0,
       lastMouseX: 0,
@@ -953,12 +956,8 @@ export class RuntimeManager {
     win.webContents.on(
       "paint",
       (event: Event & { texture?: OffscreenSharedTexture }, dirtyRect, image: NativeImage) => {
-        if (!slot.painting) {
-          if (event.texture) event.texture.release();
-          return;
-        }
-
         try {
+          if (!slot.painting || !this.canCopyFrame(slot)) return;
           let frame = null;
           if (slot.gpuOsr && event.texture) {
             frame = copySharedTextureToShm(
@@ -1162,7 +1161,38 @@ export class RuntimeManager {
     });
   }
 
+  private canCopyFrame(slot: RuntimeSlot): boolean {
+    if (slot.framesInFlight.size < MAX_FRAMES_IN_FLIGHT) return true;
+    // Damage after a skipped paint cannot be applied to the old base.
+    slot.paintDeferred = true;
+    slot.wholeSurfaceNext = true;
+    return false;
+  }
+
+  private async refreshFrame(slot: RuntimeSlot): Promise<void> {
+    slot.wholeSurfaceNext = true;
+    if (!this.canCopyFrame(slot) || slot.capturing) return;
+    slot.paintDeferred = false;
+    slot.capturing = true;
+    try {
+      const contents = slot.win.webContents;
+      contents.invalidate();
+      // A static page may have no new compositor paint after invalidation.
+      const image = await contents.capturePage();
+      if (slot.wholeSurfaceNext && slot.painting && this.getSlot(slot.bufferId, slot.runtimeGen) === slot
+          && this.canCopyFrame(slot)) {
+        const frame = copyNativeImageToShm(image, { x: 0, y: 0, ...image.getSize() },
+          slot.dpr, false, true, slot.lastFullSize, 0);
+        if (frame) this.emitFrame(slot, frame);
+      }
+    } finally {
+      slot.capturing = false;
+    }
+  }
+
   private emitFrame(slot: RuntimeSlot, frame: ShmFrameOutput): void {
+    slot.framesInFlight.add(frame.seq);
+    slot.paintDeferred = false;
     slot.wholeSurfaceNext = false;
     if (frame.dirtyRect) {
       slot.patchesSinceFull += 1;

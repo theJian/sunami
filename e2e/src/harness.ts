@@ -301,7 +301,7 @@ export class TerminalHarness {
     return this.#call("osc52");
   }
 
-  async signal(sig: "SIGINT" | "SIGTERM" | "SIGHUP"): Promise<void> {
+  async signal(sig: "SIGINT" | "SIGTERM" | "SIGHUP" | "SIGSTOP" | "SIGCONT"): Promise<void> {
     await this.#call("signal", { signal: sig });
   }
 

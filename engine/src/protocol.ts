@@ -107,6 +107,7 @@ export type EngineRequest =
   | { type: "reload"; buffer_id: number; runtime_gen: number; ignore_cache: boolean }
   | { type: "stop"; buffer_id: number; runtime_gen: number }
   | { type: "request_full_frame"; buffer_id: number; runtime_gen: number }
+  | { type: "frame_consumed"; buffer_id: number; runtime_gen: number; seq: number }
   | { type: "resize_viewport"; buffer_id: number; runtime_gen: number; viewport: ViewportSpec }
   | {
       type: "set_painting";

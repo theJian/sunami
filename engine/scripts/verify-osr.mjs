@@ -179,10 +179,15 @@ async function main() {
 
   const events = [];
   const waiters = [];
+  let holdFrames = true;
+  const acknowledgeFrame = ev => send({
+    type: "frame_consumed", buffer_id: ev.buffer_id, runtime_gen: ev.runtime_gen, seq: ev.seq,
+  });
   const rl = readline.createInterface({ input: worker.stdout });
   rl.on("line", (line) => {
     if (!line.trim()) return;
     const ev = JSON.parse(line);
+    if (ev.type === "frame_ready" && !holdFrames) acknowledgeFrame(ev);
     if (ev.type === "document_policy_requested") {
       send({ type: "respond_document_policy", req_id: ev.req_id,
         policy: { blocker: null, no_script: null, start_scripts: [], end_scripts: [] } });
@@ -270,8 +275,8 @@ async function main() {
     assert.equal(firstFrame.width_px, 800);
     assert.equal(firstFrame.height_px, 600);
     assert.equal(firstFrame.byte_len, 800 * 600 * 4);
-    addon.unlinkShm(firstFrame.shm_name);
-
+    // Withhold acknowledgements during repeated paints. Commands must still
+    // complete, and the worker must stop copying after two outstanding frames.
     for (let i = 0; i < 6; i++) {
       await rpc(
         {
@@ -284,6 +289,15 @@ async function main() {
       );
       await new Promise((r) => setTimeout(r, 30));
     }
+    const held = events.filter(e => e.type === "frame_ready" && e.buffer_id === 1);
+    assert.equal(held.length, 2, "GPU frames pending daemon consumption");
+    holdFrames = false;
+    held.forEach(acknowledgeFrame);
+    const recovered = await waitFor(
+      e => e.type === "frame_ready" && e.buffer_id === 1 && e.seq > held[1].seq,
+      "full paint after daemon resumes"
+    );
+    assert.equal(recovered.dirty_rect, null);
     const gpuFrames = events.filter((e) => e.type === "frame_ready" && e.buffer_id === 1);
     for (const f of gpuFrames) addon.unlinkShm(f.shm_name);
     assert.ok(gpuFrames.length >= 2, `expected multiple GPU frames, got ${gpuFrames.length}`);

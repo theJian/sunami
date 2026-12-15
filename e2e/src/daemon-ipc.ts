@@ -9,6 +9,9 @@ export interface DaemonStatusResult {
   recovery_paused: boolean;
   buffers: number;
   live_runtimes: number;
+  frames_in_flight: number;
+  frame_bytes_in_flight: number;
+  frames_deferred: number;
   windows: number;
   ssh_tunnels: number;
 }

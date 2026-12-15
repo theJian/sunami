@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::AsRawFd;
@@ -53,9 +53,53 @@ enum ServerMsg {
 }
 
 struct ClientHandle {
-    missing_frames: HashMap<BufferId, RuntimeGen>,
+    frames: FrameBudget,
     window_id: Option<WindowId>,
     tx: mpsc::UnboundedSender<DaemonEvent>,
+}
+
+const MAX_VIEWER_FRAMES: usize = 3;
+const MAX_VIEWER_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct FrameBudget {
+    deferred_count: u64,
+    outstanding: HashMap<String, (BufferId, RuntimeGen, usize)>,
+    missing: HashMap<BufferId, RuntimeGen>,
+    deferred: HashSet<BufferId>,
+}
+
+impl FrameBudget {
+    fn can_send(&mut self, id: BufferId, generation: RuntimeGen, bytes: usize, patch: bool) -> bool {
+        if patch && self.missing.get(&id) == Some(&generation) {
+            return false;
+        }
+        // Allow one oversized surface on its own, otherwise a large monitor
+        // could never receive a base image.
+        let used = self.outstanding.values().map(|(_, _, bytes)| *bytes).sum::<usize>();
+        if self.outstanding.len() >= MAX_VIEWER_FRAMES
+            || (used != 0 && used.saturating_add(bytes) > MAX_VIEWER_BYTES)
+        {
+            self.missing.insert(id, generation);
+            self.deferred.insert(id);
+            self.deferred_count += 1;
+            return false;
+        }
+        true
+    }
+
+    fn acknowledge(&mut self, name: &str, expired: bool, conn: u64, tx: &mpsc::UnboundedSender<ServerMsg>) {
+        let Some((buffer, generation, _)) = self.outstanding.remove(name) else { return };
+        if expired {
+            self.missing.insert(buffer, generation);
+            self.deferred.insert(buffer);
+        }
+        for buffer in self.deferred.drain() {
+            if let Some(&generation) = self.missing.get(&buffer) {
+                let _ = tx.send(ServerMsg::RefreshFrame { conn, buffer, generation });
+            }
+        }
+    }
 }
 
 /// Acquires advisory flock on `lock_path`, binds `0600` Unix socket, and runs daemon loop.
@@ -188,7 +232,7 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                 clients.insert(
                     conn_id,
                     ClientHandle {
-                        missing_frames: HashMap::new(),
+                        frames: FrameBudget::default(),
                         window_id: None,
                         tx,
                     },
@@ -455,6 +499,10 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                             recovery_paused,
                             buffers: app.buffers.len(),
                             live_runtimes,
+                            frames_in_flight: clients.values().map(|c| c.frames.outstanding.len()).sum(),
+                            frame_bytes_in_flight: clients.values().flat_map(|c| c.frames.outstanding.values())
+                                .map(|(_, _, bytes)| bytes).sum(),
+                            frames_deferred: clients.values().map(|c| c.frames.deferred_count).sum(),
                             windows: app.windows.len(),
                             ssh_tunnels: ssh_mgr.count(),
                         });
@@ -474,12 +522,15 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     if let Some(ch) = clients.get_mut(&conn_id)
                         && let Some(generation) = app.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
                     {
-                        ch.missing_frames.insert(buffer_id, generation);
+                        ch.frames.missing.insert(buffer_id, generation);
                         let _ = msg_tx.send(ServerMsg::RefreshFrame { conn: conn_id, buffer: buffer_id, generation });
                     }
                 }
                 ClientRequest::AckFrame { shm_name, .. } => {
-                    shm_tracker.ack(&shm_name, conn_id);
+                    if let Some(ch) = clients.get_mut(&conn_id) {
+                        let expired = !shm_tracker.ack(&shm_name, conn_id);
+                        ch.frames.acknowledge(&shm_name, expired, conn_id, &msg_tx);
+                    }
                 }
             },
             ServerMsg::ClientDisconnected { conn_id } => {
@@ -492,6 +543,15 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                 }
             }
             ServerMsg::Supervisor(SupervisorEvent::Engine(evt)) => {
+                if let sunami_proto::EngineEvent::FrameReady { buffer_id, runtime_gen, seq, shm_name, .. } = &evt {
+                    if let Some(el) = &restart_electron {
+                        let _ = el.frame_consumed(*buffer_id, *runtime_gen, *seq).await;
+                    }
+                    if !app.buffers.get(buffer_id).is_some_and(|b| b.accept_event(*runtime_gen)) {
+                        shm_tracker.discard(shm_name);
+                        continue;
+                    }
+                }
                 if matches!(&evt, sunami_proto::EngineEvent::EngineReady { .. }) {
                     ready_since = Some(tokio::time::Instant::now());
                     if engine.is_alive() {
@@ -561,13 +621,13 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
             }
             ServerMsg::RefreshFrame { conn, buffer, generation } => {
                 let Some(ch) = clients.get_mut(&conn) else { continue };
-                if ch.missing_frames.get(&buffer) != Some(&generation) { continue; }
+                if ch.frames.missing.get(&buffer) != Some(&generation) { continue; }
                 let visible = ch.window_id.and_then(|wid| app.windows.get(&wid)).is_some_and(|win|
                     win.pane_tree.root.leaves().iter().any(|leaf| leaf.target == PaneTarget::WebBuffer(buffer)));
                 if visible && app.buffers.get(&buffer).is_some_and(|b| b.active_runtime == Some(generation)) {
                     let _ = engine.request_full_frame(buffer, generation).await;
                 } else {
-                    ch.missing_frames.remove(&buffer);
+                    ch.frames.missing.remove(&buffer);
                 }
             }
             ServerMsg::ResumeEngine => {
@@ -738,14 +798,16 @@ fn dispatch_effects<E: EngineAdapter + 'static>(
                 for wid in windows {
                     let Some(&conn) = window_to_conn.get(&wid) else { continue };
                     let Some(client) = clients.get_mut(&conn) else { continue };
-                    let waiting = client.missing_frames.get(&buffer_id) == Some(&runtime_gen);
-                    if waiting && dirty_rect.is_some() { continue; }
+                    if !client.frames.can_send(buffer_id, runtime_gen, byte_len, dirty_rect.is_some()) {
+                        continue;
+                    }
+                    let waiting = client.frames.missing.get(&buffer_id) == Some(&runtime_gen);
                     let name = if deliveries.is_empty() {
                         shm_name.clone()
                     } else if let Some(copy) = shm_tracker.duplicate_shm(&shm_name, byte_len) {
                         copy
                     } else {
-                        client.missing_frames.insert(buffer_id, runtime_gen);
+                        client.frames.missing.insert(buffer_id, runtime_gen);
                         let refresh = ServerMsg::RefreshFrame { conn, buffer: buffer_id, generation: runtime_gen };
                         if waiting {
                             let tx = msg_tx.clone();
@@ -767,14 +829,17 @@ fn dispatch_effects<E: EngineAdapter + 'static>(
                 for (conn, name) in deliveries {
                     let client = clients.get_mut(&conn).unwrap();
                     shm_tracker.assign(&name, conn);
+                    client.frames.outstanding.insert(name.clone(), (buffer_id, runtime_gen, byte_len));
                     if let Err(err) = client.tx.send(DaemonEvent::FrameReady {
                         buffer_id, runtime_gen, shm_name: name, byte_len, width_px, height_px, seq, dirty_rect,
                     }) {
                         if let DaemonEvent::FrameReady { shm_name, .. } = err.0 {
+                            client.frames.outstanding.remove(&shm_name);
                             shm_tracker.discard(&shm_name);
                         }
                     } else if dirty_rect.is_none() {
-                        client.missing_frames.remove(&buffer_id);
+                        client.frames.missing.remove(&buffer_id);
+                        client.frames.deferred.remove(&buffer_id);
                     }
                 }
             }
@@ -899,6 +964,33 @@ mod tests {
     use sunami_proto::{BufferId, RuntimeGen};
 
     #[test]
+    fn slow_viewer_resumes_with_one_full_refresh_per_buffer() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut viewer = FrameBudget::default();
+        let (id, generation) = (BufferId(7), RuntimeGen(2));
+        for i in 0..MAX_VIEWER_FRAMES {
+            assert!(viewer.can_send(id, generation, 4, false));
+            viewer.outstanding.insert(i.to_string(), (id, generation, 4));
+        }
+        for _ in 0..100 {
+            assert!(!viewer.can_send(id, generation, 4, true));
+        }
+        viewer.acknowledge("unknown", false, 8, &tx);
+        assert!(rx.try_recv().is_err());
+        viewer.acknowledge("0", false, 8, &tx);
+        assert!(matches!(rx.try_recv(), Ok(ServerMsg::RefreshFrame {
+            conn: 8, buffer: BufferId(7), generation: RuntimeGen(2)
+        })));
+        assert!(rx.try_recv().is_err());
+        assert!(!viewer.can_send(id, generation, 4, true));
+        assert!(viewer.can_send(id, generation, 4, false));
+        assert!(!viewer.can_send(id, generation, MAX_VIEWER_BYTES, false));
+        viewer.acknowledge("1", false, 8, &tx);
+        viewer.acknowledge("2", true, 8, &tx);
+        assert!(viewer.can_send(id, generation, MAX_VIEWER_BYTES + 1, false));
+    }
+
+    #[test]
     fn failed_frame_copy_schedules_full_refresh() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = BrowserApp::new(Arc::new(MockEngineAdapter::new()),
@@ -910,7 +1002,7 @@ mod tests {
             let wid = WindowId(id);
             let (tx, rx) = mpsc::unbounded_channel();
             receivers.push(rx);
-            clients.insert(id, ClientHandle { window_id: Some(wid), tx, missing_frames: HashMap::new() });
+            clients.insert(id, ClientHandle { window_id: Some(wid), tx, frames: FrameBudget::default() });
             windows.insert(wid, id);
         }
         let tracker = ShmTracker::default();

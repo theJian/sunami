@@ -47,6 +47,39 @@ describe("shared-buffer viewport ownership, split focus, and Emacs E2E", () => {
     });
   }, 25_000);
 
+  test("a paused viewer has bounded frames and catches up after animation stops", async () => {
+    await withSunamiSession("paused-viewer", async session => {
+      const live = await session.open(fixtures.url("/anim"));
+      await live.waitForText("anim:", 12_000);
+      const slow = await session.open("");
+      await slow.waitForText("anim:");
+      await slow.waitForPlacement(ps => ps.length > 0, "initial shared page");
+      const before = await session.daemonStatus();
+      await slow.signal("SIGSTOP");
+      try {
+        const deadline = Date.now() + 5000;
+        let status = await session.daemonStatus();
+        while (status.frames_deferred <= before.frames_deferred + 5 && Date.now() < deadline) {
+          await Bun.sleep(50);
+          status = await session.daemonStatus();
+        }
+        expect(status.frames_deferred).toBeGreaterThan(before.frames_deferred + 5);
+        expect(status.frames_in_flight).toBeLessThanOrEqual(6);
+        expect(status.frame_bytes_in_flight).toBeLessThanOrEqual(6 * 800 * 480 * 4);
+        await live.press("o");
+        await live.waitForText("Open URL", 1500);
+        await live.type(fixtures.url("/page-b"));
+        await live.press("Enter");
+        await live.waitForText("PageBeta");
+        await live.waitForPixel(400, 240, [34, 136, 51], 20);
+      } finally {
+        await slow.signal("SIGCONT");
+      }
+      await slow.waitForText("PageBeta");
+      await slow.waitForPixel(400, 240, [34, 136, 51], 20);
+    });
+  }, 30_000);
+
   test(
     "two clients of differing dimensions transfer viewport_owner and resize Chromium frames",
     async () => {

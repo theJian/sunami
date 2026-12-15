@@ -82,6 +82,7 @@ pub enum EngineRequest {
         runtime_gen: RuntimeGen,
     },
     RequestFullFrame { buffer_id: BufferId, runtime_gen: RuntimeGen },
+    FrameConsumed { buffer_id: BufferId, runtime_gen: RuntimeGen, seq: u64 },
     ResizeViewport {
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
