@@ -12,7 +12,7 @@ use sunami::renderer::TuiRenderer;
 use sunami::terminal::{
     GraphicsTransport, TerminalGuard, TerminalMetrics, contradicts_cell, spawn_signal_watcher,
 };
-use sunami_proto::{BufferId, ClientRequest, DaemonEvent, StorageContext};
+use sunami_proto::{BufferId, ClientRequest, DaemonEvent, MouseEventKind, StorageContext};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Parser)]
@@ -327,16 +327,23 @@ async fn run_interactive_tui(
                 }
             }
             maybe_bytes = tty_rx.recv() => {
-                let Some(bytes) = maybe_bytes else {
+                let Some(mut bytes) = maybe_bytes else {
                     break;
                 };
-                for parsed in parser.feed(&bytes) {
-                    handle_parsed_input(&mut rpc_writer, &mut metrics, &mut parser, &mut renderer, parsed).await?;
-                }
-                while let Ok(more) = tty_rx.try_recv() {
-                    for parsed in parser.feed(&more) {
+                loop {
+                    let mut events = parser.feed(&bytes);
+                    if events.len() > 1
+                        && let Some(snapshot) = renderer.last_snapshot()
+                        && snapshot.prompt.is_none()
+                        && let [pane] = snapshot.panes.as_slice()
+                    {
+                        coalesce_hover(&mut events, pane.full_pixel_rect.width, pane.crop_height_px);
+                    }
+                    for parsed in events {
                         handle_parsed_input(&mut rpc_writer, &mut metrics, &mut parser, &mut renderer, parsed).await?;
                     }
+                    let Ok(next) = tty_rx.try_recv() else { break };
+                    bytes = next;
                 }
                 esc_deadline = if parser.has_pending_escape() {
                     Some(tokio::time::Instant::now() + Duration::from_millis(25))
@@ -712,6 +719,21 @@ async fn ack_consumed_frames(
     Ok(())
 }
 
+// Only collapse a single read of plain motion inside one pane. Mixed reads
+// (including modifier changes, dragging, or crossing the status bar) stay intact.
+fn coalesce_hover(events: &mut Vec<ParsedTerminalInput>, width: u32, height: u32) {
+    use ParsedTerminalInput::Mouse;
+    if let Some(Mouse(last)) = events.last()
+        && events.iter().all(|event| matches!(event, Mouse(m)
+            if m.kind == MouseEventKind::Move && m.modifiers == last.modifiers
+            && m.x_px < width && m.y_px < height))
+    {
+        let latest = *last;
+        events.clear();
+        events.push(Mouse(latest));
+    }
+}
+
 async fn handle_parsed_input(
     rpc_writer: &mut DaemonRpcWriter,
     metrics: &mut TerminalMetrics,
@@ -800,6 +822,31 @@ async fn handle_parsed_input(
                     .await?;
             }
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hover_burst_keeps_the_last_position_and_preserves_mixed_reads() {
+        let first = "\x1b[<35;1;2M";
+        let last = "\x1b[<35;5;6M";
+        let mut events = InputParser::new().feed(format!("{first}{last}").as_bytes());
+        coalesce_hover(&mut events, 800, 480);
+        assert_eq!(events, InputParser::new().feed(last.as_bytes()));
+
+        for barrier in [
+            "\x1b[<51;2;3M", "\x1b[<0;2;3M", "\x1b[<0;2;3m", "\x1b[<32;2;3M",
+            "\x1b[<65;2;3M", "\x1b[<35;2;481M", "\x1b[O", "\x1b[6;20;10t", "k",
+        ] {
+            let bytes = format!("{first}{barrier}{last}");
+            let mut events = InputParser::new().feed(bytes.as_bytes());
+            let original = events.clone();
+            coalesce_hover(&mut events, 800, 480);
+            assert_eq!(events, original, "barrier {barrier:?}");
         }
     }
 }
