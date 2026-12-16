@@ -157,11 +157,14 @@ impl PaneNode {
     }
 
     pub fn find_leaf(&self, id: PaneId) -> Option<&PaneState> {
+        self.find_leaf_by(|leaf| leaf.id == id)
+    }
+
+    fn find_leaf_by(&self, matches: impl Fn(&PaneState) -> bool + Copy) -> Option<&PaneState> {
         match self {
-            PaneNode::Leaf(l) if l.id == id => Some(l),
-            PaneNode::Leaf(_) => None,
+            PaneNode::Leaf(leaf) => matches(leaf).then_some(leaf),
             PaneNode::Split { first, second, .. } => {
-                first.find_leaf(id).or_else(|| second.find_leaf(id))
+                first.find_leaf_by(matches).or_else(|| second.find_leaf_by(matches))
             }
         }
     }
@@ -547,7 +550,7 @@ impl PaneTree {
     }
 
     pub fn pane_at_pixel(&self, x_px: u32, y_px: u32) -> Option<&PaneState> {
-        self.root.leaves().into_iter().find(|leaf| {
+        self.root.find_leaf_by(|leaf| {
             let p = leaf.pixel_rect;
             x_px >= p.x
                 && x_px < p.x + p.width

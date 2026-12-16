@@ -126,6 +126,11 @@ mod tests {
         assert_eq!(p1_cropped.pixel_rect.height, 40 * 20);
         assert_eq!(p1_cropped.visible_rows, 30);
         assert_eq!(p1_cropped.crop_height_px, 30 * 20);
+        assert_eq!(tree.pane_at_pixel(499, 599).unwrap().id, PaneId(1));
+        assert!(tree.pane_at_pixel(500, 599).is_none()); // Divider.
+        assert_eq!(tree.pane_at_pixel(510, 599).unwrap().id, PaneId(2));
+        assert!(tree.pane_at_pixel(510, 600).is_none()); // Prompt.
+        assert!(tree.pane_at_pixel(1010, 0).is_none()); // Outside both panes.
 
         // Directional focus moves left from Pane 2 -> Pane 1.
         assert_eq!(tree.focus_direction(Direction::Left), Some(PaneId(1)));
