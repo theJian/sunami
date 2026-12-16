@@ -21,6 +21,7 @@ export interface ModesSnapshot {
   bracketedPaste: boolean;
   focusEvents: boolean;
   kittyKeyboard: number;
+  progress: number | null;
   title: string;
 }
 

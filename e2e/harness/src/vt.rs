@@ -153,6 +153,7 @@ pub struct ModesSnapshot {
     pub bracketed_paste: bool,
     pub focus_events: bool,
     pub kitty_keyboard: u8,
+    pub progress: Option<u8>,
     pub title: String,
 }
 
@@ -235,6 +236,7 @@ pub struct MouseReq {
 struct CallbackState {
     write_fd: Option<RawFd>,
     captured_pty_writes: Vec<u8>,
+    progress: Option<u8>,
     xtversion: Option<String>,
     cols: u16,
     rows: u16,
@@ -282,6 +284,22 @@ unsafe extern "C" fn on_write_pty(
     let state = unsafe { &mut *(userdata as *mut CallbackState) };
     let slice = unsafe { std::slice::from_raw_parts(data, len) };
     state.write_reply(slice);
+}
+
+unsafe extern "C" fn on_progress(
+    _terminal: ffi::GhosttyTerminal,
+    userdata: *mut c_void,
+    report: *const ffi::GhosttyTerminalProgressReport,
+) {
+    if userdata.is_null() || report.is_null() {
+        return;
+    }
+    let state = unsafe { &mut *userdata.cast::<CallbackState>() };
+    let report = unsafe { &*report };
+    state.progress = match report.state {
+        ffi::GhosttyTerminalProgressState_GHOSTTY_TERMINAL_PROGRESS_STATE_REMOVE => None,
+        _ => Some(report.progress.max(0) as u8),
+    };
 }
 
 unsafe extern "C" fn on_xtversion(
@@ -469,6 +487,7 @@ impl VtTerminal {
         let cb_state = Box::into_raw(Box::new(CallbackState {
             write_fd,
             captured_pty_writes: Vec::new(),
+            progress: None,
             xtversion: profile.xtversion.clone(),
             cols,
             rows,
@@ -527,6 +546,14 @@ impl VtTerminal {
                     on_write_pty as *const c_void,
                 ),
                 "OPT_WRITE_PTY",
+            )?;
+            check_res(
+                ffi::ghostty_terminal_set(
+                    self.terminal,
+                    ffi::GhosttyTerminalOption_GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT,
+                    on_progress as *const c_void,
+                ),
+                "OPT_PROGRESS_REPORT",
             )?;
             check_res(
                 ffi::ghostty_terminal_set(
@@ -1022,6 +1049,7 @@ impl VtTerminal {
             bracketed_paste: self.mode(MODE_BRACKETED_PASTE),
             focus_events: self.mode(MODE_FOCUS_EVENT),
             kitty_keyboard: kitty_flags,
+            progress: unsafe { (*self.cb_state).progress },
             title,
         }
     }

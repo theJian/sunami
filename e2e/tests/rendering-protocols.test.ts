@@ -31,9 +31,49 @@ async function expectCleanTerminalRestore(term: TerminalHarness): Promise<void> 
   expect(after.modes.mouseTracking).toBe(false);
   expect(after.modes.kittyKeyboard).toBe(0);
   expect(after.modes.cursorVisible).toBe(true);
+  expect(after.modes.progress).toBeNull();
 }
 
 describe("terminal protocol compatibility E2E", () => {
+  for (const profile of ["ghostty", "kitty"] as const) {
+    test(`${profile}: OSC 9;4 tracks the focused page and clears on completion and exit`, async () => {
+      await withSunamiSession(`${profile}-progress`, async (session) => {
+        const term = await session.open(fixtures.url("/loading-page"), { profile });
+        await term.waitForText("pos:0,0", 15_000);
+        const pending = await term.waitFor(async () => {
+          const snap = await term.screen();
+          return (snap.modes.progress ?? 0) >= 75 ? snap : false;
+        }, "DOM ready with an image still loading");
+        expect(pending.modes.progress).toBeLessThanOrEqual(95);
+        expect(pending.text).toContain(`⟳${pending.modes.progress}%`);
+
+        await term.press("r");
+        await term.waitFor(async () => {
+          const progress = (await term.screen()).modes.progress;
+          return progress !== null && progress < 75;
+        }, "reload restarts progress while the previous image is pending");
+
+        await term.press("O");
+        await term.waitForText("Open URL (New Buffer)");
+        await term.type(fixtures.url("/page-a"));
+        await term.press("Enter");
+        await term.waitFor(async () => (await term.screen()).modes.progress === 100, "100% on success");
+        await term.waitForText("PageAlpha");
+        await term.waitFor(async () => (await term.screen()).modes.progress === null, "bar cleared");
+
+        await term.type("[b");
+        await term.waitForText("pos:0,0");
+        await term.waitFor(async () => {
+          const progress = (await term.screen()).modes.progress;
+          return progress !== null && progress >= 75 && progress <= 95;
+        }, "pending load visible again");
+        await term.type("ZQ");
+        expect((await term.waitForExit()).exitCode).toBe(0);
+        await expectCleanTerminalRestore(term);
+      });
+    }, 30_000);
+  }
+
   test(
     "kitty profile (N=1 transient images): render, click, prompt crop, split, and teardown",
     async () => {
