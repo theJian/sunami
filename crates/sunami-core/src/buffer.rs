@@ -36,6 +36,7 @@ pub struct WebBuffer {
     pub progress: u8,
     pub lifecycle: BufferLifecycle,
     pub active_runtime: Option<RuntimeGen>,
+    pub(crate) cursor: String,
     pub next_gen: u64,
     pub last_active_at: i64,
     pub last_frame: Option<FrameMeta>,
@@ -71,6 +72,7 @@ impl WebBuffer {
             progress: 0,
             lifecycle: BufferLifecycle::Unloaded,
             active_runtime: None,
+            cursor: "default".into(),
             next_gen: 1,
             last_active_at: now,
             last_frame: None,
@@ -111,6 +113,7 @@ impl WebBuffer {
             progress: 0,
             lifecycle: BufferLifecycle::Unloaded,
             active_runtime: None,
+            cursor: "default".into(),
             next_gen: 1,
             last_active_at: now,
             last_frame: None,
@@ -125,6 +128,7 @@ impl WebBuffer {
         let runtime_gen = RuntimeGen(self.next_gen);
         self.next_gen += 1;
         self.active_runtime = Some(runtime_gen);
+        self.cursor = "default".into();
         self.lifecycle = BufferLifecycle::Loading;
         self.loading = true;
         self.progress = 5;

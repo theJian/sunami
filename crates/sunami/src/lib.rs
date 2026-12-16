@@ -163,6 +163,28 @@ mod tests {
     }
 
     #[test]
+    fn chromium_cursor_names_map_to_terminal_shapes() {
+        let ghostty = TerminalIdentity::Ghostty { version: (1, 4, 0) };
+        let kitty = TerminalIdentity::Kitty { version: (0, 48, 1) };
+        for terminal in [ghostty, kitty] {
+            for (cursor, shape) in [
+                ("pointer", "default"), ("hand", "pointer"), ("text", "text"),
+                ("col-resize", "ew-resize"), ("row-resize", "ns-resize"),
+                ("nodrop", "no-drop"), ("middle-panning", "all-scroll"),
+                ("custom", "default"), ("hand\x1b\\", "default"),
+            ] {
+                assert_eq!(terminal.pointer_shape(cursor), shape);
+            }
+        }
+        assert_eq!(kitty.pointer_shape("nesw-resize"), "nesw-resize");
+        if cfg!(target_os = "macos") {
+            assert_eq!(ghostty.pointer_shape("nesw-resize"), "ns-resize");
+            assert_eq!(ghostty.pointer_shape("ne-resize"), "n-resize");
+            assert_eq!(ghostty.pointer_shape("sw-resize"), "s-resize");
+        }
+    }
+
+    #[test]
     fn mouse_wheel_axes_modifiers_and_unsupported_buttons() {
         let mut parser = InputParser::new();
         for (code, button, dx, dy) in [

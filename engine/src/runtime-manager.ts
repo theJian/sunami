@@ -981,7 +981,12 @@ export class RuntimeManager {
     if (!adopted) this.blocker.register(win.webContents.id, req.blocker_enabled, req.no_script_enabled);
 
     win.webContents.setFrameRate(Math.max(1, Math.min(240, req.max_fps || 60)));
-    win.webContents.on("cursor-changed", (_event, cursor) => {
+    let lastCursor = "default";
+    win.webContents.on("cursor-changed", (_event, type) => {
+      // Chromium calls its ordinary arrow "pointer" and its link cursor "hand".
+      const cursor = type === "pointer" ? "default" : type;
+      if (cursor === lastCursor) return;
+      lastCursor = cursor;
       emitEvent({ type: "cursor_changed", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen, cursor });
     });
     win.webContents.on("context-menu", (_event, params) => {

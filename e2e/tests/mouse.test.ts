@@ -8,6 +8,65 @@ beforeAll(() => { fixtures = startFixtureServer(); });
 afterAll(() => { fixtures.close(); });
 
 describe("terminal mouse input", () => {
+  test("Ghostty tracks links, text and blank space across prompts and buffer switches", async () => {
+    await withSunamiSession("mouse-cursor", async session => {
+      const term = await session.open([fixtures.url("/page-a"), fixtures.url("/mouse")], {
+        profile: "ghostty", cellW: 20, cellH: 40, env: { SUNAMI_DPR: "2" },
+      });
+      const expectShape = (shape: string) =>
+        term.waitFor(async () => (await term.screen()).modes.pointerShape === shape, `cursor ${shape}`);
+      const move = (x: number, y: number) => term.mouse("move", { xPx: 2 * x, yPx: 2 * y });
+
+      await term.waitForText("PageAlpha");
+      await term.waitForPixel(800, 480, [204, 51, 51], 20);
+      await move(42, 28);
+      await expectShape("pointer");
+      const writes = (await term.screen()).modes.pointerWrites;
+      for (let x = 43; x < 60; x++) await move(x, 28);
+      await move(42, 58);
+      await move(280, 90);
+      await expectShape("default");
+      expect((await term.screen()).modes.pointerWrites).toBe(writes + 1);
+      await move(42, 28);
+      await expectShape("pointer");
+      await term.press("o");
+      const prompt = await term.waitForText("Open URL");
+      await expectShape("default");
+      const row = prompt.text.split("\n").findIndex(line => line.includes("Open URL"));
+      await move(72, row * 20 + 10);
+      await expectShape("text");
+      await move(72, row * 20 + 30);
+      await expectShape("pointer");
+      await term.press("Escape");
+      await term.waitForTextGone("Open URL");
+      await expectShape("default");
+      await move(43, 28);
+      await expectShape("pointer");
+      await move(180, 45);
+      await expectShape("default");
+
+      // The same stationary point is a pointer target on the next page.
+      await term.type("]b");
+      await term.waitForText("MouseReady");
+      await expectShape("pointer");
+      await move(90, 110);
+      await expectShape("text");
+      await move(360, 265);
+      await expectShape("default");
+      await move(180, 45);
+      await expectShape("pointer");
+      await term.mouseWheel("down", 3, { xPx: 360, yPx: 90 });
+      await term.waitForText("Offset:0,120");
+      await expectShape("default");
+      await term.mouseWheel("up", 3, { xPx: 360, yPx: 90 });
+      await term.waitForText("Offset:0,0");
+      await expectShape("pointer");
+      await term.type("[b");
+      await term.waitForText("PageAlpha");
+      await expectShape("default");
+    });
+  }, 30_000);
+
   test("hover, selection by drag, double and triple clicks, and page context menus", async () => {
     await withSunamiSession("mouse-selection", async session => {
       const term = await session.open(fixtures.url("/mouse"));

@@ -19,6 +19,7 @@ export interface ModesSnapshot {
   mouseSgr: boolean;
   mousePixels: boolean;
   pointerShape: string | null;
+  pointerWrites: number;
   bracketedPaste: boolean;
   focusEvents: boolean;
   kittyKeyboard: number;

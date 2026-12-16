@@ -151,6 +151,7 @@ pub struct ModesSnapshot {
     pub mouse_sgr: bool,
     pub mouse_pixels: bool,
     pub pointer_shape: Option<String>,
+    pub pointer_writes: usize,
     pub bracketed_paste: bool,
     pub focus_events: bool,
     pub kitty_keyboard: u8,
@@ -395,7 +396,7 @@ pub struct VtTerminal {
     filter_buf: Vec<u8>,
     filter_string: FilterStringKind,
     osc52_copies: Vec<String>,
-    pointer_shape: Option<String>,
+    pointer_writes: usize,
     osc_scan: OscScanState,
 }
 
@@ -511,7 +512,7 @@ impl VtTerminal {
             filter_buf: Vec::new(),
             filter_string: FilterStringKind::None,
             osc52_copies: Vec::new(),
-            pointer_shape: None,
+            pointer_writes: 0,
             osc_scan: OscScanState::default(),
         };
 
@@ -753,8 +754,8 @@ impl VtTerminal {
     }
 
     fn record_osc(&mut self, data: &[u8]) {
-        if let Some(shape) = data.strip_prefix(b"22;") {
-            self.pointer_shape = Some(String::from_utf8_lossy(shape).into_owned());
+        if data.starts_with(b"22;") {
+            self.pointer_writes += 1;
             return;
         }
         let Some(body) = data.strip_prefix(b"52;") else { return };
@@ -1002,6 +1003,31 @@ impl VtTerminal {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
+    fn pointer_shape(&self) -> Option<String> {
+        // GhosttyMouseShape values from ghostty/vt/mouse.h. Read the accepted
+        // terminal state so a malformed or unsupported OSC can't pass a test.
+        const SHAPES: &[&str] = &[
+            "default", "context-menu", "help", "pointer", "progress", "wait", "cell",
+            "crosshair", "text", "vertical-text", "alias", "copy", "move", "no-drop",
+            "not-allowed", "grab", "grabbing", "all-scroll", "col-resize", "row-resize",
+            "n-resize", "e-resize", "s-resize", "w-resize", "ne-resize", "nw-resize",
+            "se-resize", "sw-resize", "ew-resize", "ns-resize", "nesw-resize",
+            "nwse-resize", "zoom-in", "zoom-out",
+        ];
+        let mut shape: ffi::GhosttyMouseShape = 0;
+        let result = unsafe {
+            ffi::ghostty_terminal_get(
+                self.terminal,
+                ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_MOUSE_SHAPE,
+                (&mut shape as *mut ffi::GhosttyMouseShape).cast::<c_void>(),
+            )
+        };
+        if result != ffi::GhosttyResult_GHOSTTY_SUCCESS {
+            return None;
+        }
+        SHAPES.get(shape as usize).map(|s| s.to_string())
+    }
+
     pub fn modes(&self) -> ModesSnapshot {
         let mut kitty_flags: u8 = 0;
         unsafe {
@@ -1054,7 +1080,8 @@ impl VtTerminal {
                 || self.mode(MODE_MOUSE_ANY),
             mouse_sgr: self.mode(MODE_MOUSE_SGR),
             mouse_pixels: self.mode(MODE_MOUSE_SGR_PIXELS),
-            pointer_shape: self.pointer_shape.clone(),
+            pointer_shape: self.pointer_shape(),
+            pointer_writes: self.pointer_writes,
             bracketed_paste: self.mode(MODE_BRACKETED_PASTE),
             focus_events: self.mode(MODE_FOCUS_EVENT),
             kitty_keyboard: kitty_flags,

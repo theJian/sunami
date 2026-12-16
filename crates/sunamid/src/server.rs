@@ -676,6 +676,11 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
             }
             ServerMsg::SignalShutdown => break,
         }
+        for (wid, cursor) in app.sync_pointers().await {
+            if let Some(ch) = window_to_conn.get(&wid).and_then(|c| clients.get(c)) {
+                let _ = ch.tx.send(DaemonEvent::SetPointerShape { cursor });
+            }
+        }
         for part in app.take_released_ssh_partitions() {
             ssh_mgr.close_partition(&part).await;
             // A surviving window must reconnect before creating another runtime.
@@ -850,11 +855,6 @@ fn dispatch_effects<E: EngineAdapter + 'static>(
             } => {
                 if let Some(ch) = window_to_conn.get(&window_id).and_then(|c| clients.get(c)) {
                     let _ = ch.tx.send(DaemonEvent::ClipboardCopy { text, osc52 });
-                }
-            }
-            AppEffect::SetPointerShape { window_id, cursor } => {
-                if let Some(ch) = window_to_conn.get(&window_id).and_then(|c| clients.get(c)) {
-                    let _ = ch.tx.send(DaemonEvent::SetPointerShape { cursor });
                 }
             }
             AppEffect::SetMouseCapture { window_id, enabled } => {

@@ -7,8 +7,8 @@ use sunami_core::{
     storage::SqliteStore,
 };
 use sunami_proto::{
-    BufferId, Modifiers, MouseButton, MouseEvent, MouseEventKind, PixelRect, StorageContext,
-    ViewportSpec, WindowId,
+    BufferId, EngineEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind, PixelRect,
+    RuntimeGen, StorageContext, ViewportSpec, WindowId,
 };
 
 type App = BrowserApp<MockEngineAdapter>;
@@ -209,6 +209,47 @@ async fn disabled_window_ignores_late_mouse_input_and_does_not_take_ownership() 
     }
     assert!(app.engine.calls().is_empty());
     assert_owner(&app, second);
+}
+
+#[tokio::test]
+async fn hover_reuses_the_live_cursor_and_ignores_stale_or_repeated_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(&dir);
+    let win = attach(&mut app, 80).await;
+    let buffer_id = BufferId(1);
+    let generation = app.buffers[&buffer_id].active_runtime.unwrap();
+    let cursor = |runtime_gen, shape: &str| EngineEvent::CursorChanged {
+        buffer_id,
+        runtime_gen,
+        cursor: shape.into(),
+    };
+    // Chromium can report a cursor before the first terminal move.
+    app.handle_engine_event(cursor(generation, "hand"))
+        .await
+        .unwrap();
+    assert!(app.sync_pointers().await.is_empty());
+    app.handle_mouse_input(win, mouse(MouseEventKind::Move, 40, 20))
+        .await
+        .unwrap();
+    assert_eq!(app.sync_pointers().await, [(win, "hand".to_owned())]);
+
+    app.engine.clear_calls();
+    app.handle_engine_event(cursor(generation, "hand"))
+        .await
+        .unwrap();
+    app.handle_engine_event(cursor(RuntimeGen(generation.0 + 1), "text"))
+        .await
+        .unwrap();
+    app.snapshot_for_window(win).unwrap();
+    assert!(app.sync_pointers().await.is_empty());
+    assert!(app.engine.calls().is_empty());
+
+    app.focus_window(win, false).await.unwrap();
+    assert_eq!(app.sync_pointers().await, [(win, "default".to_owned())]);
+    app.handle_engine_event(cursor(generation, "text"))
+        .await
+        .unwrap();
+    assert!(app.sync_pointers().await.is_empty());
 }
 
 #[tokio::test]

@@ -134,7 +134,7 @@ pub fn restore_terminal_now() {
     {
         let mut seq = Vec::with_capacity(160);
         seq.extend_from_slice(
-            b"\x1b[?1000;1002;1003;1006;1016l\x1b[?2004l\x1b[?1004l\x1b[?2048l",
+            b"\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?2004l\x1b[?1004l\x1b[?2048l",
         );
         if state.kitty_keyboard {
             seq.extend_from_slice(b"\x1b[<u");
@@ -309,11 +309,13 @@ impl TerminalGuard {
     }
 
     pub fn set_mouse_capture(&self, enabled: bool) -> Result<()> {
+        // DEC 1003 includes clicks and drags. 1000 and 1002 select competing
+        // tracking modes that don't report motion without a button held.
         let seq: &[u8] = match (enabled, self.caps.mouse_pixels) {
-            (true, true) => b"\x1b[?1000;1002;1003;1006;1016h",
-            (true, false) => b"\x1b[?1000;1002;1003;1006h",
-            (false, true) => b"\x1b[?1000;1002;1003;1006;1016l",
-            (false, false) => b"\x1b[?1000;1002;1003;1006l",
+            (true, true) => b"\x1b[?1003h\x1b[?1006h\x1b[?1016h",
+            (true, false) => b"\x1b[?1003h\x1b[?1006h",
+            (false, true) => b"\x1b[?1016l\x1b[?1006l\x1b[?1003l",
+            (false, false) => b"\x1b[?1006l\x1b[?1003l",
         };
         write_all_fd(self.write_fd, seq)?;
         if !self.caps.wrapper.relayed()
@@ -331,19 +333,7 @@ impl TerminalGuard {
         if !ORIG_TERMIOS.lock().unwrap().as_ref().is_some_and(|state| state.pointer_active) {
             return Ok(());
         }
-        // Chromium calls the link cursor "hand" and the ordinary arrow "pointer".
-        let shape = match cursor {
-            "hand" => "pointer",
-            "col-resize" => "ew-resize",
-            "row-resize" => "ns-resize",
-            "nodrop" => "no-drop",
-            "text" | "vertical-text" | "crosshair" | "move" | "grab" | "grabbing"
-            | "not-allowed" | "help" | "wait" | "progress" | "copy" | "alias" | "cell"
-            | "zoom-in" | "zoom-out" | "context-menu" | "ew-resize" | "ns-resize"
-            | "e-resize" | "w-resize" | "n-resize" | "s-resize" | "ne-resize" | "nw-resize"
-            | "se-resize" | "sw-resize" | "nesw-resize" | "nwse-resize" => cursor,
-            _ => "default",
-        };
+        let shape = self.caps.identity.pointer_shape(cursor);
         write_all_fd(self.write_fd, format!("\x1b]22;{shape}\x1b\\").as_bytes())
     }
 
@@ -359,6 +349,30 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal_now();
+    }
+}
+
+impl TerminalIdentity {
+    pub(crate) fn pointer_shape(self, cursor: &str) -> &str {
+        let ghostty = cfg!(target_os = "macos") && matches!(self, Self::Ghostty { .. });
+        match cursor {
+            // Chromium calls the link cursor "hand" and the ordinary arrow "pointer".
+            "hand" => "pointer",
+            "col-resize" => "ew-resize",
+            "row-resize" => "ns-resize",
+            "nodrop" | "no-drop" => "no-drop",
+            // Ghostty on macOS falls back to an arrow for diagonal resize cursors.
+            "nw-resize" | "ne-resize" if ghostty => "n-resize",
+            "sw-resize" | "se-resize" if ghostty => "s-resize",
+            "nesw-resize" | "nwse-resize" if ghostty => "ns-resize",
+            "text" | "vertical-text" | "crosshair" | "move" | "grab" | "grabbing"
+            | "not-allowed" | "help" | "wait" | "progress" | "copy" | "alias" | "cell"
+            | "zoom-in" | "zoom-out" | "context-menu" | "ew-resize" | "ns-resize"
+            | "e-resize" | "w-resize" | "n-resize" | "s-resize" | "ne-resize" | "nw-resize"
+            | "se-resize" | "sw-resize" | "nesw-resize" | "nwse-resize" | "all-scroll" => cursor,
+            _ if cursor.ends_with("-panning") => "all-scroll",
+            _ => "default",
+        }
     }
 }
 

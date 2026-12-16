@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use sunami_proto::{
-    BufferId, EngineInputEvent, MouseButton, MouseEvent, MouseEventKind, PaneId, RuntimeGen,
-    ViewportSpec, WindowId,
+    BufferId, EngineInputEvent, MouseButton, MouseEvent, MouseEventKind, PaneId, PixelRect,
+    RuntimeGen, ViewportSpec, WindowId,
 };
 
-use super::{AppEffect, BrowserApp, EngineAdapter, PaneTarget, PromptOutcome};
+use super::{AppEffect, BrowserApp, EngineAdapter, PaneTarget, PromptOutcome, WindowState};
+use crate::buffer::WebBuffer;
 use crate::pane::map_mouse_to_viewport;
 use crate::prompt::{PromptActionKind, PromptCandidate, PromptKind, PromptSession};
 
@@ -73,12 +76,73 @@ pub(super) struct Pointer {
     page: Option<Page>,
     pressed: Vec<MouseButton>,
     internal_row: Option<(PaneId, usize)>,
+    pub(super) position: Option<(u32, u32)>,
+    pub(super) dirty: bool,
+    displayed: Option<String>,
 }
 
 impl Pointer {
     pub(super) fn over_page(&self, buffer: BufferId, generation: RuntimeGen) -> bool {
         self.page
             .is_some_and(|page| page.buffer == buffer && page.generation == generation)
+    }
+
+    fn change_shape(&mut self, shape: &str) -> Option<String> {
+        if self.displayed.as_deref().unwrap_or("default") == shape {
+            return None;
+        }
+        self.displayed = Some(shape.to_owned());
+        self.displayed.clone()
+    }
+}
+
+impl WindowState {
+    fn hovered_page(
+        &self,
+        buffers: &BTreeMap<BufferId, WebBuffer>,
+    ) -> Option<(Page, PixelRect, MouseEvent)> {
+        let (x_px, y_px) = self.pointer.position?;
+        if self.prompt.is_some() {
+            return None;
+        }
+        let pane = self.pane_tree.pane_at_pixel(x_px, y_px)?;
+        let PaneTarget::WebBuffer(buffer) = pane.target else {
+            return None;
+        };
+        let page = Page {
+            pane: pane.id,
+            buffer,
+            generation: buffers.get(&buffer)?.active_runtime?,
+        };
+        let hover = MouseEvent {
+            kind: MouseEventKind::Move,
+            button: MouseButton::None,
+            x_px,
+            y_px,
+            modifiers: Default::default(),
+            delta_x: 0,
+            delta_y: 0,
+        };
+        Some((page, pane.pixel_rect, hover))
+    }
+
+    fn ui_cursor(&self) -> &'static str {
+        let (Some(prompt), Some((_, y))) = (&self.prompt, self.pointer.position) else {
+            return "default";
+        };
+        let row = y / u32::from(self.cell_h.max(1));
+        let status = u32::from(self.rows.saturating_sub(1));
+        let top = status.saturating_sub(u32::from(prompt.desired_rows()));
+        if row == top {
+            "text"
+        } else if row > top
+            && row < status
+            && (prompt.alt_actions_active || !prompt.filtered.is_empty())
+        {
+            "hand"
+        } else {
+            "default"
+        }
     }
 }
 
@@ -118,14 +182,69 @@ impl<E: EngineAdapter> BrowserApp<E> {
 
     pub(super) async fn leave_page(&mut self, window_id: WindowId) {
         if let Some(win) = self.windows.get_mut(&window_id) {
-            let pointer = std::mem::take(&mut win.pointer);
-            if let Some(page) = pointer.page {
+            let pointer = &mut win.pointer;
+            pointer.dirty = true;
+            pointer.pressed.clear();
+            pointer.internal_row = None;
+            if let Some(page) = pointer.page.take() {
                 let _ = self
                     .engine
                     .send_input(page.buffer, page.generation, EngineInputEvent::MouseLeave)
                     .await;
             }
         }
+    }
+
+    /// Chromium only reports its own cursor changes. Recheck the target after
+    /// terminal layout changes too, even when the physical pointer stays still.
+    pub async fn sync_pointers(&mut self) -> Vec<(WindowId, String)> {
+        let mut changes = Vec::new();
+        for (&id, win) in &mut self.windows {
+            if !std::mem::take(&mut win.pointer.dirty) || !win.mouse_enabled {
+                continue;
+            }
+            if win.pointer.pressed.is_empty() {
+                let target = win.hovered_page(&self.buffers);
+                if target.map(|(page, ..)| page) != win.pointer.page {
+                    if let Some(old) = win.pointer.page.take() {
+                        let _ = self
+                            .engine
+                            .send_input(old.buffer, old.generation, EngineInputEvent::MouseLeave)
+                            .await;
+                    }
+                    if let Some((page, rect, hover)) = target {
+                        let view = self.applied_viewports.get(&page.buffer);
+                        let mouse = map_mouse_to_viewport(
+                            hover,
+                            rect,
+                            viewport_for_page(view, rect, win.dpr),
+                        );
+                        let input = EngineInputEvent::Mouse { mouse };
+                        if self
+                            .engine
+                            .send_input(page.buffer, page.generation, input)
+                            .await
+                            .is_ok()
+                        {
+                            win.pointer.page = Some(page);
+                        }
+                    }
+                }
+            }
+
+            let shape = match win.pointer.page {
+                Some(page) => self
+                    .buffers
+                    .get(&page.buffer)
+                    .filter(|buf| buf.accept_event(page.generation))
+                    .map_or("default", |buf| buf.cursor.as_str()),
+                None => win.ui_cursor(),
+            };
+            if let Some(cursor) = win.pointer.change_shape(shape) {
+                changes.push((id, cursor));
+            }
+        }
+        changes
     }
 
     pub async fn handle_mouse_input(
@@ -158,15 +277,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
         };
         let hit = win.pane_tree.pane_at_pixel(mouse.x_px, mouse.y_px);
         let capture = win.pointer.page.filter(|_| !win.pointer.pressed.is_empty());
-        if let Some(page) = win.pointer.page
-            && (capture.is_none() || mouse.kind == Up)
-            && hit
-                .is_none_or(|p| p.id != page.pane || p.target != PaneTarget::WebBuffer(page.buffer))
-        {
-            effects.push(AppEffect::SetPointerShape {
-                window_id,
-                cursor: "default".into(),
-            });
+        if !matches!(mouse.kind, Drag | Up) || capture.is_some() {
+            win.pointer.position = Some((mouse.x_px, mouse.y_px));
+            win.pointer.dirty |= win.prompt.is_some() || mouse.kind == Up;
         }
         if let Some(page) = capture
             && (mouse.kind == Move
@@ -268,25 +381,19 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     return Ok(effects);
                 };
                 let pointer = &mut self.windows.get_mut(&window_id).unwrap().pointer;
-                pointer.page = Some(Page {
+                let page = Page {
                     pane: pane_id,
                     buffer: bid,
                     generation,
-                });
+                };
+                pointer.dirty |= pointer.page != Some(page);
+                pointer.page = Some(page);
                 if mouse.kind == Down && !pointer.pressed.contains(&mouse.button) {
                     pointer.pressed.push(mouse.button);
                 } else if mouse.kind == Up {
                     pointer.pressed.retain(|b| *b != mouse.button);
                 }
-                let viewport = self
-                    .applied_viewports
-                    .get(&bid)
-                    .and_then(|state| state.owner.map(|(_, _, spec)| spec))
-                    .unwrap_or(ViewportSpec {
-                        width_px: pane_px.width,
-                        height_px: pane_px.height,
-                        dpr,
-                    });
+                let viewport = viewport_for_page(self.applied_viewports.get(&bid), pane_px, dpr);
                 let mouse = map_mouse_to_viewport(mouse, pane_px, viewport);
                 self.engine
                     .send_input(bid, generation, EngineInputEvent::Mouse { mouse })
@@ -318,4 +425,18 @@ impl<E: EngineAdapter> BrowserApp<E> {
         }
         Ok(effects)
     }
+}
+
+fn viewport_for_page(
+    state: Option<&super::ViewportState>,
+    rect: PixelRect,
+    dpr: f64,
+) -> ViewportSpec {
+    state
+        .and_then(|s| s.owner.map(|(_, _, spec)| spec))
+        .unwrap_or(ViewportSpec {
+            width_px: rect.width,
+            height_px: rect.height,
+            dpr,
+        })
 }

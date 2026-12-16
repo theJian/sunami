@@ -103,10 +103,6 @@ pub enum AppEffect {
         window_id: WindowId,
         enabled: bool,
     },
-    SetPointerShape {
-        window_id: WindowId,
-        cursor: String,
-    },
     ReconnectSsh {
         window_id: WindowId,
     },
@@ -410,6 +406,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
         }
         if let Some(win) = self.windows.get_mut(&window_id) {
             win.focused = focused;
+            if !focused {
+                win.pointer.position = None;
+            }
             if focused && let PaneTarget::WebBuffer(id) = win.pane_tree.focused_leaf().target {
                 self.viewport_owners.set_owner(id, window_id, win.pane_tree.focused_pane);
                 self.reconcile_visibility_and_painting().await?;
@@ -1824,6 +1823,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             "toggle-mouse-mode" => {
                 self.leave_page(window_id).await;
                 if let Some(win) = self.windows.get_mut(&window_id) {
+                    win.pointer = mouse::Pointer::default();
                     win.mouse_enabled = !win.mouse_enabled;
                     let enabled = win.mouse_enabled;
                     win.echo_message = Some(format!(
@@ -2611,9 +2611,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 self.mark_windows_showing_buffer(buffer_id, &mut effects);
             }
             EngineEvent::CursorChanged { buffer_id, runtime_gen, cursor } => {
-                for (&window_id, win) in &self.windows {
-                    if win.mouse_enabled && win.prompt.is_none() && win.pointer.over_page(buffer_id, runtime_gen) {
-                        effects.push(AppEffect::SetPointerShape { window_id, cursor: cursor.clone() });
+                if let Some(buf) = self.buffers.get_mut(&buffer_id)
+                    && buf.accept_event(runtime_gen) && buf.cursor != cursor
+                {
+                    buf.cursor = cursor;
+                    for win in self.windows.values_mut() {
+                        if win.pointer.over_page(buffer_id, runtime_gen) {
+                            win.pointer.dirty = true;
+                        }
                     }
                 }
             }
@@ -2997,6 +3002,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
     pub fn snapshot_for_window(&mut self, window_id: WindowId) -> Option<WindowRenderSnapshot> {
         let all_bufs: Vec<&WebBuffer> = self.buffers.values().collect();
         let win = self.windows.get_mut(&window_id)?;
+        win.pointer.dirty |= win.pointer.position.is_some();
         let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
         let borders = win.pane_tree.compute_layout(
             win.cols,
