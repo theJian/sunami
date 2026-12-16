@@ -291,4 +291,40 @@ describe("config extensibility E2E", () => {
     },
     35_000,
   );
+
+  test(
+    "general.user_agent customizes HTTP and navigator User-Agent and reverts to default after reload-config",
+    async () => {
+      await withSunamiSession(
+        "config-custom-user-agent",
+        async (session) => {
+          const term = await session.open(fixtures.url("/ua-check"), {
+            profile: "ghostty",
+            cols: 120,
+            rows: 25,
+          });
+          await term.waitForText("ua:same=true:SunamiCustomUA/1.0", 15_000);
+
+          session.writeConfig("[general]\n");
+          await runCommand(term, "reload-config");
+          await term.waitForText("Reloaded config.toml");
+
+          await term.press("O");
+          await term.waitForText("Open URL (New Buffer)");
+          await term.type(fixtures.url("/ua-check"));
+          await term.press("Enter");
+          await term.waitForText("ua:default=true", 15_000);
+
+          await term.type("ZQ");
+          expect((await term.waitForExit()).exitCode).toBe(0);
+          expect(await session.waitForDaemonExit()).toBe(0);
+          await expectCleanTerminalRestore(term);
+        },
+        {
+          configToml: '[general]\nuser_agent = "SunamiCustomUA/1.0"\n',
+        },
+      );
+    },
+    35_000,
+  );
 });

@@ -1095,6 +1095,18 @@ export function startFixtureServer(): FixtureServer {
           return html(DIALOGS_EDGE_HTML);
         case "/security-check":
           return html(SECURITY_CHECK_HTML);
+        case "/ua-check": {
+          const headerUa = req.headers.get("user-agent") ?? "";
+          return html(
+            `<!doctype html><html><head><meta charset="utf-8" /><title>UAPending</title></head><body><script>
+              const hdr = ${JSON.stringify(headerUa)};
+              const js = navigator.userAgent || "";
+              const same = hdr === js;
+              const isDefault = same && js.includes("Chrome/") && /Electron\\//i.test(js);
+              document.title = isDefault ? "ua:default=true" : "ua:same=" + same + ":" + js;
+            </script></body></html>`,
+          );
+        }
         case "/popup-bg-test":
           return html(POPUP_BG_TEST_HTML);
         case "/private-parent":
