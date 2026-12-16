@@ -91,6 +91,31 @@ fn status_percent(seq: &str) -> u8 {
 }
 
 #[test]
+fn status_bar_uses_terminal_palette_and_resets_after_mode_badge() {
+    let mut snap = snapshot(&[BufferId(1)]);
+    let mut renderer = TuiRenderer::default();
+    for (mode, color) in [
+        (InputMode::Normal, 32),
+        (InputMode::Insert, 33),
+        (InputMode::Passthrough, 35),
+        (InputMode::Prompt, 36),
+        (InputMode::Hint, 93),
+    ] {
+        snap.status_bar.input_mode = mode;
+        let out = renderer.render(&snap);
+        let badge = format!("\x1b[0;{color};7m {} \x1b[0m", mode.label());
+        let (_, rest) = out
+            .split_once(&badge)
+            .unwrap_or_else(|| panic!("missing {mode:?} badge"));
+        let body = rest.split('\x1b').next().unwrap();
+        assert!(
+            body.starts_with(" [work] ") && body.ends_with(" [1/1]"),
+            "{body:?}"
+        );
+    }
+}
+
+#[test]
 fn native_progress_advances_between_milestones_and_lingers_only_after_success() {
     let mut snap = snapshot(&[BufferId(1)]);
     let mut renderer = progress_renderer(TerminalIdentity::Ghostty { version: (1, 2, 0) });

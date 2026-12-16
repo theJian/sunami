@@ -895,12 +895,13 @@ fn render_status_bar(snap: &WindowRenderSnapshot, progress: Option<u8>, out: &mu
     let st = &snap.status_bar;
     let row = snap.rows.max(1);
     let width = usize::from(snap.cols);
+    // Reverse video puts the terminal's default background on the ANSI accent.
     let mode_color = match st.input_mode {
-        InputMode::Normal => "\x1b[38;5;232;48;5;114m",
-        InputMode::Insert => "\x1b[38;5;232;48;5;221m",
-        InputMode::Passthrough => "\x1b[38;5;255;48;5;161m",
-        InputMode::Prompt => "\x1b[38;5;232;48;5;117m",
-        InputMode::Hint => "\x1b[38;5;232;48;5;214m",
+        InputMode::Normal => 32,      // green
+        InputMode::Insert => 33,      // yellow
+        InputMode::Passthrough => 35, // magenta
+        InputMode::Prompt => 36,      // cyan
+        InputMode::Hint => 93,        // bright yellow
     };
 
     let spin = if st.loading {
@@ -947,7 +948,7 @@ fn render_status_bar(snap: &WindowRenderSnapshot, progress: Option<u8>, out: &mu
 
     let _ = write!(
         out,
-        "\x1b[{row};1H{mode_color}{mode_pill}\x1b[38;5;252;48;5;236m{ctx_pill}{center_clipped}{}\x1b[38;5;250;48;5;238m{right}\x1b[0m",
+        "\x1b[{row};1H\x1b[0;{mode_color};7m{mode_pill}\x1b[0m{ctx_pill}{center_clipped}{}{right}",
         " ".repeat(pad)
     );
 }
