@@ -314,6 +314,61 @@ ipcRenderer.on("sunami:focus-hint-if-editable", (_ev, msg: { hintId: number }) =
   }
 });
 
+function readShadowSelection(root: Document | ShadowRoot): string {
+  const all = root.querySelectorAll<HTMLElement>("*");
+  for (const el of all) {
+    const sr = el.shadowRoot;
+    if (!sr || el.id === "sunami-hint-host") continue;
+    const sel = (sr as ShadowRoot & { getSelection?: () => Selection | null })
+      .getSelection?.()
+      ?.toString();
+    if (sel) return sel;
+    const nested = readShadowSelection(sr);
+    if (nested) return nested;
+  }
+  return "";
+}
+
+function readSelectionText(win: Window): string {
+  const active = deepActiveElement(win.document);
+  if (active && typeof (active as HTMLElement).tagName === "string") {
+    const tag = (active as HTMLElement).tagName.toLowerCase();
+    const isPassword =
+      tag === "input" && ((active as HTMLInputElement).type || "text").toLowerCase() === "password";
+    if (tag === "textarea" || (tag === "input" && !isPassword)) {
+      const field = active as HTMLInputElement | HTMLTextAreaElement;
+      if (
+        typeof field.selectionStart === "number" &&
+        typeof field.selectionEnd === "number" &&
+        field.selectionStart !== field.selectionEnd
+      ) {
+        return String(field.value || "").slice(field.selectionStart, field.selectionEnd);
+      }
+    } else if (tag === "iframe") {
+      try {
+        const frameWin = (active as HTMLIFrameElement).contentWindow;
+        if (frameWin) {
+          const nested = readSelectionText(frameWin);
+          if (nested) return nested;
+        }
+      } catch {
+        // Cross-origin iframe; handled by the main process via WebFrameMain.
+      }
+    }
+  }
+  const docSel = win.getSelection()?.toString() ?? "";
+  if (docSel) return docSel;
+  return readShadowSelection(win.document);
+}
+
+ipcRenderer.on("sunami:query-selection", (_ev, msg: { reqId: number }) => {
+  ipcRenderer.send("sunami:reply", {
+    reqId: msg.reqId,
+    ok: true,
+    payload: { text: readSelectionText(window) },
+  });
+});
+
 ipcRenderer.on("sunami:query-headings", (_ev, msg: { reqId: number }) => {
   const headings = Array.from(document.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6")).map(
     (el) => {

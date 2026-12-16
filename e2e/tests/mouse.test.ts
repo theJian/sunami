@@ -20,6 +20,10 @@ describe("terminal mouse input", () => {
       await term.waitForPixel(80, 45, [204, 51, 51], 20);
       expect((await term.screen()).modes.pointerShape).toBe("default");
 
+      await term.type("yy");
+      await term.waitForText("No text selected");
+      expect(await term.osc52()).toEqual([]);
+
       const start = { xPx: 2, yPx: 110 };
       const end = { xPx: 145, yPx: 110 };
       await term.mouse("down", start);
@@ -27,6 +31,10 @@ describe("terminal mouse input", () => {
       await term.waitForText("Dragging");
       await term.mouse("up", end);
       await term.waitForText("Up1:0:drag:alpha beta");
+
+      await term.type("yy");
+      await term.waitForText("Copied: alpha beta");
+      expect((await term.osc52()).at(-1)?.trim()).toBe("alpha beta");
 
       const word = { xPx: 104, yPx: 110 };
       await term.mouseClick(word);

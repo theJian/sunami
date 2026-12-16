@@ -52,6 +52,7 @@ impl CommandRegistry {
             CommandSpec { name: "follow-hint", doc: "Start Nyxt hybrid link hinting in current buffer.", scope: CommandScope::WebBuffer, args_hint: "" },
             CommandSpec { name: "follow-hint-new-buffer", doc: "Start hybrid link hinting opening targets in new background buffers.", scope: CommandScope::WebBuffer, args_hint: "" },
             CommandSpec { name: "copy-hint-url", doc: "Copy URL of selected link hint.", scope: CommandScope::WebBuffer, args_hint: "" },
+            CommandSpec { name: "copy-selection", doc: "Copy selected text in current buffer to clipboard.", scope: CommandScope::WebBuffer, args_hint: "" },
             CommandSpec { name: "copy-url", doc: "Copy current buffer URL to clipboard.", scope: CommandScope::WebBuffer, args_hint: "" },
             CommandSpec { name: "copy-title", doc: "Copy current buffer title to clipboard.", scope: CommandScope::WebBuffer, args_hint: "" },
             CommandSpec { name: "paste-url", doc: "Open clipboard URL in current buffer.", scope: CommandScope::Global, args_hint: "" },

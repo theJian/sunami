@@ -58,8 +58,8 @@ describe("sunami commands, modes, internal buffers, and CLI E2E", () => {
         await term.waitForText("PagePrefix");
         await term.waitForPixel(400, 240, [170, 136, 34], 20);
 
-        // y y copies URL and displays echo until the next keypress.
-        await term.type("yy");
+        // y u copies URL and displays echo until the next keypress.
+        await term.type("yu");
         await term.waitForText("Copied:");
         await term.press("h");
         await term.waitForTextGone("Copied:");

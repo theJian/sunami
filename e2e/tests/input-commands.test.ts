@@ -70,8 +70,8 @@ describe("command coverage and input edge cases E2E", () => {
           await term.waitForTextGone("Buffer History");
           await term.waitForText("PageBeta");
 
-          // yy copies /page-b, navigate to /page-a, then p pastes into the current buffer.
-          await term.type("yy");
+          // yu copies /page-b, navigate to /page-a, then p pastes into the current buffer.
+          await term.type("yu");
           await term.waitForText("Copied:");
           await term.press("o");
           await term.waitForText("Open URL");

@@ -47,8 +47,7 @@ pub enum EngineRequest {
         allowed_permissions: Vec<(String, String, String)>,
         url: String,
         viewport: ViewportSpec,
-        #[serde(default)]
-        user_agent: Option<String>,
+        clean_user_agent: bool,
         gpu_osr: bool,
         max_fps: u32,
         blocker_enabled: bool,
@@ -129,6 +128,11 @@ pub enum EngineRequest {
         new_tab: bool,
     },
     QueryHeadings {
+        req_id: u64,
+        buffer_id: BufferId,
+        runtime_gen: RuntimeGen,
+    },
+    QuerySelection {
         req_id: u64,
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
@@ -430,6 +434,12 @@ pub struct HintsPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeadingsPayload {
     pub headings: Vec<HeadingItem>,
+}
+
+/// Typed helper wrapper for `QuerySelection` response payloads.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectionPayload {
+    pub text: String,
 }
 
 /// Typed helper wrapper for `ListDevToolsTargets` response payloads.

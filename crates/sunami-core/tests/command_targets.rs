@@ -251,3 +251,92 @@ async fn unqualified_cli_delete_keeps_single_window_behavior() {
     assert!(ok, "{msg}");
     assert!(app.buffers.is_empty());
 }
+
+#[tokio::test]
+async fn copy_selection_handles_empty_live_and_unfocused_targets_and_vi_yank_chords() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app(&root);
+    let first = attach(&mut app, "home").await;
+    let home = focused(&app, first);
+    app.buffers.get_mut(&home).unwrap().title = "Home Page".into();
+
+    let (created, _) = app
+        .open_urls(
+            vec!["https://background.test/".into()],
+            StorageContext::Profile {
+                name: "work".into(),
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    let background = created[0];
+    let second = attach(&mut app, "work").await;
+    let work = focused(&app, second);
+
+    // Empty selection does not emit a clipboard copy effect.
+    let (ok, msg, _, effects) = app
+        .run_named_command(Some(first), None, "copy-selection", &[])
+        .await
+        .unwrap();
+    assert!(ok, "{msg}");
+    assert_eq!(msg, "No text selected");
+    assert!(!effects
+        .iter()
+        .any(|e| matches!(e, AppEffect::ClipboardCopy { .. })));
+
+    // Non-empty selection (even with leading blank lines) copies exact text and echoes preview.
+    let selected = "\n  alpha\nbeta";
+    app.engine.set_selection(home, selected);
+    let (ok, msg, _, effects) = app
+        .run_named_command(Some(first), None, "copy-selection", &[])
+        .await
+        .unwrap();
+    assert!(ok, "{msg}");
+    assert_eq!(msg, "Copied:   alpha");
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        AppEffect::ClipboardCopy { window_id, text, .. }
+            if *window_id == first && text == selected
+    )));
+
+    // Vi chords: yy -> copy-selection, yu -> copy-url, yt -> copy-title.
+    let press_char = |ch| KeyEvent {
+        code: KeyCode::Char(ch),
+        modifiers: Modifiers::none(),
+        kind: KeyEventKind::Press,
+        text: None,
+    };
+    for (second_key, expected_text) in [
+        ('y', selected),
+        ('u', "https://home.test/"),
+        ('t', "Home Page"),
+    ] {
+        let prefix_effects = app
+            .handle_key_input(first, press_char('y'))
+            .await
+            .unwrap();
+        assert!(!prefix_effects
+            .iter()
+            .any(|e| matches!(e, AppEffect::ClipboardCopy { .. })));
+        let chord_effects = app
+            .handle_key_input(first, press_char(second_key))
+            .await
+            .unwrap();
+        assert!(chord_effects.iter().any(|e| matches!(
+            e,
+            AppEffect::ClipboardCopy { window_id, text, .. }
+                if *window_id == first && text == expected_text
+        )));
+    }
+
+    // Unfocused or non-live targets fail cleanly without clipboard side effects.
+    for (caller, target_buf) in [(Some(first), Some(work)), (None, Some(background))] {
+        let (ok, _, _, effects) = app
+            .run_named_command(caller, target_buf, "copy-selection", &[])
+            .await
+            .unwrap();
+        assert!(!ok);
+        assert!(effects.is_empty());
+    }
+}

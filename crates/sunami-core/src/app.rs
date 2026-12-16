@@ -555,7 +555,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     viewport: vp,
                     permission_profile,
                     allowed_permissions,
-                    user_agent: self.config.general.configured_user_agent().map(str::to_owned),
+                    clean_user_agent: self.config.general.clean_user_agent,
                     gpu_osr: self.config.general.gpu_osr,
                     max_fps: self.config.general.max_fps,
                     blocker_enabled,
@@ -1348,12 +1348,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
             "reload-current-buffer" | "reload-no-cache" => buffer.active_runtime.is_none(),
             "history-forwards-all-query" | "history-all-query" | "follow-hint"
             | "follow-hint-new-buffer" | "copy-hint-url" | "jump-to-heading"
-            | "copy-url" | "copy-title" | "set-bookmark" | "toggle-devtools" => true,
+            | "copy-selection" | "copy-url" | "copy-title" | "set-bookmark"
+            | "toggle-devtools" => true,
             _ => false,
         };
         if buffer.active_runtime.is_none() && (command.starts_with("scroll-") || matches!(
             command, "find-in-page" | "find-prev" | "next-match" | "prev-match" | "jump-to-heading"
-            | "follow-hint" | "follow-hint-new-buffer" | "copy-hint-url"
+            | "follow-hint" | "follow-hint-new-buffer" | "copy-hint-url" | "copy-selection"
         )) {
             return Err(format!("buffer {bid} is not live"));
         }
@@ -1540,6 +1541,18 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         command == "copy-hint-url",
                         &mut effects,
                     );
+                }
+            }
+            "copy-selection" => {
+                if let Some(bid) = target_buf_id
+                    && let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime)
+                {
+                    let text = self.engine.query_selection(bid, rg).await?;
+                    if text.is_empty() {
+                        self.set_echo(window_id, "No text selected");
+                    } else {
+                        self.copy_text_effect(window_id, text, &mut effects);
+                    }
                 }
             }
             "copy-url" => {
@@ -3715,7 +3728,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
         text: String,
         effects: &mut Vec<AppEffect>,
     ) {
-        self.set_echo(window_id, format!("Copied: {}", text.lines().next().unwrap_or("")));
+        let preview = text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or_else(|| text.lines().next().unwrap_or(""));
+        self.set_echo(window_id, format!("Copied: {preview}"));
         self.copy_to_clipboard(window_id, text, effects);
     }
 

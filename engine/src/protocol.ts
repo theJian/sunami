@@ -124,6 +124,7 @@ export type EngineRequest =
   | { type: "clear_hints"; buffer_id: number; runtime_gen: number }
   | { type: "click_hint"; buffer_id: number; runtime_gen: number; hint_id: number; new_tab: boolean }
   | { type: "query_headings"; req_id: number; buffer_id: number; runtime_gen: number }
+  | { type: "query_selection"; req_id: number; buffer_id: number; runtime_gen: number }
   | { type: "scroll_to_y"; buffer_id: number; runtime_gen: number; y_px: number }
   | { type: "scroll_by"; buffer_id: number; runtime_gen: number; dx: number; dy: number }
   | { type: "extract_reader"; req_id: number; buffer_id: number; runtime_gen: number }

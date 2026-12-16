@@ -55,7 +55,7 @@ pub struct CreateRuntimeParams {
     pub allowed_permissions: Vec<(String, String, String)>,
     pub url: String,
     pub viewport: ViewportSpec,
-    pub clean_user_agent: bool,
+    pub user_agent: Option<String>,
     pub gpu_osr: bool,
     pub max_fps: u32,
     pub blocker_enabled: bool,
@@ -140,6 +140,11 @@ pub trait EngineAdapter: Send + Sync {
         id: BufferId,
         runtime_gen: RuntimeGen,
     ) -> Result<Vec<HeadingItem>>;
+    async fn query_selection(
+        &self,
+        id: BufferId,
+        runtime_gen: RuntimeGen,
+    ) -> Result<String>;
     async fn scroll_to_y(&self, id: BufferId, runtime_gen: RuntimeGen, y_px: f64) -> Result<()>;
     async fn scroll_by(
         &self,
@@ -298,6 +303,7 @@ pub struct MockEngineState {
     pub calls: Vec<MockCall>,
     pub hints: HashMap<BufferId, Vec<HintItem>>,
     pub headings: HashMap<BufferId, Vec<HeadingItem>>,
+    pub selections: HashMap<BufferId, String>,
     pub sleep_readiness: HashMap<BufferId, SleepReadiness>,
     pub devtools_targets: Vec<DevToolsTarget>,
     pub css_counter: u64,
@@ -324,6 +330,14 @@ impl MockEngineAdapter {
 
     pub fn set_hints(&self, id: BufferId, hints: Vec<HintItem>) {
         self.state.lock().unwrap().hints.insert(id, hints);
+    }
+
+    pub fn set_selection(&self, id: BufferId, text: impl Into<String>) {
+        self.state
+            .lock()
+            .unwrap()
+            .selections
+            .insert(id, text.into());
     }
 
     pub fn set_sleep_readiness(&self, id: BufferId, readiness: SleepReadiness) {
@@ -521,6 +535,21 @@ impl EngineAdapter for MockEngineAdapter {
             .lock()
             .unwrap()
             .headings
+            .get(&id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn query_selection(
+        &self,
+        id: BufferId,
+        _runtime_gen: RuntimeGen,
+    ) -> Result<String> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .selections
             .get(&id)
             .cloned()
             .unwrap_or_default())

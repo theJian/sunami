@@ -12,7 +12,7 @@ use sunami_core::engine::{CreateRuntimeParams, DocumentRules, EngineAdapter, Fin
 use sunami_proto::{
     BufferId, DevToolsTarget, DevToolsTargetsPayload, EngineEvent, EngineInputEvent, EngineRequest,
     HeadingItem, HeadingsPayload, HintItem, HintsPayload, ProxyConfig, ReaderContent, RuntimeGen,
-    SleepReadiness, ViewportSpec, read_frame, write_frame,
+    SelectionPayload, SleepReadiness, ViewportSpec, read_frame, write_frame,
 };
 use tokio::io::{BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, Command};
@@ -506,7 +506,7 @@ impl EngineAdapter for ElectronEngineAdapter {
             allowed_permissions: req.allowed_permissions,
             url: req.url,
             viewport: req.viewport,
-            clean_user_agent: req.clean_user_agent,
+            user_agent: req.user_agent,
             gpu_osr: self.gpu_osr_enabled(req.gpu_osr),
             max_fps: req.max_fps,
             blocker_enabled: req.blocker_enabled,
@@ -722,6 +722,22 @@ impl EngineAdapter for ElectronEngineAdapter {
             .await?;
         let parsed: HeadingsPayload = serde_json::from_value(val)?;
         Ok(parsed.headings)
+    }
+
+    async fn query_selection(
+        &self,
+        id: BufferId,
+        runtime_gen: RuntimeGen,
+    ) -> Result<String> {
+        let val = self
+            .send_rpc(|req_id| EngineRequest::QuerySelection {
+                req_id,
+                buffer_id: id,
+                runtime_gen,
+            })
+            .await?;
+        let parsed: SelectionPayload = serde_json::from_value(val)?;
+        Ok(parsed.text)
     }
 
     async fn scroll_to_y(&self, id: BufferId, runtime_gen: RuntimeGen, y_px: f64) -> Result<()> {

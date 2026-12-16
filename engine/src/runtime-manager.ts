@@ -21,6 +21,24 @@ type RuntimeRequest = Extract<EngineRequest, { type: "create_runtime" }>;
 const DOCUMENT_POLICY_TIMEOUT_MS = 5000;
 const MAX_FRAMES_IN_FLIGHT = 2;
 const LOAD_PROGRESS = { started: 8, committed: 45, domReady: 75, finished: 100, stopped: 0 };
+const SUBFRAME_SELECTION_JS = `(() => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+    el = el.shadowRoot.activeElement;
+  }
+  if (el && typeof el.tagName === "string") {
+    const tag = el.tagName.toLowerCase();
+    const isPassword = tag === "input" && ((el.type || "text").toLowerCase() === "password");
+    if ((tag === "textarea" || (tag === "input" && !isPassword))
+        && typeof el.selectionStart === "number"
+        && typeof el.selectionEnd === "number"
+        && el.selectionStart !== el.selectionEnd) {
+      return String(el.value || "").slice(el.selectionStart, el.selectionEnd);
+    }
+  }
+  const sel = window.getSelection();
+  return sel ? sel.toString() : "";
+})()`;
 
 interface RuntimeSlot {
   bufferId: number;
@@ -478,6 +496,48 @@ export class RuntimeManager {
           }
           const payload = await this.invokePreload(slot, "sunami:query-headings", {});
           this.replyOk(req.req_id, payload);
+        } catch (err) {
+          this.replyErr(req.req_id, err);
+        }
+        break;
+      }
+      case "query_selection": {
+        try {
+          const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+          if (!slot) {
+            this.replyOk(req.req_id, { text: "" });
+            return;
+          }
+          const payload = (await this.invokePreload(slot, "sunami:query-selection", {})) as {
+            text?: string;
+          };
+          let text = typeof payload?.text === "string" ? payload.text : "";
+          if (!text) {
+            const mainFrame = slot.win.webContents.mainFrame;
+            const subframes = mainFrame.framesInSubtree.filter(
+              (frame) => frame !== mainFrame && !frame.isDestroyed()
+            );
+            for (const frame of subframes) {
+              let timer: ReturnType<typeof setTimeout> | undefined;
+              try {
+                const subText = await Promise.race([
+                  frame.executeJavaScript(SUBFRAME_SELECTION_JS, false) as Promise<unknown>,
+                  new Promise<null>((resolve) => {
+                    timer = setTimeout(() => resolve(null), 500);
+                  }),
+                ]);
+                if (typeof subText === "string" && subText.length > 0) {
+                  text = subText;
+                  break;
+                }
+              } catch {
+                // Ignore destroyed or unresponsive subframes.
+              } finally {
+                if (timer) clearTimeout(timer);
+              }
+            }
+          }
+          this.replyOk(req.req_id, { text });
         } catch (err) {
           this.replyErr(req.req_id, err);
         }

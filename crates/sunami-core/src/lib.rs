@@ -1272,4 +1272,49 @@ mod tests {
             InternalRowAction::YankText(p) if p == "/very/long/isolated/temp/dir/Downloads/test-dl.txt"
         ));
     }
+
+    #[test]
+    fn vi_yank_bindings_and_internal_precedence() {
+        use crate::keymap::{KeyStroke, KeymapManager, KeymapScheme, ResolveResult};
+        use sunami_proto::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
+
+        let km = KeymapManager::new(KeymapScheme::Vi);
+        let key = |ch| {
+            KeyStroke::from_event(&KeyEvent {
+                code: KeyCode::Char(ch),
+                modifiers: Modifiers::none(),
+                kind: KeyEventKind::Press,
+                text: None,
+            })
+        };
+
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[key('y')]),
+            ResolveResult::Prefix
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[key('y'), key('y')]),
+            ResolveResult::Exact("copy-selection".to_string())
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[key('y'), key('u')]),
+            ResolveResult::Exact("copy-url".to_string())
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[key('y'), key('t')]),
+            ResolveResult::Exact("copy-title".to_string())
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[key('y'), key('f')]),
+            ResolveResult::Exact("copy-hint-url".to_string())
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, false, &[key('u')]),
+            ResolveResult::Exact("reopen-last-buffer".to_string())
+        );
+        assert_eq!(
+            km.resolve(InputMode::Normal, true, &[key('y')]),
+            ResolveResult::Exact("internal-yank".to_string())
+        );
+    }
 }

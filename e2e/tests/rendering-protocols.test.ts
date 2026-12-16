@@ -279,7 +279,7 @@ describe("terminal protocol compatibility E2E", () => {
   );
 
   test(
-    "clipboard.osc52 = true emits decoded OSC 52 payloads on yy and yt",
+    "clipboard.osc52 = true emits decoded OSC 52 payloads on yu and yt",
     async () => {
       await withSunamiSession(
         "osc52-copy",
@@ -294,11 +294,11 @@ describe("terminal protocol compatibility E2E", () => {
           await term.waitForText("PageAlpha", 15_000);
           await term.waitForPixel(400, 240, [204, 51, 51], 20, 15_000);
 
-          await term.type("yy");
+          await term.type("yu");
           const urlCopies = await term.waitFor(async () => {
             const list = await term.osc52();
             return list.includes(pageUrl) ? list : false;
-          }, "OSC 52 URL payload after yy");
+          }, "OSC 52 URL payload after yu");
           expect(urlCopies).toContain(pageUrl);
 
           await term.type("yt");
