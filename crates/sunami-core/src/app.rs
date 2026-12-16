@@ -554,7 +554,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     viewport: vp,
                     permission_profile,
                     allowed_permissions,
-                    clean_user_agent: self.config.general.clean_user_agent,
+                    user_agent: self.config.general.configured_user_agent().map(str::to_owned),
                     gpu_osr: self.config.general.gpu_osr,
                     max_fps: self.config.general.max_fps,
                     blocker_enabled,

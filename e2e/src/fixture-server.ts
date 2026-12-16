@@ -691,14 +691,14 @@ const SECURITY_CHECK_HTML = `<!doctype html>
   <script>
     const ua = navigator.userAgent || "";
     const hasChrome = ua.includes("Chrome/");
-    const cleanUa = hasChrome && !/Electron\\//i.test(ua) && !/sunami/i.test(ua);
+    const defaultUa = hasChrome && /Electron\\//i.test(ua);
     const sandboxed =
       typeof require === "undefined" &&
       typeof process === "undefined" &&
       !("ipcRenderer" in window) &&
       !("electron" in window);
-    document.title = "sec:ua=" + cleanUa + ":sb=" + sandboxed;
-    if (cleanUa && sandboxed) {
+    document.title = "sec:ua=" + defaultUa + ":sb=" + sandboxed;
+    if (defaultUa && sandboxed) {
       document.body.style.background = "#22aa44";
     }
   </script>

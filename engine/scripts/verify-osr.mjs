@@ -253,7 +253,7 @@ async function main() {
         partition: "persist:test_main",
         url: `http://127.0.0.1:${httpPort}/`,
         viewport: { width_px: 800, height_px: 600, dpr: 2.0 },
-        clean_user_agent: true,
+        user_agent: null,
         gpu_osr: true,
         max_fps: 60,
         blocker_enabled: true,
@@ -312,7 +312,7 @@ async function main() {
         partition: "persist:test_cpu",
         url: `http://127.0.0.1:${httpPort}/plain`,
         viewport: { width_px: 640, height_px: 480, dpr: 1.0 },
-        clean_user_agent: true,
+        user_agent: "SunamiVerifyUA/1.0",
         gpu_osr: false,
         max_fps: 60,
         blocker_enabled: false,
@@ -334,7 +334,7 @@ async function main() {
     addon.unlinkShm(cpuFrame.shm_name);
     console.log(`[2/6] NativeImage fallback frame verified (${cpuFrame.width_px}x${cpuFrame.height_px})`);
 
-    // Gate 2: Clean Chromium UA + Gate 3: Blocker & No-Script.
+    // Gate 2: Default Electron UA + custom UA override + Gate 3: Blocker & No-Script.
     const ua = await rpc(
       {
         type: "execute_script",
@@ -344,7 +344,17 @@ async function main() {
       },
       "read UA"
     );
-    assert.ok(typeof ua === "string" && ua.includes("Chrome/") && !ua.includes("Electron/"), `bad UA: ${ua}`);
+    assert.ok(typeof ua === "string" && ua.includes("Chrome/") && ua.includes("Electron/"), `bad default UA: ${ua}`);
+    const customUa = await rpc(
+      {
+        type: "execute_script",
+        buffer_id: 2,
+        runtime_gen: 1,
+        js: "navigator.userAgent",
+      },
+      "read custom UA"
+    );
+    assert.equal(customUa, "SunamiVerifyUA/1.0");
     assert.ok(!seenRequests.includes("/blocked-ad.js"), "blocker failed to cancel /blocked-ad.js");
 
     await rpc(
@@ -355,7 +365,7 @@ async function main() {
         partition: "persist:test_ns",
         url: `http://127.0.0.1:${httpPort}/noscript`,
         viewport: { width_px: 640, height_px: 480, dpr: 1.0 },
-        clean_user_agent: true,
+        user_agent: null,
         gpu_osr: true,
         max_fps: 60,
         blocker_enabled: false,
@@ -451,7 +461,7 @@ async function main() {
       type: "create_runtime", buffer_id: 5, runtime_gen: 1, partition: "verify_duplicate",
       url: `http://127.0.0.1:${httpPort}/`,
       viewport: { width_px: 640, height_px: 480, dpr: 1 },
-      clean_user_agent: true, gpu_osr: false, max_fps: 10,
+      user_agent: null, gpu_osr: false, max_fps: 10,
       blocker_enabled: false, no_script_enabled: false,
     }, "open duplicate URL");
     await waitFor(e => e.type === "load_state_changed" && e.buffer_id === 5 && !e.loading, "duplicate ready");
@@ -518,7 +528,7 @@ async function main() {
       const prior = events.length;
       await rpc({ type: "create_runtime", buffer_id, runtime_gen: 1, partition,
         url: `http://127.0.0.1:${httpPort}/`, viewport: { width_px: 320, height_px: 240, dpr: 1 },
-        gpu_osr: false, max_fps: 10, clean_user_agent: true, blocker_enabled: block, no_script_enabled: false
+        gpu_osr: false, max_fps: 10, user_agent: null, blocker_enabled: block, no_script_enabled: false
       }, "open shared private partition");
       await waitFor(e => events.indexOf(e) >= prior && e.type === "load_state_changed" &&
         e.buffer_id === buffer_id && !e.loading, "private page loaded");
@@ -613,7 +623,7 @@ async function main() {
         partition: sshPartition,
         url: `http://127.0.0.1:${httpPort}/proxied`,
         viewport: { width_px: 640, height_px: 480, dpr: 1.0 },
-        clean_user_agent: true,
+        user_agent: null,
         gpu_osr: false,
         max_fps: 60,
         blocker_enabled: false,

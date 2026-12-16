@@ -92,6 +92,7 @@ function currentDisplayScale(): number {
 
 export class RuntimeManager {
   private downloadSessions = new WeakSet<Electron.Session>();
+  private defaultUserAgents = new WeakMap<Electron.Session, string>();
   private transfers = new Map<string, { item: Electron.DownloadItem; bufferId: number }>();
   private retries = new Map<number, { id: string; source: number | null; started: () => void }>();
   private pendingPopups = new Map<number, { win: BrowserWindow; parent: RuntimeSlot; req: RuntimeRequest }>();
@@ -806,6 +807,24 @@ export class RuntimeManager {
     }
   }
 
+  private applySessionUserAgent(sess: Electron.Session, userAgent: string | null): void {
+    // Keep Electron's default UA untouched unless customized (avoids breaking sites like Google sign-in),
+    // while recording the original UA so reverting config via reload-config restores it for new runtimes.
+    const custom = userAgent?.trim() || null;
+    if (custom) {
+      if (!this.defaultUserAgents.has(sess)) {
+        this.defaultUserAgents.set(sess, sess.getUserAgent());
+      }
+      sess.setUserAgent(custom);
+    } else {
+      const original = this.defaultUserAgents.get(sess);
+      if (original !== undefined) {
+        sess.setUserAgent(original);
+        this.defaultUserAgents.delete(sess);
+      }
+    }
+  }
+
   private async createRuntime(
     req: RuntimeRequest, adopted?: BrowserWindow
   ): Promise<void> {
@@ -815,13 +834,7 @@ export class RuntimeManager {
     }
 
     const sess = session.fromPartition(req.partition);
-    if (req.clean_user_agent) {
-      const cleanUa = sess
-        .getUserAgent()
-        .replace(/\s*Electron\/\S+/gi, "")
-        .replace(/\s*sunami[^\s]*/gi, "");
-      sess.setUserAgent(cleanUa);
-    }
+    this.applySessionUserAgent(sess, req.user_agent ?? null);
 
     this.blocker.ensureAttached(sess);
 

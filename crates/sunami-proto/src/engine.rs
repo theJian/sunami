@@ -47,7 +47,8 @@ pub enum EngineRequest {
         allowed_permissions: Vec<(String, String, String)>,
         url: String,
         viewport: ViewportSpec,
-        clean_user_agent: bool,
+        #[serde(default)]
+        user_agent: Option<String>,
         gpu_osr: bool,
         max_fps: u32,
         blocker_enabled: bool,

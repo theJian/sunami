@@ -88,7 +88,7 @@ export type EngineRequest =
       viewport: ViewportSpec;
       permission_profile?: string | null;
       allowed_permissions?: [string, string, string][];
-      clean_user_agent: boolean;
+      user_agent?: string | null;
       gpu_osr: boolean;
       max_fps: number;
       blocker_enabled: boolean;

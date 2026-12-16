@@ -64,7 +64,7 @@ describe("browser security and storage isolation E2E", () => {
   );
 
   test(
-    "clean User-Agent, sandbox isolation, and per-buffer blocker/no-script mode isolation",
+    "default User-Agent, sandbox isolation, and per-buffer blocker/no-script mode isolation",
     async () => {
       await withSunamiSession(
         "security-ua-sandbox-modes",
