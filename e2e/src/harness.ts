@@ -18,6 +18,7 @@ export interface ModesSnapshot {
   mouseTracking: boolean;
   mouseSgr: boolean;
   mousePixels: boolean;
+  pointerShape: string | null;
   bracketedPaste: boolean;
   focusEvents: boolean;
   kittyKeyboard: number;
@@ -249,26 +250,41 @@ export class TerminalHarness {
     await this.#call("paste", { text });
   }
 
+  async waitForMouseCapture(expectPixels = true): Promise<void> {
+    await this.waitFor(async () => {
+      const { text, modes } = await this.screen();
+      return text.includes("[M]") && modes.mouseTracking &&
+        (expectPixels ? modes.mousePixels : modes.mouseSgr && !modes.mousePixels);
+    }, expectPixels ? "pixel mouse capture" : "cell mouse capture");
+  }
+
+  async mouse(
+    action: "down" | "up" | "move" | "click",
+    pos: MousePosition,
+    button?: "left" | "middle" | "right",
+    mods: string[] = [],
+  ): Promise<void> {
+    await this.#call("mouse", { action, button, mods, ...pos });
+  }
+
   async mouseClick(
     pos: MousePosition,
     button: "left" | "middle" | "right" = "left",
   ): Promise<void> {
-    await this.#call("mouse", {
-      action: "click",
-      button,
-      ...pos,
-    });
+    await this.mouse("click", pos, button);
   }
 
   async mouseWheel(
     direction: "up" | "down",
     steps: number,
     pos: MousePosition,
+    mods: string[] = [],
   ): Promise<void> {
     await this.#call("mouse", {
       action: "wheel",
       button: direction === "up" ? "wheel_up" : "wheel_down",
       steps,
+      mods,
       ...pos,
     });
   }

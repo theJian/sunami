@@ -13,17 +13,6 @@ afterAll(() => {
   fixtures.close();
 });
 
-async function enableMouseCapture(term: TerminalHarness): Promise<void> {
-  await term.press("alt+m");
-  await term.waitForText("[M]");
-  await term.waitFor(async () => {
-    const s = await term.screen();
-    return s.modes.mouseTracking && s.modes.mousePixels ? s : false;
-  }, "SGR-Pixels mouse capture enabled");
-  await term.press("Escape");
-  await term.waitForTextGone("Mouse capture enabled");
-}
-
 async function expectCleanTerminalRestore(term: TerminalHarness): Promise<void> {
   const after = await term.screen();
   expect(after.modes.altScreen).toBe(false);
@@ -40,7 +29,7 @@ describe("shared-buffer viewport ownership, split focus, and Emacs E2E", () => {
       const owner = await session.open("", { cols: 80, rows: 25 });
       await owner.waitForPixel(80, 80, [30, 100, 230], 20);
       await scaled.waitForPixel(100, 100, [30, 100, 230], 20);
-      await enableMouseCapture(owner);
+      await owner.waitForMouseCapture();
       await owner.mouseClick({ xPx: 80, yPx: 80 });
       await owner.waitForPixel(80, 80, [34, 170, 68], 20);
       await scaled.waitForPixel(100, 100, [34, 170, 68], 20);
@@ -182,7 +171,7 @@ describe("shared-buffer viewport ownership, split focus, and Emacs E2E", () => {
         await term.waitForText("PageBeta");
 
         // Mouse click on unfocused pane focuses it and updates the global status bar.
-        await enableMouseCapture(term);
+        await term.waitForMouseCapture();
         await term.mouseClick({ xPx: 400, yPx: 100 });
         await term.waitForText("PageAlpha");
         await term.mouseClick({ xPx: 400, yPx: 380 });

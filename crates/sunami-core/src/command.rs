@@ -78,7 +78,7 @@ impl CommandRegistry {
             CommandSpec { name: "zoom-in", doc: "Increase page zoom by 10%.", scope: CommandScope::WebBuffer, args_hint: "" },
             CommandSpec { name: "zoom-out", doc: "Decrease page zoom by 10%.", scope: CommandScope::WebBuffer, args_hint: "" },
             CommandSpec { name: "zoom-reset", doc: "Reset page zoom to 100%.", scope: CommandScope::WebBuffer, args_hint: "" },
-            CommandSpec { name: "toggle-mouse-mode", doc: "Toggle SGR-Pixels terminal mouse capture.", scope: CommandScope::Global, args_hint: "" },
+            CommandSpec { name: "toggle-mouse-mode", doc: "Toggle mouse capture in this window (Alt+M).", scope: CommandScope::Global, args_hint: "" },
             CommandSpec { name: "toggle-devtools", doc: "Open Chromium DevTools inside a split pane.", scope: CommandScope::WebBuffer, args_hint: "" },
             CommandSpec { name: "split-vertical", doc: "Split focused pane side-by-side (left | right).", scope: CommandScope::Global, args_hint: "" },
             CommandSpec { name: "split-horizontal", doc: "Split focused pane top / bottom.", scope: CommandScope::Global, args_hint: "" },

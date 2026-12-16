@@ -32,7 +32,7 @@ pub struct GeneralConfig {
     pub max_fps: u32,
     pub sleep_after_seconds: u64,
     pub open_popup_in_background: bool,
-    pub clean_user_agent: bool,
+    pub user_agent: Option<String>,
     pub gpu_osr: bool,
 }
 
@@ -45,9 +45,19 @@ impl Default for GeneralConfig {
             max_fps: 60,
             sleep_after_seconds: 900,
             open_popup_in_background: false,
-            clean_user_agent: true,
+            user_agent: None,
             gpu_osr: true,
         }
+    }
+}
+
+impl GeneralConfig {
+    /// Returns the configured custom User-Agent if non-empty, or `None` to keep Electron's default.
+    pub fn configured_user_agent(&self) -> Option<&str> {
+        self.user_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|ua| !ua.is_empty())
     }
 }
 
@@ -100,10 +110,16 @@ impl Default for HintsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MouseConfig {
     pub enabled_on_start: bool,
+}
+
+impl Default for MouseConfig {
+    fn default() -> Self {
+        Self { enabled_on_start: true }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -394,4 +410,31 @@ fn load_user_styles(dir: &Path) -> Result<Vec<UserStyle>> {
         styles.push(UserStyle { name, path, css });
     }
     Ok(styles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn default_user_agent_is_none() {
+        let cfg = Config::default();
+        assert_eq!(cfg.general.user_agent, None);
+        assert_eq!(cfg.general.configured_user_agent(), None);
+    }
+
+    #[test]
+    fn custom_user_agent_trims_and_ignores_blank() {
+        let custom: Config = toml::from_str("[general]\nuser_agent = \"  SunamiTest/1.0  \"\n").unwrap();
+        assert_eq!(custom.general.configured_user_agent(), Some("SunamiTest/1.0"));
+
+        let blank: Config = toml::from_str("[general]\nuser_agent = \"   \"\n").unwrap();
+        assert_eq!(blank.general.configured_user_agent(), None);
+    }
+
+    #[test]
+    fn legacy_clean_user_agent_field_is_ignored() {
+        let legacy: Config = toml::from_str("[general]\nclean_user_agent = true\n").unwrap();
+        assert_eq!(legacy.general.configured_user_agent(), None);
+    }
 }

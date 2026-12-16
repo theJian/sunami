@@ -852,6 +852,11 @@ fn dispatch_effects<E: EngineAdapter + 'static>(
                     let _ = ch.tx.send(DaemonEvent::ClipboardCopy { text, osc52 });
                 }
             }
+            AppEffect::SetPointerShape { window_id, cursor } => {
+                if let Some(ch) = window_to_conn.get(&window_id).and_then(|c| clients.get(c)) {
+                    let _ = ch.tx.send(DaemonEvent::SetPointerShape { cursor });
+                }
+            }
             AppEffect::SetMouseCapture { window_id, enabled } => {
                 if let Some(ch) = window_to_conn.get(&window_id).and_then(|c| clients.get(c)) {
                     let _ = ch.tx.send(DaemonEvent::SetMouseCapture { enabled });

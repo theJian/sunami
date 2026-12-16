@@ -46,6 +46,36 @@ const INTERACTIVE_HTML = `<!doctype html>
 </body>
 </html>`;
 
+const MOUSE_HTML = `<!doctype html>
+<title>MouseReady</title>
+<style>
+  body { margin: 0; width: 2400px; height: 1800px; font: 24px/60px monospace; }
+  #target { width: 250px; height: 80px; background: #cc3333; cursor: pointer; }
+  #target:hover { background: #228833; }
+</style>
+<div id="target"></div>
+<div>alpha beta gamma</div>
+<script>
+  let dragged = false;
+  addEventListener("mousedown", () => { dragged = false; });
+  addEventListener("mousemove", e => {
+    if (e.buttons === 1) {
+      dragged = true;
+      document.title = "Dragging";
+    }
+  });
+  addEventListener("mouseup", e => {
+    if (e.button !== 0) return;
+    const selection = String(getSelection()).trim();
+    document.title = "Up" + e.detail + ":" + e.buttons + ":" + (dragged ? "drag:" : "") + selection;
+  });
+  document.getElementById("target").addEventListener("contextmenu", e => {
+    e.preventDefault();
+    document.title = "SiteMenu";
+  });
+  addEventListener("scroll", () => { document.title = "Offset:" + scrollX + "," + scrollY; });
+</script>`;
+
 const SCROLL_HTML = `<!doctype html>
 <html>
 <head>
@@ -950,6 +980,8 @@ export function startFixtureServer(): FixtureServer {
       switch (pathname) {
         case "/interactive":
           return html(INTERACTIVE_HTML);
+        case "/mouse":
+          return html(MOUSE_HTML);
         case "/scroll":
           return html(SCROLL_HTML);
         case "/page-a":

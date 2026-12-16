@@ -150,6 +150,7 @@ pub struct ModesSnapshot {
     pub mouse_tracking: bool,
     pub mouse_sgr: bool,
     pub mouse_pixels: bool,
+    pub pointer_shape: Option<String>,
     pub bracketed_paste: bool,
     pub focus_events: bool,
     pub kitty_keyboard: u8,
@@ -355,7 +356,7 @@ enum OscScanPhase {
     Idle,
     AfterEsc,
     CheckPrefix(Vec<u8>),
-    Collect52(Vec<u8>),
+    Collect(Vec<u8>),
     IgnoreOsc,
 }
 
@@ -394,6 +395,7 @@ pub struct VtTerminal {
     filter_buf: Vec<u8>,
     filter_string: FilterStringKind,
     osc52_copies: Vec<String>,
+    pointer_shape: Option<String>,
     osc_scan: OscScanState,
 }
 
@@ -509,6 +511,7 @@ impl VtTerminal {
             filter_buf: Vec::new(),
             filter_string: FilterStringKind::None,
             osc52_copies: Vec::new(),
+            pointer_shape: None,
             osc_scan: OscScanState::default(),
         };
 
@@ -671,15 +674,15 @@ impl VtTerminal {
         self.osc52_copies.clone()
     }
 
-    fn scan_osc52(&mut self, data: &[u8]) {
+    fn scan_osc(&mut self, data: &[u8]) {
         const MAX_OSC52_BYTES: usize = 256 * 1024;
         for &b in data {
             if self.osc_scan.pending_esc {
                 self.osc_scan.pending_esc = false;
                 if b == b'\\' {
                     let prev = std::mem::replace(&mut self.osc_scan.phase, OscScanPhase::Idle);
-                    if let OscScanPhase::Collect52(buf) = prev {
-                        self.record_osc52(&buf);
+                    if let OscScanPhase::Collect(buf) = prev {
+                        self.record_osc(&buf);
                     }
                     continue;
                 }
@@ -716,19 +719,19 @@ impl VtTerminal {
                     } else {
                         prefix.push(b);
                         if prefix.len() == 3 {
-                            if prefix.as_slice() == b"52;" {
-                                self.osc_scan.phase = OscScanPhase::Collect52(Vec::new());
+                            if matches!(prefix.as_slice(), b"52;" | b"22;") {
+                                self.osc_scan.phase = OscScanPhase::Collect(std::mem::take(prefix));
                             } else {
                                 self.osc_scan.phase = OscScanPhase::IgnoreOsc;
                             }
                         }
                     }
                 }
-                OscScanPhase::Collect52(buf) => {
+                OscScanPhase::Collect(buf) => {
                     if b == 0x07 {
                         let prev = std::mem::replace(&mut self.osc_scan.phase, OscScanPhase::Idle);
-                        if let OscScanPhase::Collect52(done) = prev {
-                            self.record_osc52(&done);
+                        if let OscScanPhase::Collect(done) = prev {
+                            self.record_osc(&done);
                         }
                     } else if b == 0x1b {
                         self.osc_scan.pending_esc = true;
@@ -749,7 +752,12 @@ impl VtTerminal {
         }
     }
 
-    fn record_osc52(&mut self, body: &[u8]) {
+    fn record_osc(&mut self, data: &[u8]) {
+        if let Some(shape) = data.strip_prefix(b"22;") {
+            self.pointer_shape = Some(String::from_utf8_lossy(shape).into_owned());
+            return;
+        }
+        let Some(body) = data.strip_prefix(b"52;") else { return };
         let Some(semi) = body.iter().position(|&b| b == b';') else {
             return;
         };
@@ -767,7 +775,7 @@ impl VtTerminal {
         if data.is_empty() {
             return;
         }
-        self.scan_osc52(data);
+        self.scan_osc(data);
         let needs_filter = !self.profile.allow_kitty_graphics
             || !self.profile.allow_kitty_keyboard
             || !self.profile.allow_mouse_pixels
@@ -1046,6 +1054,7 @@ impl VtTerminal {
                 || self.mode(MODE_MOUSE_ANY),
             mouse_sgr: self.mode(MODE_MOUSE_SGR),
             mouse_pixels: self.mode(MODE_MOUSE_SGR_PIXELS),
+            pointer_shape: self.pointer_shape.clone(),
             bracketed_paste: self.mode(MODE_BRACKETED_PASTE),
             focus_events: self.mode(MODE_FOCUS_EVENT),
             kitty_keyboard: kitty_flags,

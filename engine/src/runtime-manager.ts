@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { BrowserWindow, ipcMain, screen, session, shell } from "electron";
 import type { Event, OffscreenSharedTexture, NativeImage } from "electron";
 
+import { PageMouse } from "./mouse";
 import { BlockerManager } from "./blocker";
 import { CdpBridge } from "./cdp";
 import {
@@ -41,8 +42,7 @@ interface RuntimeSlot {
   capturing: boolean;
   lastFullSize: { width: number; height: number } | null;
   patchesSinceFull: number;
-  lastMouseX: number;
-  lastMouseY: number;
+  mouse: PageMouse;
   cssCounter: number;
   cssKeys: Map<string, string>;
   hintRects: Map<number, { x: number; y: number; width: number; height: number }>;
@@ -901,8 +901,7 @@ export class RuntimeManager {
       capturing: false,
       lastFullSize: null,
       patchesSinceFull: 0,
-      lastMouseX: 0,
-      lastMouseY: 0,
+      mouse: new PageMouse(win.webContents),
       cssCounter: 0,
       cssKeys: new Map(),
       hintRects: new Map(),
@@ -922,26 +921,49 @@ export class RuntimeManager {
     if (!adopted) this.blocker.register(win.webContents.id, req.blocker_enabled, req.no_script_enabled);
 
     win.webContents.setFrameRate(Math.max(1, Math.min(240, req.max_fps || 60)));
-    win.webContents.setWindowOpenHandler((details) => ({
-      action: "allow",
-      overrideBrowserWindowOptions: windowOptions,
-      createWindow: (options) => {
-        const child = new BrowserWindow(options);
-        const contents = child.webContents;
-        const popupId = contents.id;
-        // Chromium can run the child's scripts before the daemon assigns a buffer.
-        contents.setWindowOpenHandler(() => ({ action: "deny" }));
-        this.blocker.register(popupId, req.blocker_enabled, req.no_script_enabled);
-        this.pendingPopups.set(popupId, { win: child, parent: slot, req });
-        child.once("closed", () => {
-          this.pendingPopups.delete(popupId);
-          this.blocker.clearWebContents(popupId);
+    win.webContents.on("cursor-changed", (_event, cursor) => {
+      emitEvent({ type: "cursor_changed", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen, cursor });
+    });
+    win.webContents.on("context-menu", (_event, params) => {
+      emitEvent({
+        type: "context_menu_requested",
+        buffer_id: slot.bufferId,
+        runtime_gen: slot.runtimeGen,
+        link_url: params.linkURL,
+        selection: params.editFlags.canCopy ? params.selectionText : "",
+        editable: params.isEditable,
+      });
+    });
+    win.webContents.setWindowOpenHandler((details) => {
+      // Chromium requests a background tab for middle-clicks. Sunami loads these on first focus.
+      if (details.disposition === "background-tab" && !details.postBody && /^https?:/i.test(details.url)) {
+        emitEvent({
+          type: "open_popup_requested", parent_buffer_id: slot.bufferId,
+          runtime_gen: slot.runtimeGen, url: details.url, disposition: details.disposition, partition: slot.partition,
         });
-        emitEvent({ type: "open_popup_requested", popup_id: popupId, parent_buffer_id: slot.bufferId,
-          runtime_gen: slot.runtimeGen, url: details.url, disposition: details.disposition, partition: slot.partition });
-        return contents;
-      },
-    }));
+        return { action: "deny" };
+      }
+      return {
+        action: "allow",
+        overrideBrowserWindowOptions: windowOptions,
+        createWindow: (options) => {
+          const child = new BrowserWindow(options);
+          const contents = child.webContents;
+          const popupId = contents.id;
+          // Chromium can run the child's scripts before the daemon assigns a buffer.
+          contents.setWindowOpenHandler(() => ({ action: "deny" }));
+          this.blocker.register(popupId, req.blocker_enabled, req.no_script_enabled);
+          this.pendingPopups.set(popupId, { win: child, parent: slot, req });
+          child.once("closed", () => {
+            this.pendingPopups.delete(popupId);
+            this.blocker.clearWebContents(popupId);
+          });
+          emitEvent({ type: "open_popup_requested", popup_id: popupId, parent_buffer_id: slot.bufferId,
+            runtime_gen: slot.runtimeGen, url: details.url, disposition: details.disposition, partition: slot.partition });
+          return contents;
+        },
+      };
+    });
     if (adopted) {
       const contentsId = win.webContents.id;
       win.once("closed", () => {
@@ -1272,6 +1294,15 @@ export class RuntimeManager {
   }
 
   private dispatchInput(slot: RuntimeSlot, input: EngineInputEvent): void {
+    if (input.type === "mouse_leave") {
+      slot.mouse.leave();
+      return;
+    }
+    if (input.type === "mouse") {
+      if (input.mouse.kind === "down") this.focusSlot(slot);
+      slot.mouse.send(input.mouse, mapModifiers(input.mouse.modifiers));
+      return;
+    }
     this.focusSlot(slot);
     const wc = slot.win.webContents;
     if (input.type === "key_down" || input.type === "key_up") {
@@ -1311,49 +1342,6 @@ export class RuntimeManager {
           modifiers,
         });
       }
-    } else if (input.type === "mouse") {
-      const m = input.mouse;
-      const x = Math.max(0, Math.round(m.x_px));
-      const y = Math.max(0, Math.round(m.y_px));
-      const modifiers = mapModifiers(m.modifiers);
-      if (m.kind === "wheel") {
-        wc.sendInputEvent({
-          type: "mouseWheel",
-          x,
-          y,
-          deltaX: m.delta_x,
-          deltaY: m.delta_y,
-          wheelTicksX: m.delta_x / 40,
-          wheelTicksY: m.delta_y / 40,
-          canScroll: true,
-          modifiers,
-        });
-        return;
-      }
-      const button =
-        m.button === "left" || m.button === "middle" || m.button === "right"
-          ? m.button
-          : undefined;
-      const type =
-        m.kind === "down"
-          ? "mouseDown"
-          : m.kind === "up"
-            ? "mouseUp"
-            : "mouseMove";
-      const movementX = x - slot.lastMouseX;
-      const movementY = y - slot.lastMouseY;
-      slot.lastMouseX = x;
-      slot.lastMouseY = y;
-      wc.sendInputEvent({
-        type,
-        x,
-        y,
-        movementX,
-        movementY,
-        ...(button ? { button } : {}),
-        ...(m.kind === "down" || m.kind === "up" ? { clickCount: 1 } : {}),
-        modifiers,
-      });
     }
   }
 

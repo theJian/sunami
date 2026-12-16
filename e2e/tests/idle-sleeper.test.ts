@@ -16,17 +16,6 @@ afterAll(() => {
   fixtures.close();
 });
 
-async function enableMouseCapture(term: TerminalHarness): Promise<void> {
-  await term.press("alt+m");
-  await term.waitForText("[M]");
-  await term.waitFor(async () => {
-    const s = await term.screen();
-    return s.modes.mouseTracking && s.modes.mousePixels ? s : false;
-  }, "SGR-Pixels mouse capture enabled");
-  await term.press("Escape");
-  await term.waitForTextGone("Mouse capture enabled");
-}
-
 async function runCommand(term: TerminalHarness, cmd: string): Promise<void> {
   await term.press(":");
   await term.waitForText("Execute Command");
@@ -57,7 +46,7 @@ describe("non-audible idle-sleeper protection E2E", () => {
           await term.waitForText("Forms", 15_000);
           await term.waitForPixel(500, 240, [242, 242, 242], 20, 15_000);
 
-          await enableMouseCapture(term);
+          await term.waitForMouseCapture();
           await term.mouseClick({ xPx: 100, yPx: 45 });
           await term.waitForText("INSERT");
           await term.type("unsaved-draft");

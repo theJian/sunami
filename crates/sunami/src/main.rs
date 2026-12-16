@@ -238,7 +238,7 @@ async fn run_interactive_tui(
 ) -> Result<()> {
     let mut conn = DaemonRpcConn::connect_or_autostart(socket_path, disable_gpu_osr).await?;
 
-    let (guard, mut metrics, caps, initial_pending) = TerminalGuard::enter(false)?;
+    let (guard, mut metrics, caps, initial_pending) = TerminalGuard::enter()?;
     render_debug(&format!(
         "startup metrics={metrics:?} caps={caps:?} initial_pending_bytes={}",
         initial_pending.len()
@@ -393,6 +393,9 @@ async fn run_interactive_tui(
                     flush_frame_run(&mut frame_run, &mut renderer, &guard, &mut rpc_writer).await?;
                     match ev {
                         DaemonEvent::WindowAttached { snapshot, .. } | DaemonEvent::RenderState(snapshot) => {
+                            if renderer.last_snapshot().is_none() {
+                                guard.set_mouse_capture(snapshot.status_bar.mouse_enabled)?;
+                            }
                             let seq = renderer.render(&snapshot);
                             guard.write_frame(seq.as_bytes())?;
                             ack_consumed_frames(&mut rpc_writer, &mut renderer).await?;
@@ -405,6 +408,9 @@ async fn run_interactive_tui(
                         }
                         DaemonEvent::SetMouseCapture { enabled } => {
                             guard.set_mouse_capture(enabled)?;
+                        }
+                        DaemonEvent::SetPointerShape { cursor } => {
+                            guard.set_pointer_shape(&cursor)?;
                         }
                         DaemonEvent::Shutdown { .. } => {
                             should_break = true;

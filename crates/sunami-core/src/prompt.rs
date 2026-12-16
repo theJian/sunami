@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use sunami_proto::{
-    BufferId, JsDialogKind, KeyCode, KeyEvent, KeyEventKind, PromptCandidateSnapshot,
+    BufferId, JsDialogKind, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind, PromptCandidateSnapshot,
     PromptRenderSnapshot,
 };
 
@@ -16,6 +16,10 @@ pub enum PromptKind {
     },
     SwitchBuffer,
     ExecuteCommand,
+    PageMenu {
+        buffer_id: BufferId,
+        runtime_gen: sunami_proto::RuntimeGen,
+    },
     FollowHint {
         buffer_id: BufferId,
         new_tab: bool,
@@ -67,7 +71,8 @@ pub enum PromptKind {
 impl PromptKind {
     pub fn page_owner(&self) -> Option<(BufferId, sunami_proto::RuntimeGen)> {
         match self {
-            Self::FileChooser { buffer_id, runtime_gen, .. }
+            Self::PageMenu { buffer_id, runtime_gen }
+            | Self::FileChooser { buffer_id, runtime_gen, .. }
             | Self::JsDialogPrompt { buffer_id, runtime_gen, .. }
             | Self::PermissionPrompt { buffer_id, runtime_gen, .. } => Some((*buffer_id, *runtime_gen)),
             _ => None,
@@ -86,6 +91,7 @@ pub enum PromptActionKind {
     SuspendBuffer,
     DeleteBuffer,
     RunCommand,
+    PageMenu,
     ClickHint { new_tab: bool },
     CopyUrl,
     JumpToHeading,
@@ -149,6 +155,7 @@ pub struct PromptSession {
     pub filtered: Vec<(FilteredRef, i32)>,
     pub selected_idx: usize,
     pub scroll_offset: usize,
+    pressed_row: Option<usize>,
     pub max_rows: u16,
     pub marked_ids: HashSet<String>,
     pub default_action: PromptActionKind,
@@ -187,6 +194,7 @@ impl PromptSession {
             filtered: Vec::new(),
             selected_idx: 0,
             scroll_offset: 0,
+            pressed_row: None,
             max_rows: 10,
             marked_ids: HashSet::new(),
             default_action,
@@ -201,6 +209,7 @@ impl PromptSession {
     }
 
     pub fn refilter(&mut self) {
+        self.pressed_row = None;
         self.filtered.clear();
         let leading_space = self.input.starts_with(' ');
         for (idx, c) in self.candidates.iter().enumerate() {
@@ -248,6 +257,8 @@ impl PromptSession {
             self.selected_idx = 0;
             self.scroll_offset = 0;
         }
+        let visible = usize::from(self.max_rows.saturating_sub(2)).max(1);
+        self.scroll_offset = self.scroll_offset.min(self.filtered.len().saturating_sub(visible));
     }
 
     /// Returns hint IDs currently matching the Prompt filter for DOM badge highlighting.
@@ -283,6 +294,7 @@ impl PromptSession {
         if key.kind == KeyEventKind::Release {
             return PromptOutcome::Continue;
         }
+        self.pressed_row = None;
 
         // Cancel on Esc or C-g.
         if key.code == KeyCode::Escape
@@ -523,6 +535,54 @@ impl PromptSession {
             if !self.marked_ids.insert(id.clone()) {
                 self.marked_ids.remove(&id);
             }
+        }
+    }
+
+    pub(crate) fn mouse_on_row(
+        &mut self,
+        row: usize,
+        kind: MouseEventKind,
+        button: MouseButton,
+    ) -> Option<PromptOutcome> {
+        let index = if self.alt_actions_active { row } else { self.scroll_offset + row };
+        let count = if self.alt_actions_active { self.alt_actions.len() } else { self.filtered.len() };
+        if index >= count {
+            self.pressed_row = None;
+            return None;
+        }
+        if kind == MouseEventKind::Move && matches!(self.kind, PromptKind::PageMenu { .. }) {
+            if self.selected_idx != index {
+                self.selected_idx = index;
+                return Some(PromptOutcome::Continue);
+            }
+        } else if button == MouseButton::Left {
+            match kind {
+                MouseEventKind::Down => self.pressed_row = Some(index),
+                MouseEventKind::Up if self.pressed_row.take() == Some(index) => {
+                    if self.alt_actions_active {
+                        return Some(self.execute_action(self.alt_actions[index].kind));
+                    }
+                    self.selected_idx = index;
+                    self.marked_ids.clear();
+                    return Some(self.execute_action(self.default_action));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub(crate) fn scroll_rows(&mut self, delta: isize) {
+        self.pressed_row = None;
+        if self.alt_actions_active {
+            self.alt_selected_idx = self.alt_selected_idx.saturating_add_signed(delta)
+                .min(self.alt_actions.len().saturating_sub(1));
+        } else {
+            let visible = usize::from(self.max_rows.saturating_sub(2)).max(1);
+            self.scroll_offset = self.scroll_offset.saturating_add_signed(delta)
+                .min(self.filtered.len().saturating_sub(visible));
+            self.selected_idx = self.selected_idx.saturating_add_signed(delta)
+                .min(self.filtered.len().saturating_sub(1));
         }
     }
 

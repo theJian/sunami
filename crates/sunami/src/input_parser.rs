@@ -600,6 +600,8 @@ fn parse_legacy_csi(params: &str, final_byte: char) -> Option<KeyEvent> {
     })
 }
 
+const WHEEL_STEP_PX: i32 = 40;
+
 fn parse_sgr_mouse(
     params: &str,
     is_release: bool,
@@ -610,16 +612,18 @@ fn parse_sgr_mouse(
     let b: u32 = parts.next()?.parse().ok()?;
     let raw_x: i32 = parts.next()?.parse().ok()?;
     let raw_y: i32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || b >= 128 {
+        // Extended buttons must never alias a primary click.
+        return None;
+    }
 
-    let (x_px, y_px) = if mouse_pixels {
-        ((raw_x - 1).max(0) as u32, (raw_y - 1).max(0) as u32)
-    } else {
-        let col = (raw_x - 1).max(0) as u32;
-        let row = (raw_y - 1).max(0) as u32;
-        let cw = u32::from(cell_size.0.max(1));
-        let ch = u32::from(cell_size.1.max(1));
-        (col * cw + cw / 2, row * ch + ch / 2)
+    let coordinate = |raw: i32, cell: u16| {
+        let index = raw.max(1) as u32 - 1;
+        let size = if mouse_pixels { 1 } else { u32::from(cell.max(1)) };
+        index.saturating_mul(size).saturating_add(size / 2)
     };
+    let x_px = coordinate(raw_x, cell_size.0);
+    let y_px = coordinate(raw_y, cell_size.1);
 
     let modifiers = Modifiers {
         shift: (b & 4) != 0,
@@ -633,11 +637,14 @@ fn parse_sgr_mouse(
     let low = b & 3;
 
     if wheel {
-        let (button, delta_x, delta_y) = match low {
-            0 => (MouseButton::WheelUp, 0, 120),
-            1 => (MouseButton::WheelDown, 0, -120),
-            2 => (MouseButton::WheelLeft, 120, 0),
-            _ => (MouseButton::WheelRight, -120, 0),
+        if is_release || motion {
+            return None;
+        }
+        let (button, delta_x, delta_y) = match (low, modifiers.shift) {
+            (0, false) => (MouseButton::WheelUp, 0, WHEEL_STEP_PX),
+            (1, false) => (MouseButton::WheelDown, 0, -WHEEL_STEP_PX),
+            (0 | 2, _) => (MouseButton::WheelLeft, WHEEL_STEP_PX, 0),
+            _ => (MouseButton::WheelRight, -WHEEL_STEP_PX, 0),
         };
         return Some(MouseEvent {
             kind: MouseEventKind::Wheel,
@@ -654,7 +661,8 @@ fn parse_sgr_mouse(
         0 => MouseButton::Left,
         1 => MouseButton::Middle,
         2 => MouseButton::Right,
-        _ => MouseButton::None,
+        _ if motion => MouseButton::None,
+        _ => return None,
     };
     let kind = if motion {
         if button == MouseButton::None {

@@ -163,6 +163,32 @@ mod tests {
     }
 
     #[test]
+    fn mouse_wheel_axes_modifiers_and_unsupported_buttons() {
+        let mut parser = InputParser::new();
+        for (code, button, dx, dy) in [
+            (64, MouseButton::WheelUp, 0, 40),
+            (65, MouseButton::WheelDown, 0, -40),
+            (66, MouseButton::WheelLeft, 40, 0),
+            (67, MouseButton::WheelRight, -40, 0),
+            (68, MouseButton::WheelLeft, 40, 0),
+            (69, MouseButton::WheelRight, -40, 0),
+        ] {
+            let events = parser.feed(format!("\x1b[<{code};8;14M").as_bytes());
+            let [ParsedTerminalInput::Mouse(mouse)] = events.as_slice() else {
+                panic!("unexpected mouse events: {events:?}");
+            };
+            assert_eq!(mouse.kind, MouseEventKind::Wheel);
+            assert_eq!(mouse.button, button);
+            assert_eq!((mouse.delta_x, mouse.delta_y), (dx, dy));
+            assert_eq!(mouse.modifiers.shift, code & 4 != 0);
+        }
+        assert!(parser.feed(b"\x1b[<65;5;4m\x1b[<128;5;4M\x1b[<128;5;4m").is_empty());
+        let drag = parser.feed(b"\x1b[<56;20;30M");
+        assert!(matches!(&drag[..], [ParsedTerminalInput::Mouse(m)]
+            if m.kind == MouseEventKind::Drag && m.modifiers.ctrl && m.modifiers.alt));
+    }
+
+    #[test]
     fn terminal_probe_parsers_and_cell_validation() {
         let (id, range) = find_xtversion(b"noise\x1bP>|kitty(0.48.1)\x1b\\tail").unwrap();
         assert_eq!(id, TerminalIdentity::Kitty { version: (0, 48, 1) });

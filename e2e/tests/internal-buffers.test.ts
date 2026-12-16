@@ -17,17 +17,6 @@ afterAll(() => {
   fixtures.close();
 });
 
-async function enableMouseCapture(term: TerminalHarness): Promise<void> {
-  await term.press("alt+m");
-  await term.waitForText("[M]");
-  await term.waitFor(async () => {
-    const s = await term.screen();
-    return s.modes.mouseTracking && s.modes.mousePixels ? s : false;
-  }, "SGR-Pixels mouse capture enabled");
-  await term.press("Escape");
-  await term.waitForTextGone("Mouse capture enabled");
-}
-
 async function runCommand(term: TerminalHarness, cmd: string): Promise<void> {
   await term.press(":");
   await term.waitForText("Execute Command");
@@ -213,7 +202,7 @@ describe("internal buffer actions and private downloads E2E", () => {
           await term.waitForText("PageGamma");
 
           // Mouse wheel scrolling in *Help* and *Bindings*.
-          await enableMouseCapture(term);
+          await term.waitForMouseCapture();
           await runCommand(term, "help");
           await term.waitForText("Sunami Help");
 

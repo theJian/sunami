@@ -15,16 +15,6 @@ afterAll(() => {
   fixtures.close();
 });
 
-async function enableMouseCapture(term: TerminalHarness, expectPixels: boolean): Promise<void> {
-  await term.press("alt+m");
-  await term.waitForText("[M]");
-  await term.waitFor(async () => {
-    const s = await term.screen();
-    if (!s.modes.mouseTracking) return false;
-    return expectPixels ? s.modes.mousePixels : s.modes.mouseSgr && !s.modes.mousePixels;
-  }, expectPixels ? "SGR-Pixels mouse capture enabled" : "SGR-Cells mouse capture enabled");
-}
-
 async function expectCleanTerminalRestore(term: TerminalHarness): Promise<void> {
   const after = await term.screen();
   expect(after.modes.altScreen).toBe(false);
@@ -35,6 +25,33 @@ async function expectCleanTerminalRestore(term: TerminalHarness): Promise<void> 
 }
 
 describe("terminal protocol compatibility E2E", () => {
+  for (const enabled of [true, false]) {
+    test(`mouse.enabled_on_start = ${enabled} applies per window and Alt+M toggles capture`, async () => {
+      await withSunamiSession("mouse-config", async (session) => {
+        const first = await session.open("about:blank");
+        const check = async (term: TerminalHarness, active: boolean) => {
+          if (active) return term.waitForMouseCapture();
+          await term.waitFor(async () => {
+            const { text, modes } = await term.screen();
+            return text.includes("NORMAL") && !text.includes("[M]") &&
+              !modes.mouseTracking && !modes.mousePixels && !modes.mouseSgr;
+          }, "mouse capture off");
+        };
+        await check(first, enabled);
+        await first.press("alt+m");
+        await check(first, !enabled);
+        const second = await session.open("");
+        await check(second, enabled);
+        await check(first, !enabled);
+        await first.press("alt+m");
+        await check(first, enabled);
+        await first.type("ZQ");
+        expect((await first.waitForExit()).exitCode).toBe(0);
+        await expectCleanTerminalRestore(first);
+      }, { configToml: `[mouse]\nenabled_on_start = ${enabled}\n` });
+    }, 30_000);
+  }
+
   for (const profile of ["ghostty", "kitty"] as const) {
     test(`${profile}: OSC 9;4 tracks the focused page and clears on completion and exit`, async () => {
       await withSunamiSession(`${profile}-progress`, async (session) => {
@@ -91,9 +108,9 @@ describe("terminal protocol compatibility E2E", () => {
 
         const initial = await term.screen();
         expect(initial.modes.kittyKeyboard).toBeGreaterThan(0);
-        expect(initial.modes.mouseTracking).toBe(false);
+        expect(initial.modes.mouseTracking).toBe(true);
 
-        await enableMouseCapture(term, true);
+        await term.waitForMouseCapture();
         await term.mouseClick({ xPx: 160, yPx: 100 });
         await term.waitForPixel(400, 240, [34, 170, 68], 20);
 
@@ -160,7 +177,7 @@ describe("terminal protocol compatibility E2E", () => {
           .filter((name) => name.startsWith("sunami-frame-") && name.endsWith(".rgba"));
         expect(activeFiles.length).toBeGreaterThan(0);
 
-        await enableMouseCapture(term, true);
+        await term.waitForMouseCapture();
         await term.mouseClick({ xPx: 160, yPx: 100 });
         await term.waitForPixel(400, 240, [34, 170, 68], 20);
 
@@ -230,7 +247,7 @@ describe("terminal protocol compatibility E2E", () => {
           try {
             await termSig.waitForText("PageAlpha", 10_000);
             await termSig.waitForPixel(400, 240, [204, 51, 51], 20, 10_000);
-            await enableMouseCapture(termSig, true);
+            await termSig.waitForMouseCapture();
 
             await termSig.signal(sig);
             await termSig.waitForExit(10_000);

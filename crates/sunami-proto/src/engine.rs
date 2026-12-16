@@ -23,6 +23,7 @@ pub enum EngineInputEvent {
     Mouse {
         mouse: MouseEvent,
     },
+    MouseLeave,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,7 +47,8 @@ pub enum EngineRequest {
         allowed_permissions: Vec<(String, String, String)>,
         url: String,
         viewport: ViewportSpec,
-        clean_user_agent: bool,
+        #[serde(default)]
+        user_agent: Option<String>,
         gpu_osr: bool,
         max_fps: u32,
         blocker_enabled: bool,
@@ -333,6 +335,18 @@ pub enum EngineEvent {
         buffer_id: BufferId,
         runtime_gen: RuntimeGen,
         title: String,
+    },
+    CursorChanged {
+        buffer_id: BufferId,
+        runtime_gen: RuntimeGen,
+        cursor: String,
+    },
+    ContextMenuRequested {
+        buffer_id: BufferId,
+        runtime_gen: RuntimeGen,
+        link_url: String,
+        selection: String,
+        editable: bool,
     },
     PopupClosed { buffer_id: BufferId, runtime_gen: RuntimeGen },
     OpenPopupRequested {

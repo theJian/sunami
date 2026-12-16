@@ -13,17 +13,6 @@ afterAll(() => {
   fixtures.close();
 });
 
-async function enableMouseCapture(term: TerminalHarness): Promise<void> {
-  await term.press("alt+m");
-  await term.waitForText("[M]");
-  await term.waitFor(async () => {
-    const s = await term.screen();
-    return s.modes.mouseTracking && s.modes.mousePixels ? s : false;
-  }, "SGR-Pixels mouse capture enabled");
-  await term.press("Escape");
-  await term.waitForTextGone("Mouse capture enabled");
-}
-
 async function runCommand(term: TerminalHarness, cmd: string): Promise<void> {
   await term.press(":");
   await term.waitForText("Execute Command");
@@ -191,7 +180,7 @@ describe("command coverage and input edge cases E2E", () => {
           await term.waitForText("InputEdge");
 
           // Focus #edge-input and verify Cmd+A/C/V/Z forward with metaKey in INSERT mode.
-          await enableMouseCapture(term);
+          await term.waitForMouseCapture();
           await term.mouseClick({ xPx: 100, yPx: 38 });
           await term.waitForText("INSERT");
           await term.waitForText("focus:in");
@@ -237,7 +226,7 @@ describe("command coverage and input edge cases E2E", () => {
           await term.waitForText("InputEdge", 15_000);
           await term.waitForPixel(400, 240, [242, 242, 242], 20, 15_000);
 
-          await enableMouseCapture(term);
+          await term.waitForMouseCapture();
           await term.mouseClick({ xPx: 100, yPx: 38 });
           await term.waitForText("focus:in");
 

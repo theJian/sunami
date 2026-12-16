@@ -1,0 +1,321 @@
+use anyhow::Result;
+use sunami_proto::{
+    BufferId, EngineInputEvent, MouseButton, MouseEvent, MouseEventKind, PaneId, RuntimeGen,
+    ViewportSpec, WindowId,
+};
+
+use super::{AppEffect, BrowserApp, EngineAdapter, PaneTarget, PromptOutcome};
+use crate::pane::map_mouse_to_viewport;
+use crate::prompt::{PromptActionKind, PromptCandidate, PromptKind, PromptSession};
+
+const SCROLL_ROWS: isize = 3;
+
+pub(super) fn page_menu(
+    buffer_id: BufferId,
+    runtime_gen: RuntimeGen,
+    link: String,
+    selection: String,
+    editable: bool,
+) -> PromptSession {
+    let mut items = Vec::new();
+    let mut add = |id: &str, label: &str, value: &str| {
+        items.push(PromptCandidate {
+            id: id.into(),
+            primary: label.into(),
+            secondary: if id == "open-link" {
+                value.into()
+            } else {
+                String::new()
+            },
+            source_label: "Page".into(),
+            hint_code: None,
+            payload: value.into(),
+        });
+    };
+    if !selection.is_empty() {
+        add("copy-selection", "Copy selection", &selection);
+    }
+    if editable {
+        add("paste", "Paste", "");
+    }
+    if !link.is_empty() {
+        if url::Url::parse(&link).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+            add("open-link", "Open link in background", &link);
+        }
+        add("copy-link", "Copy link address", &link);
+    }
+    add("copy-url", "Copy page address", "");
+    add("history-backwards", "Back", "");
+    add("history-forwards", "Forward", "");
+    add("reload-current-buffer", "Reload", "");
+    PromptSession::new(
+        PromptKind::PageMenu {
+            buffer_id,
+            runtime_gen,
+        },
+        "Page menu",
+        "",
+        items,
+        PromptActionKind::PageMenu,
+        vec![],
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Page {
+    pane: PaneId,
+    buffer: BufferId,
+    generation: RuntimeGen,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Pointer {
+    page: Option<Page>,
+    pressed: Vec<MouseButton>,
+    internal_row: Option<(PaneId, usize)>,
+}
+
+impl Pointer {
+    pub(super) fn over_page(&self, buffer: BufferId, generation: RuntimeGen) -> bool {
+        self.page
+            .is_some_and(|page| page.buffer == buffer && page.generation == generation)
+    }
+}
+
+impl<E: EngineAdapter> BrowserApp<E> {
+    pub(super) async fn run_page_menu_item(
+        &mut self,
+        window_id: WindowId,
+        buffer: BufferId,
+        generation: RuntimeGen,
+        item: &PromptCandidate,
+    ) -> Result<Vec<AppEffect>> {
+        let mut effects = Vec::new();
+        let value = item.payload.as_str().unwrap_or_default();
+        match item.id.as_str() {
+            "copy-selection" | "copy-link" => {
+                self.copy_to_clipboard(window_id, value.into(), &mut effects);
+                self.set_echo(window_id, "Copied to clipboard");
+            }
+            "open-link" => {
+                let context = self.buffers[&buffer].context.clone();
+                return Ok(self
+                    .open_urls_at(None, vec![value.into()], context)
+                    .await?
+                    .1);
+            }
+            "paste" => {
+                let text = self.read_clipboard();
+                self.engine.insert_text(buffer, generation, &text).await?;
+            }
+            command => {
+                let target = self.focused_command_target(window_id);
+                return self.execute_command_effects(target, command, &[]).await;
+            }
+        }
+        Ok(effects)
+    }
+
+    pub(super) async fn leave_page(&mut self, window_id: WindowId) {
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            let pointer = std::mem::take(&mut win.pointer);
+            if let Some(page) = pointer.page {
+                let _ = self
+                    .engine
+                    .send_input(page.buffer, page.generation, EngineInputEvent::MouseLeave)
+                    .await;
+            }
+        }
+    }
+
+    pub async fn handle_mouse_input(
+        &mut self,
+        window_id: WindowId,
+        mouse: MouseEvent,
+    ) -> Result<Vec<AppEffect>> {
+        use MouseEventKind::{Down, Drag, Move, Up, Wheel};
+
+        let Some(win) = self.windows.get_mut(&window_id) else {
+            return Ok(vec![]);
+        };
+        if !win.mouse_enabled {
+            return Ok(vec![]);
+        }
+
+        let mut effects = Vec::new();
+        if mouse.kind == Down {
+            win.pending_chord.clear();
+            if win.echo_message.take().is_some() {
+                effects.push(AppEffect::RenderWindow(window_id));
+            }
+        }
+        let row = mouse.y_px / u32::from(win.cell_h.max(1));
+        let status_row = u32::from(win.rows.saturating_sub(1));
+        let scroll = match mouse.button {
+            MouseButton::WheelUp => -SCROLL_ROWS,
+            MouseButton::WheelDown => SCROLL_ROWS,
+            _ => 0,
+        };
+        let hit = win.pane_tree.pane_at_pixel(mouse.x_px, mouse.y_px);
+        let capture = win.pointer.page.filter(|_| !win.pointer.pressed.is_empty());
+        if let Some(page) = win.pointer.page
+            && (capture.is_none() || mouse.kind == Up)
+            && hit
+                .is_none_or(|p| p.id != page.pane || p.target != PaneTarget::WebBuffer(page.buffer))
+        {
+            effects.push(AppEffect::SetPointerShape {
+                window_id,
+                cursor: "default".into(),
+            });
+        }
+        if let Some(page) = capture
+            && (mouse.kind == Move
+                || mouse.kind == Up && hit.is_none_or(|p| p.id != page.pane)
+                || win
+                    .pane_tree
+                    .root
+                    .find_leaf(page.pane)
+                    .is_none_or(|p| p.target != PaneTarget::WebBuffer(page.buffer))
+                || self
+                    .buffers
+                    .get(&page.buffer)
+                    .and_then(|b| b.active_runtime)
+                    != Some(page.generation))
+        {
+            self.leave_page(window_id).await;
+            return Ok(effects);
+        }
+
+        if capture.is_none()
+            && let Some(prompt) = &mut win.prompt
+        {
+            let top = status_row.saturating_sub(u32::from(prompt.desired_rows()));
+            if row >= top && row < status_row {
+                if mouse.kind == Wheel && scroll != 0 {
+                    prompt.scroll_rows(scroll);
+                    effects.push(AppEffect::RenderWindow(window_id));
+                } else if row > top
+                    && let Some(outcome) =
+                        prompt.mouse_on_row((row - top - 1) as usize, mouse.kind, mouse.button)
+                {
+                    return self.process_prompt_outcome(window_id, outcome).await;
+                }
+                return Ok(effects);
+            }
+            if mouse.kind == Down
+                && (prompt.kind.page_owner().is_none()
+                    || matches!(prompt.kind, PromptKind::PageMenu { .. }))
+            {
+                return self
+                    .process_prompt_outcome(window_id, PromptOutcome::Cancelled)
+                    .await;
+            }
+            if mouse.kind != Wheel || prompt.kind.page_owner().is_some() {
+                return Ok(effects);
+            }
+        }
+
+        // A drag belongs to its original page, even across a divider or over the status bar.
+        let pane = match capture {
+            Some(page) => win.pane_tree.root.find_leaf(page.pane),
+            None => hit,
+        };
+        let Some(pane) = pane else {
+            self.leave_page(window_id).await;
+            if row == status_row && mouse.kind == Down && mouse.button == MouseButton::Left {
+                let target = self.focused_command_target(window_id);
+                return self
+                    .execute_command_effects(target, "set-url-prefill", &[])
+                    .await;
+            }
+            return Ok(effects);
+        };
+        let pane_id = pane.id;
+        let target = pane.target.clone();
+        let pane_px = pane.pixel_rect;
+        let cell_h = win.cell_h.max(1);
+        let dpr = win.dpr;
+        if matches!(target, PaneTarget::WebBuffer(_))
+            && matches!(mouse.kind, Drag | Up)
+            && !win.pointer.pressed.contains(&mouse.button)
+        {
+            return Ok(effects);
+        }
+        if win.pointer.page.is_some_and(|page| {
+            page.pane != pane_id || target != PaneTarget::WebBuffer(page.buffer)
+        }) {
+            self.leave_page(window_id).await;
+        }
+
+        if mouse.kind == Down
+            && let Some(win) = self.windows.get_mut(&window_id)
+            && (win.pane_tree.focused_pane != pane_id
+                || matches!(target, PaneTarget::WebBuffer(id)
+                    if !self.viewport_owners.is_owner(id, window_id, pane_id)))
+        {
+            win.pane_tree.focused_pane = pane_id;
+            if let PaneTarget::WebBuffer(bid) = target {
+                win.last_focused_web_buffer = Some(bid);
+                self.viewport_owners.set_owner(bid, window_id, pane_id);
+                self.ensure_pane_buffer_awake(window_id, pane_id).await?;
+            }
+            effects.push(AppEffect::RenderWindow(window_id));
+        }
+
+        match target {
+            PaneTarget::WebBuffer(bid) => {
+                let Some(generation) = self.buffers.get(&bid).and_then(|b| b.active_runtime) else {
+                    return Ok(effects);
+                };
+                let pointer = &mut self.windows.get_mut(&window_id).unwrap().pointer;
+                pointer.page = Some(Page {
+                    pane: pane_id,
+                    buffer: bid,
+                    generation,
+                });
+                if mouse.kind == Down && !pointer.pressed.contains(&mouse.button) {
+                    pointer.pressed.push(mouse.button);
+                } else if mouse.kind == Up {
+                    pointer.pressed.retain(|b| *b != mouse.button);
+                }
+                let viewport = self
+                    .applied_viewports
+                    .get(&bid)
+                    .and_then(|state| state.owner.map(|(_, _, spec)| spec))
+                    .unwrap_or(ViewportSpec {
+                        width_px: pane_px.width,
+                        height_px: pane_px.height,
+                        dpr,
+                    });
+                let mouse = map_mouse_to_viewport(mouse, pane_px, viewport);
+                self.engine
+                    .send_input(bid, generation, EngineInputEvent::Mouse { mouse })
+                    .await?;
+            }
+            PaneTarget::InternalBuffer(_) => {
+                if mouse.kind == Wheel && scroll != 0 {
+                    self.move_internal_row(window_id, pane_id, scroll, true);
+                    effects.push(AppEffect::RenderWindow(window_id));
+                } else if matches!(mouse.kind, Down | Up) && mouse.button == MouseButton::Left {
+                    let line = (mouse.y_px - pane_px.y) / u32::from(cell_h);
+                    let win = self.windows.get_mut(&window_id).unwrap();
+                    let leaf = win.pane_tree.focused_leaf_mut();
+                    let hit = (line > 0 && pane_id == leaf.id)
+                        .then(|| (pane_id, leaf.internal_scroll + line as usize - 1));
+                    if mouse.kind == Down {
+                        win.pointer.internal_row = hit;
+                    } else if win.pointer.internal_row.take() == hit
+                        && let Some((_, index)) = hit
+                    {
+                        leaf.internal_selected = index;
+                        self.activate_internal_row(window_id, "internal-activate", &mut effects)
+                            .await?;
+                        self.clamp_internal_selection(window_id);
+                        effects.push(AppEffect::RenderWindow(window_id));
+                    }
+                }
+            }
+        }
+        Ok(effects)
+    }
+}

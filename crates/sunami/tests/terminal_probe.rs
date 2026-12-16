@@ -288,7 +288,7 @@ fn pty_probing_ghostty_kitty_and_inline_fallback() {
             },
         );
         let (guard, metrics, caps, pending) =
-            TerminalGuard::enter_with_fds(pty.slave, pty.slave, false).unwrap();
+            TerminalGuard::enter_with_fds(pty.slave, pty.slave).unwrap();
         assert_eq!(metrics.cell_w, 16);
         assert_eq!(metrics.cell_h, 34);
         assert_eq!(metrics.xpixel, 80 * 16);
@@ -328,7 +328,7 @@ fn pty_probing_ghostty_kitty_and_inline_fallback() {
             },
         );
         let (guard, _metrics, caps, pending) =
-            TerminalGuard::enter_with_fds(pty.slave, pty.slave, false).unwrap();
+            TerminalGuard::enter_with_fds(pty.slave, pty.slave).unwrap();
         assert_eq!(caps.identity, TerminalIdentity::Kitty { version: (0, 48, 1) });
         assert!(caps.identity.transient_images());
         assert_eq!(caps.transport, GraphicsTransport::Shared);
@@ -354,7 +354,7 @@ fn pty_probing_ghostty_kitty_and_inline_fallback() {
             },
         );
         let (guard, _metrics, caps, _) =
-            TerminalGuard::enter_with_fds(pty.slave, pty.slave, false).unwrap();
+            TerminalGuard::enter_with_fds(pty.slave, pty.slave).unwrap();
         assert_eq!(caps.identity, TerminalIdentity::WezTerm);
         assert_eq!(caps.transport, GraphicsTransport::Inline);
         assert!(!caps.kitty_keyboard);

@@ -48,7 +48,8 @@ export interface MouseEvent {
 export type EngineInputEvent =
   | { type: "key_down"; code: KeyCode; modifiers: Modifiers; repeat: boolean }
   | { type: "key_up"; code: KeyCode; modifiers: Modifiers }
-  | { type: "mouse"; mouse: MouseEvent };
+  | { type: "mouse"; mouse: MouseEvent }
+  | { type: "mouse_leave" };
 
 export interface ViewportSpec {
   width_px: number;
@@ -188,6 +189,15 @@ export type EngineEvent =
       error: string | null;
     }
   | { type: "title_updated"; buffer_id: number; runtime_gen: number; title: string }
+  | { type: "cursor_changed"; buffer_id: number; runtime_gen: number; cursor: string }
+  | {
+      type: "context_menu_requested";
+      buffer_id: number;
+      runtime_gen: number;
+      link_url: string;
+      selection: string;
+      editable: boolean;
+    }
   | {
       type: "open_popup_requested";
       popup_id?: number;

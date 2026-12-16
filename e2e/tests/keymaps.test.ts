@@ -103,8 +103,7 @@ describe("sunami keymaps E2E", () => {
         await term.waitForPixel(500, 240, [242, 242, 242], 20, 15_000);
 
         // Mouse click on <input id="txt"> triggers editable auto-insert.
-        await term.press("alt+m");
-        await term.waitForText("[M]");
+        await term.waitForMouseCapture();
         await term.mouseClick({ xPx: 160, yPx: 46 });
         await term.waitForText("INSERT");
 

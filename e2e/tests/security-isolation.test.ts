@@ -13,17 +13,6 @@ afterAll(() => {
   fixtures.close();
 });
 
-async function enableMouseCapture(term: TerminalHarness): Promise<void> {
-  await term.press("alt+m");
-  await term.waitForText("[M]");
-  await term.waitFor(async () => {
-    const s = await term.screen();
-    return s.modes.mouseTracking && s.modes.mousePixels ? s : false;
-  }, "SGR-Pixels mouse capture enabled");
-  await term.press("Escape");
-  await term.waitForTextGone("Mouse capture enabled");
-}
-
 async function runCommand(term: TerminalHarness, cmd: string): Promise<void> {
   await term.press(":");
   await term.waitForText("Execute Command");
@@ -239,7 +228,7 @@ describe("browser security and storage isolation E2E", () => {
           await term.waitForPixel(500, 240, [34, 68, 102], 20, 15_000);
 
           // Real mouse click on target="_blank" link has Chromium user activation and opens background buffer.
-          await enableMouseCapture(term);
+          await term.waitForMouseCapture();
           await term.mouseClick({ xPx: 100, yPx: 35 });
           await term.waitFor(
             async () => ((await session.daemonStatus()).buffers === 2 ? true : false),

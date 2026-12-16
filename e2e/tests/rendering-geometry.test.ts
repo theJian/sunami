@@ -13,17 +13,6 @@ afterAll(() => {
   fixtures.close();
 });
 
-async function enableMouseCapture(term: TerminalHarness): Promise<void> {
-  await term.press("alt+m");
-  await term.waitForText("[M]");
-  await term.waitFor(async () => {
-    const s = await term.screen();
-    return s.modes.mouseTracking && s.modes.mousePixels ? s : false;
-  }, "SGR-Pixels mouse capture enabled");
-  await term.press("Escape");
-  await term.waitForTextGone("Mouse capture enabled");
-}
-
 async function expectCleanTerminalRestore(term: TerminalHarness): Promise<void> {
   const after = await term.screen();
   expect(after.modes.altScreen).toBe(false);
@@ -116,7 +105,7 @@ describe("viewport rendering geometry and HiDPI E2E", () => {
           await term.waitForPixel(400, 240, [230, 50, 30], 20, 15_000);
           await term.waitForPixel(80, 80, [30, 100, 230], 20, 15_000);
 
-          await enableMouseCapture(term);
+          await term.waitForMouseCapture();
           await term.mouseClick({ xPx: 80, yPx: 80 });
 
           await term.waitForPixel(80, 80, [34, 170, 68], 20);
@@ -170,7 +159,7 @@ describe("viewport rendering geometry and HiDPI E2E", () => {
           await term.waitForPixel(400, 240, [230, 50, 30], 20, 15_000);
           await term.waitForPixel(160, 100, [30, 100, 230], 20, 15_000);
 
-          await enableMouseCapture(term);
+          await term.waitForMouseCapture();
           await term.mouseClick({ xPx: 160, yPx: 100 });
           await term.waitForPixel(400, 240, [34, 170, 68], 20);
 
@@ -181,7 +170,8 @@ describe("viewport rendering geometry and HiDPI E2E", () => {
           await term.waitForText("scroll:0");
           await term.waitForPixel(400, 240, [230, 50, 30], 20);
 
-          await term.mouseWheel("down", 8, { xPx: 400, yPx: 240 });
+          await term.mouseWheel("down", 10, { xPx: 400, yPx: 240 });
+          await term.waitForText("scroll:400");
           await term.waitForPixel(400, 240, [30, 150, 230], 20);
 
           await term.type("ZQ");
@@ -217,7 +207,7 @@ describe("viewport rendering geometry and HiDPI E2E", () => {
         await term.waitForPixel(440, 230, [230, 50, 30], 20, 15_000);
         await term.waitForPixel(880, 460, [30, 100, 230], 20, 15_000);
 
-        await enableMouseCapture(term);
+        await term.waitForMouseCapture();
 
         await term.mouseClick({ xPx: 440, yPx: 230 });
         await term.waitForText("dpr:miss:");

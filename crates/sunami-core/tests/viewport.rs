@@ -182,6 +182,59 @@ fn mouse(kind: MouseEventKind, x_px: u32, y_px: u32) -> MouseEvent {
     }
 }
 
+#[tokio::test]
+async fn disabled_window_ignores_late_mouse_input_and_does_not_take_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(&dir);
+    let first = attach(&mut app, 80).await;
+    let second = attach(&mut app, 100).await;
+    assert!(app.windows[&first].mouse_enabled);
+    app.run_named_command(Some(first), None, "toggle-mouse-mode", &[])
+        .await
+        .unwrap();
+    assert!(!app.windows[&first].mouse_enabled);
+    assert!(app.windows[&second].mouse_enabled);
+    app.engine.clear_calls();
+    for kind in [
+        MouseEventKind::Down,
+        MouseEventKind::Drag,
+        MouseEventKind::Up,
+        MouseEventKind::Wheel,
+    ] {
+        let effects = app
+            .handle_mouse_input(first, mouse(kind, 30, 40))
+            .await
+            .unwrap();
+        assert!(effects.is_empty());
+    }
+    assert!(app.engine.calls().is_empty());
+    assert_owner(&app, second);
+}
+
+#[tokio::test]
+async fn focus_loss_releases_the_button_and_discards_orphan_drag_and_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(&dir);
+    let win = attach(&mut app, 80).await;
+    app.handle_mouse_input(win, mouse(MouseEventKind::Down, 10, 10))
+        .await
+        .unwrap();
+    app.engine.clear_calls();
+    app.focus_window(win, false).await.unwrap();
+    assert!(matches!(
+        app.engine.calls().as_slice(),
+        [MockCall::SendInput { .. }]
+    ));
+    app.focus_window(win, true).await.unwrap();
+    app.engine.clear_calls();
+    for kind in [MouseEventKind::Drag, MouseEventKind::Up] {
+        app.handle_mouse_input(win, mouse(kind, 50, 50))
+            .await
+            .unwrap();
+    }
+    assert!(app.engine.calls().is_empty());
+}
+
 #[test]
 fn mouse_maps_scaled_placement_to_owners_css_coordinates() {
     let pane = PixelRect {

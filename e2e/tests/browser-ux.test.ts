@@ -15,19 +15,6 @@ afterAll(() => {
   fixtures.close();
 });
 
-async function enableMouseCapture(
-  term: TerminalHarness,
-  expectPixels: boolean,
-): Promise<void> {
-  await term.press("alt+m");
-  await term.waitForText("[M]");
-  await term.waitFor(async () => {
-    const s = await term.screen();
-    if (!s.modes.mouseTracking) return false;
-    return expectPixels ? s.modes.mousePixels : s.modes.mouseSgr && !s.modes.mousePixels;
-  }, expectPixels ? "SGR-Pixels mouse capture enabled after alt+m" : "SGR-Cells mouse capture enabled after alt+m");
-}
-
 async function expectCleanTerminalRestore(term: TerminalHarness): Promise<void> {
   const after = await term.screen();
   expect(after.modes.altScreen).toBe(false);
@@ -54,9 +41,9 @@ describe("sunami browser UX E2E", () => {
 
         const initial = await term.screen();
         expect(initial.modes.kittyKeyboard).toBeGreaterThan(0);
-        expect(initial.modes.mouseTracking).toBe(false);
+        expect(initial.modes.mouseTracking).toBe(true);
 
-        await enableMouseCapture(term, true);
+        await term.waitForMouseCapture();
 
         await term.mouseClick({ xPx: 160, yPx: 100 });
         await term.waitForPixel(400, 240, [34, 170, 68], 20);
@@ -116,9 +103,11 @@ describe("sunami browser UX E2E", () => {
 
         await term.waitForPixel(400, 240, [230, 50, 30], 20, 15_000);
 
-        await enableMouseCapture(term, true);
+        await term.waitForMouseCapture();
 
-        await term.mouseWheel("down", 8, { xPx: 400, yPx: 240 });
+        await term.mouseWheel("down", 1, { xPx: 400, yPx: 240 });
+        await term.waitForText("scroll:40");
+        await term.mouseWheel("down", 10, { xPx: 400, yPx: 240 });
         await term.waitForPixel(400, 240, [30, 150, 230], 20);
 
         await term.type("ZQ");
@@ -148,10 +137,10 @@ describe("sunami browser UX E2E", () => {
 
         const initial = await term.screen();
         expect(initial.modes.kittyKeyboard).toBe(0);
-        expect(initial.modes.mouseTracking).toBe(false);
+        expect(initial.modes.mouseTracking).toBe(true);
         expect(initial.modes.mousePixels).toBe(false);
 
-        await enableMouseCapture(term, false);
+        await term.waitForMouseCapture(false);
 
         await term.mouseClick({ col: 16, row: 5 });
         await term.waitForPixel(400, 240, [34, 170, 68], 20);

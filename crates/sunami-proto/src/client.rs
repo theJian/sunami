@@ -5,7 +5,7 @@ use crate::types::{
     PaneId, PixelRect, RuntimeGen, StorageContext, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Requests sent from a `sunami` TTY/CLI client to `sunamid`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +94,9 @@ pub enum DaemonEvent {
     },
     SetMouseCapture {
         enabled: bool,
+    },
+    SetPointerShape {
+        cursor: String,
     },
     CommandResult {
         ok: bool,

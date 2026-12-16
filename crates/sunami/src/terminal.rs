@@ -105,6 +105,7 @@ impl TerminalCapabilities {
 }
 
 pub(crate) const CLEAR_PROGRESS: &str = "\x1b]9;4;0\x1b\\";
+const RESTORE_POINTER: &[u8] = b"\x1b]22;text\x1b\\";
 
 struct RestoreState {
     read_fd: RawFd,
@@ -112,6 +113,7 @@ struct RestoreState {
     orig: libc::termios,
     kitty_keyboard: bool,
     native_progress: bool,
+    pointer_active: bool,
     wrapper: Wrapper,
 }
 
@@ -142,6 +144,9 @@ pub fn restore_terminal_now() {
         if state.native_progress {
             seq.extend_from_slice(CLEAR_PROGRESS.as_bytes());
         }
+        if state.pointer_active {
+            seq.extend_from_slice(RESTORE_POINTER);
+        }
         seq.extend_from_slice(&state.wrapper.wrap(b"\x1b_Ga=d,d=A,q=2\x1b\\"));
         seq.extend_from_slice(b"\x1b[?1049l\x1b[?25h");
         let _ = write_all_fd(state.write_fd, &seq);
@@ -161,32 +166,28 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    pub fn enter(
-        mouse_on_start: bool,
-    ) -> Result<(Self, TerminalMetrics, TerminalCapabilities, Vec<u8>)> {
+    pub fn enter() -> Result<(Self, TerminalMetrics, TerminalCapabilities, Vec<u8>)> {
         if let Ok(tty) = std::fs::File::options().read(true).write(true).open("/dev/tty") {
             let fd = tty.as_raw_fd();
-            Self::enter_with_fds_inner(fd, fd, Some(tty), mouse_on_start)
+            Self::enter_with_fds_inner(fd, fd, Some(tty))
         } else {
             let read_fd = io::stdin().as_raw_fd();
             let write_fd = io::stdout().as_raw_fd();
-            Self::enter_with_fds_inner(read_fd, write_fd, None, mouse_on_start)
+            Self::enter_with_fds(read_fd, write_fd)
         }
     }
 
     pub fn enter_with_fds(
         read_fd: RawFd,
         write_fd: RawFd,
-        mouse_on_start: bool,
     ) -> Result<(Self, TerminalMetrics, TerminalCapabilities, Vec<u8>)> {
-        Self::enter_with_fds_inner(read_fd, write_fd, None, mouse_on_start)
+        Self::enter_with_fds_inner(read_fd, write_fd, None)
     }
 
     fn enter_with_fds_inner(
         read_fd: RawFd,
         write_fd: RawFd,
         owned_tty: Option<std::fs::File>,
-        mouse_on_start: bool,
     ) -> Result<(Self, TerminalMetrics, TerminalCapabilities, Vec<u8>)> {
         RESTORED.store(false, Ordering::SeqCst);
 
@@ -207,6 +208,7 @@ impl TerminalGuard {
             orig,
             kitty_keyboard: false,
             native_progress: false,
+            pointer_active: false,
             wrapper,
         });
 
@@ -273,7 +275,7 @@ impl TerminalGuard {
         let mouse_pixels = if wrapper.relayed() {
             false
         } else {
-            probe_mouse_pixels(read_fd, write_fd, mouse_on_start, &mut pending)?
+            probe_mouse_pixels(read_fd, write_fd, &mut pending)?
         };
 
         let caps = TerminalCapabilities {
@@ -290,10 +292,6 @@ impl TerminalGuard {
             s.native_progress = caps.native_progress();
         }
         guard.caps = caps;
-
-        if mouse_on_start {
-            guard.set_mouse_capture(true)?;
-        }
 
         Ok((guard, metrics, caps, pending))
     }
@@ -317,7 +315,36 @@ impl TerminalGuard {
             (false, true) => b"\x1b[?1000;1002;1003;1006;1016l",
             (false, false) => b"\x1b[?1000;1002;1003;1006l",
         };
-        write_all_fd(self.write_fd, seq)
+        write_all_fd(self.write_fd, seq)?;
+        if !self.caps.wrapper.relayed()
+            && matches!(self.caps.identity, TerminalIdentity::Ghostty { .. } | TerminalIdentity::Kitty { .. })
+            && let Some(state) = ORIG_TERMIOS.lock().unwrap().as_mut()
+            && state.pointer_active != enabled
+        {
+            state.pointer_active = enabled;
+            write_all_fd(self.write_fd, if enabled { b"\x1b]22;default\x1b\\" } else { RESTORE_POINTER })?;
+        }
+        Ok(())
+    }
+
+    pub fn set_pointer_shape(&self, cursor: &str) -> Result<()> {
+        if !ORIG_TERMIOS.lock().unwrap().as_ref().is_some_and(|state| state.pointer_active) {
+            return Ok(());
+        }
+        // Chromium calls the link cursor "hand" and the ordinary arrow "pointer".
+        let shape = match cursor {
+            "hand" => "pointer",
+            "col-resize" => "ew-resize",
+            "row-resize" => "ns-resize",
+            "nodrop" => "no-drop",
+            "text" | "vertical-text" | "crosshair" | "move" | "grab" | "grabbing"
+            | "not-allowed" | "help" | "wait" | "progress" | "copy" | "alias" | "cell"
+            | "zoom-in" | "zoom-out" | "context-menu" | "ew-resize" | "ns-resize"
+            | "e-resize" | "w-resize" | "n-resize" | "s-resize" | "ne-resize" | "nw-resize"
+            | "se-resize" | "sw-resize" | "nesw-resize" | "nwse-resize" => cursor,
+            _ => "default",
+        };
+        write_all_fd(self.write_fd, format!("\x1b]22;{shape}\x1b\\").as_bytes())
     }
 
     pub fn metrics(&self) -> Result<TerminalMetrics> {
@@ -723,7 +750,6 @@ fn probe_kitty_keyboard(
 fn probe_mouse_pixels(
     read_fd: RawFd,
     write_fd: RawFd,
-    keep_enabled: bool,
     pending: &mut Vec<u8>,
 ) -> Result<bool> {
     // Enable 1016 temporarily so supporting terminals answer `;1$y` or `;3$y`.
@@ -741,9 +767,7 @@ fn probe_mouse_pixels(
     if supported {
         consume_trailing_da1(read_fd, pending);
     }
-    if !keep_enabled {
-        write_all_fd(write_fd, b"\x1b[?1016l")?;
-    }
+    write_all_fd(write_fd, b"\x1b[?1016l")?;
     Ok(supported)
 }
 

@@ -7,7 +7,7 @@ use chrono::Utc;
 use sunami_proto::{
     BufferId, BufferLifecycle, Direction, DownloadState, EngineEvent, EngineInputEvent,
     HistoryNodeId, InputMode, InternalBufferKind, JsDialogKind, KeyEvent, KeyEventKind,
-    MouseButton, MouseEvent, MouseEventKind, PaneContentSnapshot, PaneId,
+    PaneContentSnapshot, PaneId,
     PaneRenderSnapshot, PixelRect, RuntimeGen, SplitAxis, StatusBarSnapshot, StorageContext,
     ViewportSpec, WindowId, WindowRenderSnapshot,
 };
@@ -30,6 +30,7 @@ use crate::session::{SavedBuffer, SavedPane, SavedWindow, SessionSnapshot, Sessi
 use crate::storage::{DownloadRecord, SqliteStore};
 
 mod hints;
+mod mouse;
 pub use hints::HintQuery;
 
 #[derive(Clone, Copy)]
@@ -59,6 +60,7 @@ pub struct WindowState {
     queued_prompts: VecDeque<PromptSession>,
     pub pending_chord: Vec<KeyStroke>,
     pub mouse_enabled: bool,
+    pointer: mouse::Pointer,
     pub echo_message: Option<String>,
     pub focused: bool,
     pub default_context: StorageContext,
@@ -100,6 +102,10 @@ pub enum AppEffect {
     SetMouseCapture {
         window_id: WindowId,
         enabled: bool,
+    },
+    SetPointerShape {
+        window_id: WindowId,
+        cursor: String,
     },
     ReconnectSsh {
         window_id: WindowId,
@@ -338,6 +344,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             queued_prompts: VecDeque::new(),
             pending_chord: Vec::new(),
             mouse_enabled: self.config.mouse.enabled_on_start,
+            pointer: mouse::Pointer::default(),
             echo_message: None,
             focused: true,
             default_context: context,
@@ -388,6 +395,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     pub async fn detach_window(&mut self, window_id: WindowId) -> Result<()> {
+        self.leave_page(window_id).await;
         self.cancel_page_requests(Some(window_id), None, true).await;
         self.windows.remove(&window_id);
         self.viewport_owners.remove_window(window_id);
@@ -397,6 +405,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
 
     pub async fn focus_window(&mut self, window_id: WindowId, focused: bool) -> Result<()> {
         if !focused {
+            self.leave_page(window_id).await;
             self.cancel_window_hints(window_id);
         }
         if let Some(win) = self.windows.get_mut(&window_id) {
@@ -546,7 +555,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     viewport: vp,
                     permission_profile,
                     allowed_permissions,
-                    clean_user_agent: self.config.general.clean_user_agent,
+                    user_agent: self.config.general.configured_user_agent().map(str::to_owned),
                     gpu_osr: self.config.general.gpu_osr,
                     max_fps: self.config.general.max_fps,
                     blocker_enabled,
@@ -866,64 +875,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
         Ok(vec![])
     }
 
-    pub async fn handle_mouse_input(
-        &mut self,
-        window_id: WindowId,
-        mouse: MouseEvent,
-    ) -> Result<Vec<AppEffect>> {
-        let Some((clicked_pane_id, target, pane_px, dpr)) = self.windows.get(&window_id).and_then(|w| {
-            let p = w.pane_tree.pane_at_pixel(mouse.x_px, mouse.y_px)?;
-            Some((p.id, p.target.clone(), p.pixel_rect, w.dpr))
-        }) else {
-            return Ok(vec![]);
-        };
-
-        let mut effects = Vec::new();
-        if mouse.kind == MouseEventKind::Down
-            && let Some(win) = self.windows.get_mut(&window_id)
-            && (win.pane_tree.focused_pane != clicked_pane_id
-                || matches!(target, PaneTarget::WebBuffer(id)
-                    if !self.viewport_owners.is_owner(id, window_id, clicked_pane_id)))
-        {
-            win.pane_tree.focused_pane = clicked_pane_id;
-            if let PaneTarget::WebBuffer(bid) = target {
-                win.last_focused_web_buffer = Some(bid);
-                self.viewport_owners
-                    .set_owner(bid, window_id, clicked_pane_id);
-                self.ensure_pane_buffer_awake(window_id, clicked_pane_id).await?;
-            }
-            effects.push(AppEffect::RenderWindow(window_id));
-        }
-
-        match target {
-            PaneTarget::WebBuffer(bid) => {
-                if let Some(rg) = self.buffers.get(&bid).and_then(|b| b.active_runtime) {
-                    let viewport = self.applied_viewports.get(&bid)
-                        .and_then(|state| state.owner.map(|(_, _, spec)| spec))
-                        .unwrap_or(ViewportSpec { width_px: pane_px.width, height_px: pane_px.height, dpr });
-                    let scaled = crate::pane::map_mouse_to_viewport(mouse, pane_px, viewport);
-                    self.engine
-                        .send_input(bid, rg, EngineInputEvent::Mouse { mouse: scaled })
-                        .await?;
-                }
-            }
-            PaneTarget::InternalBuffer(_) => {
-                if mouse.kind == MouseEventKind::Wheel {
-                    let delta = match mouse.button {
-                        MouseButton::WheelUp => -3isize,
-                        MouseButton::WheelDown => 3isize,
-                        _ => 0,
-                    };
-                    if delta != 0 {
-                        self.move_internal_selection(window_id, delta);
-                        effects.push(AppEffect::RenderWindow(window_id));
-                    }
-                }
-            }
-        }
-        Ok(effects)
-    }
-
     async fn handle_prompt_key(
         &mut self,
         window_id: WindowId,
@@ -1141,6 +1092,16 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     }
                 }
                 self.buffer_list_changed(&mut effects);
+            }
+            PromptActionKind::PageMenu => {
+                if let PromptKind::PageMenu { buffer_id, runtime_gen } = kind
+                    && let Some(item) = targets.first()
+                    && self.focused_web_buffer_id(window_id) == Some(buffer_id)
+                    && self.buffers.get(&buffer_id).is_some_and(|b| b.accept_event(runtime_gen))
+                {
+                    let mut actions = self.run_page_menu_item(window_id, buffer_id, runtime_gen, item).await?;
+                    effects.append(&mut actions);
+                }
             }
             PromptActionKind::RunCommand => {
                 if let Some(t) = targets.first()
@@ -1848,6 +1809,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             "toggle-mouse-mode" => {
+                self.leave_page(window_id).await;
                 if let Some(win) = self.windows.get_mut(&window_id) {
                     win.mouse_enabled = !win.mouse_enabled;
                     let enabled = win.mouse_enabled;
@@ -2635,6 +2597,25 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
                 self.mark_windows_showing_buffer(buffer_id, &mut effects);
             }
+            EngineEvent::CursorChanged { buffer_id, runtime_gen, cursor } => {
+                for (&window_id, win) in &self.windows {
+                    if win.mouse_enabled && win.prompt.is_none() && win.pointer.over_page(buffer_id, runtime_gen) {
+                        effects.push(AppEffect::SetPointerShape { window_id, cursor: cursor.clone() });
+                    }
+                }
+            }
+            EngineEvent::ContextMenuRequested { buffer_id, runtime_gen, link_url, selection, editable } => {
+                if let Some(wid) = self.window_showing_buffer(buffer_id)
+                    && self.buffers.get(&buffer_id).is_some_and(|b| b.accept_event(runtime_gen))
+                    && self.focused_web_buffer_id(wid) == Some(buffer_id)
+                    && self.windows[&wid].prompt.is_none()
+                    && self.windows[&wid].mouse_enabled
+                {
+                    let menu = mouse::page_menu(buffer_id, runtime_gen, link_url, selection, editable);
+                    self.install_prompt(wid, menu);
+                    effects.push(AppEffect::RenderWindow(wid));
+                }
+            }
             EngineEvent::OpenPopupRequested {
                 parent_buffer_id, runtime_gen, popup_id, url, disposition, ..
             } => {
@@ -3335,11 +3316,20 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     fn move_internal_selection(&mut self, window_id: WindowId, delta: isize) {
+        if let Some(win) = self.windows.get(&window_id) {
+            self.move_internal_row(window_id, win.pane_tree.focused_pane, delta, false);
+        }
+    }
+
+    fn move_internal_row(&mut self, window_id: WindowId, pane_id: PaneId, delta: isize, scroll: bool) {
         let all_bufs: Vec<&WebBuffer> = self.buffers.values().collect();
         let Some(win) = self.windows.get_mut(&window_id) else {
             return;
         };
-        let PaneTarget::InternalBuffer(kind) = win.pane_tree.focused_leaf().target else {
+        let Some(leaf) = win.pane_tree.root.find_leaf_mut(pane_id) else {
+            return;
+        };
+        let PaneTarget::InternalBuffer(kind) = leaf.target else {
             return;
         };
         let focused_web = win.last_focused_web_buffer.and_then(|id| self.buffers.get(&id));
@@ -3356,10 +3346,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
         if len == 0 {
             return;
         }
-        let leaf = win.pane_tree.focused_leaf_mut();
         let next = (leaf.internal_selected as isize + delta).clamp(0, (len - 1) as isize) as usize;
         leaf.internal_selected = next;
-        let vis = usize::from(leaf.visible_rows).max(1);
+        let vis = usize::from(leaf.visible_rows.saturating_sub(1)).max(1);
+        if scroll {
+            leaf.internal_scroll = leaf.internal_scroll.saturating_add_signed(delta).min(len.saturating_sub(vis));
+        }
         if leaf.internal_selected < leaf.internal_scroll {
             leaf.internal_scroll = leaf.internal_selected;
         } else if leaf.internal_selected >= leaf.internal_scroll + vis {
@@ -3723,13 +3715,17 @@ impl<E: EngineAdapter> BrowserApp<E> {
         text: String,
         effects: &mut Vec<AppEffect>,
     ) {
+        self.set_echo(window_id, format!("Copied: {}", text.lines().next().unwrap_or("")));
+        self.copy_to_clipboard(window_id, text, effects);
+    }
+
+    fn copy_to_clipboard(&mut self, window_id: WindowId, text: String, effects: &mut Vec<AppEffect>) {
         self.clipboard_fallback = text.clone();
         if std::env::var_os("SUNAMI_MEMORY_CLIPBOARD").is_none()
             && let Ok(mut cb) = arboard::Clipboard::new()
         {
             let _ = cb.set_text(text.clone());
         }
-        self.set_echo(window_id, format!("Copied: {}", text.lines().next().unwrap_or("")));
         effects.push(AppEffect::ClipboardCopy {
             window_id,
             text,
