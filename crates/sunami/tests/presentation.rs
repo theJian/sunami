@@ -8,6 +8,7 @@ use sunami_proto::{
     PromptCandidateSnapshot, PromptRenderSnapshot, StatusBarSnapshot, WindowId,
     WindowRenderSnapshot,
 };
+use unicode_width::UnicodeWidthStr;
 
 fn snapshot(ids: &[BufferId]) -> WindowRenderSnapshot {
     let panes = ids
@@ -90,29 +91,67 @@ fn status_percent(seq: &str) -> u8 {
     percent.parse().unwrap()
 }
 
+fn assert_status_bar(snap: &WindowRenderSnapshot, left: &str, right: &str) {
+    let out = progress_renderer(TerminalIdentity::Unknown).render(snap);
+    let start = format!("\x1b[{};1H", snap.rows);
+    let (_, row) = out.rsplit_once(&start).unwrap();
+    let pad = usize::from(snap.cols) - left.width() - right.width();
+    assert_eq!(
+        row,
+        format!("\x1b[0m{left}{}{right}\x1b[?2026l", " ".repeat(pad))
+    );
+}
+
 #[test]
-fn status_bar_uses_terminal_palette_and_resets_after_mode_badge() {
+fn status_bar_uses_plain_text_with_mode_on_the_left_and_context_on_the_right() {
     let mut snap = snapshot(&[BufferId(1)]);
-    let mut renderer = TuiRenderer::default();
-    for (mode, color) in [
-        (InputMode::Normal, 32),
-        (InputMode::Insert, 33),
-        (InputMode::Passthrough, 35),
-        (InputMode::Prompt, 36),
-        (InputMode::Hint, 93),
+    for (mode, badge) in [
+        (InputMode::Normal, "[NORMAL]"),
+        (InputMode::Insert, "[INSERT]"),
+        (InputMode::Passthrough, "[PASSTHROUGH]"),
+        (InputMode::Prompt, "[PROMPT]"),
+        (InputMode::Hint, "[HINT]"),
     ] {
         snap.status_bar.input_mode = mode;
-        let out = renderer.render(&snap);
-        let badge = format!("\x1b[0;{color};7m {} \x1b[0m", mode.label());
-        let (_, rest) = out
-            .split_once(&badge)
-            .unwrap_or_else(|| panic!("missing {mode:?} badge"));
-        let body = rest.split('\x1b').next().unwrap();
-        assert!(
-            body.starts_with(" [work] ") && body.ends_with(" [1/1]"),
-            "{body:?}"
+        assert_status_bar(
+            &snap,
+            &format!("{badge} Page — https://example.test"),
+            "[work] [1/1]",
         );
     }
+
+    snap.status_bar.input_mode = InputMode::Normal;
+    snap.status_bar.context_badge = "default".into();
+    snap.status_bar.active_modes = vec!["blk".into()];
+    snap.status_bar.mouse_enabled = true;
+    snap.status_bar.title.clear();
+    assert_status_bar(
+        &snap,
+        "[NORMAL] https://example.test",
+        "[default] [blk] [M] [1/1]",
+    );
+
+    snap.status_bar.context_badge = "ssh:host".into();
+    snap.status_bar.ssh_disconnected = true;
+    snap.status_bar.loading = true;
+    snap.status_bar.progress_pct = 45;
+    snap.status_bar.echo_message = Some("Reconnecting".into());
+    assert_status_bar(
+        &snap,
+        "[NORMAL] [SSH DISCONNECTED] ⟳45% Reconnecting",
+        "[ssh:host] [blk] [M] [1/1]",
+    );
+}
+
+#[test]
+fn narrow_status_bar_clips_wide_titles_before_badges_and_preserves_mode() {
+    let mut snap = snapshot(&[BufferId(1)]);
+    snap.status_bar.context_badge = "PRIVATE".into();
+    snap.status_bar.title = "主页".into();
+    snap.cols = 28;
+    assert_status_bar(&snap, "[NORMAL] 主", "[PRIVATE] [1/1]");
+    snap.cols = 8;
+    assert_status_bar(&snap, "[NORMAL]", "");
 }
 
 #[test]

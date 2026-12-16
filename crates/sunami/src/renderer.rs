@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use sunami_proto::{
-    BufferId, BufferLifecycle, InputMode, PaneContentSnapshot, PaneId, PaneRenderSnapshot,
+    BufferId, BufferLifecycle, PaneContentSnapshot, PaneId, PaneRenderSnapshot,
     PixelRect, PromptRenderSnapshot, WindowRenderSnapshot,
 };
 use tokio::time::Instant;
@@ -811,8 +811,7 @@ fn prompt_row_range(term_rows: u16, prompt: &PromptRenderSnapshot) -> (u16, u16)
     (top_row, status_row)
 }
 
-// ANSI cyan foreground on the terminal's default background highlights the
-// selected candidate, matching the PROMPT badge accent in `render_status_bar`.
+// Highlight the selected prompt candidate in cyan on the terminal's default background.
 const PROMPT_ACCENT_COLOR: u8 = 36;
 
 fn render_prompt_header(top_row: u16, width: usize, prompt: &PromptRenderSnapshot, out: &mut String) {
@@ -915,14 +914,6 @@ fn render_status_bar(snap: &WindowRenderSnapshot, progress: Option<u8>, out: &mu
     let st = &snap.status_bar;
     let row = snap.rows.max(1);
     let width = usize::from(snap.cols);
-    // Reverse video puts the terminal's default background on the ANSI accent.
-    let mode_color = match st.input_mode {
-        InputMode::Normal => 32,      // green
-        InputMode::Insert => 33,      // yellow
-        InputMode::Passthrough => 35, // magenta
-        InputMode::Prompt => 36,      // cyan
-        InputMode::Hint => 93,        // bright yellow
-    };
 
     let spin = if st.loading {
         format!(" ⟳{}%", progress.unwrap_or(st.progress_pct))
@@ -934,15 +925,21 @@ fn render_status_bar(snap: &WindowRenderSnapshot, progress: Option<u8>, out: &mu
     } else {
         ""
     };
+    let left = truncate_width(&format!("[{}]{ssh_warn}{spin} ", st.input_mode.label()), width);
+    let remaining = width.saturating_sub(display_width(&left));
+
     let modes_str = if st.active_modes.is_empty() {
         String::new()
     } else {
         format!(" [{}]", st.active_modes.join(","))
     };
     let mouse_tag = if st.mouse_enabled { " [M]" } else { "" };
-    let right = format!(
-        "{modes_str}{mouse_tag} [{}/{}]",
-        st.buffer_index, st.buffer_count
+    let right = truncate_width(
+        &format!(
+            " [{}]{modes_str}{mouse_tag} [{}/{}]",
+            st.context_badge, st.buffer_index, st.buffer_count
+        ),
+        remaining,
     );
 
     let center = if let Some(echo) = &st.echo_message {
@@ -953,22 +950,13 @@ fn render_status_bar(snap: &WindowRenderSnapshot, progress: Option<u8>, out: &mu
         st.url.clone()
     };
 
-    let mode_pill = truncate_width(&format!(" {} ", st.input_mode.label()), width);
-    let ctx_pill = truncate_width(
-        &format!(" [{}]{}{} ", st.context_badge, ssh_warn, spin),
-        width.saturating_sub(display_width(&mode_pill)),
-    );
-    let right = truncate_width(
-        &right,
-        width.saturating_sub(display_width(&mode_pill) + display_width(&ctx_pill)),
-    );
-    let reserved = display_width(&mode_pill) + display_width(&ctx_pill) + display_width(&right);
-    let center_clipped = truncate_width(&center, width.saturating_sub(reserved));
-    let pad = width.saturating_sub(reserved + display_width(&center_clipped));
+    let center_width = remaining.saturating_sub(display_width(&right));
+    let center_clipped = truncate_width(&center, center_width);
+    let pad = center_width.saturating_sub(display_width(&center_clipped));
 
     let _ = write!(
         out,
-        "\x1b[{row};1H\x1b[0;{mode_color};7m{mode_pill}\x1b[0m{ctx_pill}{center_clipped}{}{right}",
+        "\x1b[{row};1H\x1b[0m{left}{center_clipped}{}{right}",
         " ".repeat(pad)
     );
 }
