@@ -815,10 +815,14 @@ fn prompt_row_range(term_rows: u16, prompt: &PromptRenderSnapshot) -> (u16, u16)
 // selected candidate, matching the PROMPT badge accent in `render_status_bar`.
 const PROMPT_ACCENT_COLOR: u8 = 36;
 
-fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, out: &mut String) {
-    let (top_row, status_row) = prompt_row_range(term_rows, prompt);
-    let cand_rows = status_row.saturating_sub(top_row + 1);
-    let width = usize::from(term_cols);
+fn render_prompt_header(top_row: u16, width: usize, prompt: &PromptRenderSnapshot, out: &mut String) {
+    if prompt.alt_actions_active {
+        // Action menus have no editable field or marking shortcuts.
+        let label = truncate_width(&format!(" {} {}", prompt.prompt_label, prompt.input), width);
+        let pad = " ".repeat(width - display_width(&label));
+        let _ = write!(out, "\x1b[{};1H\x1b[0m{label}{pad}", top_row + 1);
+        return;
+    }
 
     let label = format!(
         " {} ({}/{}) > ",
@@ -866,6 +870,13 @@ fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, 
         " ".repeat(pad),
         hint
     );
+}
+
+fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, out: &mut String) {
+    let (top_row, status_row) = prompt_row_range(term_rows, prompt);
+    let cand_rows = status_row.saturating_sub(top_row + 1);
+    let width = usize::from(term_cols);
+    render_prompt_header(top_row, width, prompt, out);
 
     // Candidate rows.
     for i in 0..cand_rows as usize {

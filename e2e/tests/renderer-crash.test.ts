@@ -89,7 +89,7 @@ describe("single-page renderer crash isolation E2E", () => {
       const [renderer] = await waitForRendererPids(status.engine_pid, ids => ids.length === 1, "private page");
       process.kill(renderer, "SIGKILL");
       await term.waitForText("Renderer crashed");
-      await term.press("d");
+      await term.type("dy");
       await term.waitForTextGone("Renderer crashed");
       expect(await session.daemonStatus()).toMatchObject({
         engine_pid: status.engine_pid, engine_alive: true, buffers: 0, live_runtimes: 0,
@@ -180,10 +180,10 @@ describe("single-page renderer crash isolation E2E", () => {
         const reloadedTab1Pid = renderersAfterReload.find((pid) => pid !== tab2RendererPid)!;
         expect(reloadedTab1Pid).toBeGreaterThan(1);
 
-        // Crash reloaded Tab 1 again and press [d] to close crashed buffer cleanly.
+        // Crash reloaded Tab 1 again and confirm closing the crashed buffer.
         process.kill(reloadedTab1Pid, "SIGKILL");
         await term.waitForText("Renderer crashed", 10_000);
-        await term.press("d");
+        await term.type("dy");
         await term.waitForTextGone("Renderer crashed", 10_000);
         await term.waitForText("[1/1]");
         await term.waitForText("PageBeta");

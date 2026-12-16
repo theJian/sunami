@@ -56,6 +56,144 @@ fn assert_rendered(effects: &[AppEffect], wid: WindowId) {
     );
 }
 
+async fn press(app: &mut App, wid: WindowId, keys: &str) -> Vec<AppEffect> {
+    let mut effects = Vec::new();
+    for key in sunami_core::keymap::parse_key_sequence(keys).unwrap() {
+        let event = KeyEvent {
+            code: key.code,
+            modifiers: Modifiers {
+                ctrl: key.modifiers.ctrl,
+                alt: key.modifiers.alt,
+                shift: key.modifiers.shift,
+                meta: key.modifiers.meta,
+            },
+            kind: KeyEventKind::Press,
+            text: None,
+        };
+        effects.extend(app.handle_key_input(wid, event).await.unwrap());
+    }
+    effects
+}
+
+#[tokio::test]
+async fn single_key_delete_defaults_to_cancel_and_keeps_the_live_page() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app(&root);
+    let wid = attach(&mut app, "work").await;
+    let id = focused(&app, wid);
+    let buf = app.buffers.get_mut(&id).unwrap();
+    buf.title = "Draft".into();
+    buf.is_pinned = true;
+    let runtime = buf.active_runtime.unwrap();
+
+    for cancel in ["Enter", "n", "N", "Esc", "C-g", "M-o C-y Enter"] {
+        assert_rendered(&press(&mut app, wid, "d").await, wid);
+        let prompt = app.snapshot_for_window(wid).unwrap().prompt.unwrap();
+        assert!(prompt.prompt_label.contains("[pinned]"));
+        assert!(prompt.prompt_label.contains("Draft — https://work.test/"));
+        assert_eq!(prompt.candidates.len(), 2);
+        assert!(prompt.candidates[0].selected);
+        assert!(prompt.candidates[0].primary.starts_with("Cancel"));
+        assert!(prompt.candidates[1].primary.starts_with("Delete"));
+        app.handle_text_input(wid, "y".into()).await.unwrap();
+        press(&mut app, wid, cancel).await;
+        assert!(app.windows[&wid].prompt.is_none(), "{cancel}");
+        assert_eq!(app.buffers[&id].active_runtime, Some(runtime));
+        assert!(app.closed_stack.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn confirmation_deletes_the_original_buffer_and_updates_all_windows() {
+    for confirm in ["y", "Y", "Down Enter"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        let wid = attach(&mut app, "home").await;
+        let original = focused(&app, wid);
+        let other = attach(&mut app, "work").await;
+        let replacement = focused(&app, other);
+        press(&mut app, wid, "d").await;
+        assert!(app.buffers.contains_key(&original));
+        app.focus_buffer_in_window(wid, replacement).await.unwrap();
+        let effects = press(&mut app, wid, confirm).await;
+        assert!(!app.buffers.contains_key(&original), "{confirm}");
+        assert_eq!(focused(&app, wid), replacement);
+        assert!(app.windows[&wid].prompt.is_none());
+        assert_rendered(&effects, other);
+        assert!(effects.iter().any(|e| matches!(e, AppEffect::SaveSession)));
+    }
+}
+
+#[tokio::test]
+async fn delete_confirmation_warns_about_ephemeral_buffers_and_accepts_clicks() {
+    use sunami_proto::{MouseButton, MouseEvent, MouseEventKind};
+
+    for context in [
+        StorageContext::Private {
+            id: "private".into(),
+        },
+        StorageContext::Ssh {
+            host: "host".into(),
+            session_id: "session".into(),
+        },
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(&root);
+        let (wid, _) = app
+            .attach_window(80, 30, 10, 20, 1.0, vec![], context.clone(), None, true)
+            .await
+            .unwrap();
+        for (rows_above_status, delete) in [(2, false), (1, true)] {
+            press(&mut app, wid, "d").await;
+            let win = &app.windows[&wid];
+            let label = &win.prompt.as_ref().unwrap().prompt_label;
+            assert!(label.contains(&context.badge()));
+            assert!(label.contains("Cannot reopen"));
+            let y_px = u32::from((win.rows - 1 - rows_above_status) * win.cell_h);
+            for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+                let click = MouseEvent {
+                    kind,
+                    button: MouseButton::Left,
+                    x_px: 50,
+                    y_px,
+                    modifiers: Modifiers::none(),
+                    delta_x: 0,
+                    delta_y: 0,
+                };
+                app.handle_mouse_input(wid, click).await.unwrap();
+            }
+            assert!(app.windows[&wid].prompt.is_none());
+            assert_eq!(app.buffers.is_empty(), delete);
+            assert!(app.closed_stack.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn deliberate_and_opted_out_deletes_are_immediate() {
+    for (config, keys) in [
+        ("[general]\nconfirm_delete_buffer = false", "d"),
+        ("[keymap]\nscheme = \"emacs\"", "C-x k"),
+        ("", "B j j d"),
+        ("", "b M-o Down Enter"),
+        ("", ":"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("config.toml"), config).unwrap();
+        let mut app = app(&root);
+        let wid = attach(&mut app, "work").await;
+        press(&mut app, wid, keys).await;
+        if keys == ":" {
+            app.handle_text_input(wid, "delete-current-buffer".into())
+                .await
+                .unwrap();
+            press(&mut app, wid, "Enter").await;
+        }
+        assert!(app.windows[&wid].prompt.is_none(), "{keys}");
+        assert!(app.buffers.is_empty(), "{keys}");
+    }
+}
+
 #[tokio::test]
 async fn foreground_open_and_prompt_submission_keep_the_calling_window_and_profile() {
     let root = tempfile::tempdir().unwrap();

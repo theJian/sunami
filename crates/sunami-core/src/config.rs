@@ -32,6 +32,7 @@ pub struct GeneralConfig {
     pub max_fps: u32,
     pub sleep_after_seconds: u64,
     pub open_popup_in_background: bool,
+    pub confirm_delete_buffer: bool,
     pub user_agent: Option<String>,
     pub gpu_osr: bool,
 }
@@ -45,6 +46,7 @@ impl Default for GeneralConfig {
             max_fps: 60,
             sleep_after_seconds: 900,
             open_popup_in_background: false,
+            confirm_delete_buffer: true,
             user_agent: None,
             gpu_osr: true,
         }

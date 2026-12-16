@@ -793,6 +793,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 if let Some(w) = self.windows.get_mut(&window_id) {
                     w.pending_chord.clear();
                 }
+                if cmd == "delete-current-buffer"
+                    && chord.len() == 1
+                    && self.config.general.confirm_delete_buffer
+                    && let PaneTarget::WebBuffer(bid) = target
+                {
+                    self.open_confirm_delete_buffer_prompt(window_id, bid);
+                    return Ok(vec![AppEffect::RenderWindow(window_id)]);
+                }
                 if cmd == "vi-normal-mode"
                     && input_mode == InputMode::Insert
                     && self.config.keymap.escape_blurs_input
@@ -1091,6 +1099,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     }
                 }
                 self.buffer_list_changed(&mut effects);
+            }
+            PromptActionKind::Cancel => {}
+            PromptActionKind::ConfirmDeleteBuffer => {
+                if let PromptKind::ConfirmDeleteBuffer { buffer_id } = kind {
+                    self.delete_buffer(buffer_id).await?;
+                    self.buffer_list_changed(&mut effects);
+                }
             }
             PromptActionKind::PageMenu => {
                 if let PromptKind::PageMenu { buffer_id, runtime_gen } = kind
@@ -3557,6 +3572,26 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 },
             ],
         );
+        self.install_prompt(window_id, session);
+    }
+
+    fn open_confirm_delete_buffer_prompt(&mut self, window_id: WindowId, buffer_id: BufferId) {
+        let Some(buf) = self.buffers.get(&buffer_id) else {
+            return;
+        };
+        let mut label = String::from("Delete buffer? ");
+        if buf.is_pinned {
+            label.push_str("[pinned] ");
+        }
+        if buf.context.is_ephemeral() {
+            label.push_str(&format!("[{}] Cannot reopen. ", buf.context.badge()));
+        }
+        if !buf.title.is_empty() && buf.title != buf.url {
+            label.push_str(&buf.title);
+            label.push_str(" — ");
+        }
+        label.push_str(&buf.url);
+        let session = PromptSession::confirm_delete_buffer(buffer_id, label);
         self.install_prompt(window_id, session);
     }
 

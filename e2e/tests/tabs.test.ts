@@ -88,8 +88,18 @@ describe("sunami tabs, history tree, splits, and isolation E2E", () => {
         await term.waitForPixel(400, 240, [34, 136, 51], 20);
         expect((await session.daemonStatus()).live_runtimes).toBe(3);
 
-        // Delete current buffer (d) and undo close (u).
+        // Enter cancels by default, leaving the live page intact.
         await term.press("d");
+        await term.waitForText("Delete buffer? PageBeta");
+        await term.waitForText("Cancel (n)");
+        await term.press("Enter");
+        await term.waitForTextGone("Delete buffer?");
+        expect((await session.daemonStatus()).live_runtimes).toBe(3);
+
+        // Confirm deletion and reopen the closed buffer.
+        await term.press("d");
+        await term.waitForText("Delete (y)");
+        await term.press("y");
         await term.waitForText("/2]");
         await term.press("u");
         await term.waitForText("PageBeta");
@@ -282,6 +292,8 @@ describe("sunami tabs, history tree, splits, and isolation E2E", () => {
             await termDef.waitForPixel(400, 240, [34, 136, 51], 20);
 
             await termDef.press("d");
+            await termDef.waitForText("[PRIVATE] Cannot reopen");
+            await termDef.press("y");
             await termDef.waitForText("popup-ok:sid=parent123");
 
             // Open two additional persisted tabs in default profile.
