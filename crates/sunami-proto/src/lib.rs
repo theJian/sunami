@@ -114,8 +114,8 @@ mod tests {
         assert!(eof.is_none());
     }
 
-    #[test]
-    fn tagged_mouse_and_input_variants_serialize_cleanly() {
+    #[tokio::test]
+    async fn tagged_mouse_and_input_variants_serialize_cleanly() {
         let mouse = MouseEvent {
             kind: MouseEventKind::Down,
             button: MouseButton::Left,
@@ -136,6 +136,11 @@ mod tests {
             input: EngineInputEvent::Mouse { mouse },
         };
         let engine_json = serde_json::to_string(&engine_req).unwrap();
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &client_msg).await.unwrap();
+        write_frame(&mut wire, &engine_req).await.unwrap();
+        assert_eq!(wire, format!("{client_json}\n{engine_json}\n").as_bytes());
+
         let engine_back: EngineRequest = serde_json::from_str(&engine_json).unwrap();
         assert!(matches!(
             engine_back,

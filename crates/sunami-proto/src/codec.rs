@@ -3,6 +3,8 @@ use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+// Typical mouse frames are ~170 bytes on the client and ~230 for the engine.
+const INITIAL_FRAME_BYTES: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum CodecError {
@@ -20,7 +22,8 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let mut line = serde_json::to_vec(value)?;
+    let mut line = Vec::with_capacity(INITIAL_FRAME_BYTES);
+    serde_json::to_writer(&mut line, value)?;
     if line.len() > MAX_FRAME_BYTES {
         return Err(CodecError::FrameTooLarge);
     }

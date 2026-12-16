@@ -14,7 +14,7 @@ use sunami_proto::{
     HeadingItem, HeadingsPayload, HintItem, HintsPayload, ProxyConfig, ReaderContent, RuntimeGen,
     SelectionPayload, SleepReadiness, ViewportSpec, read_frame, write_frame,
 };
-use tokio::io::{BufReader, BufWriter};
+use tokio::io::BufReader;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
@@ -229,7 +229,7 @@ pub struct ElectronEngineAdapter {
     engine_dir: PathBuf,
     disable_gpu_osr: bool,
     worker_gpu_osr: AtomicBool,
-    stdin: AsyncMutex<Option<BufWriter<ChildStdin>>>,
+    stdin: AsyncMutex<Option<ChildStdin>>,
     child: AsyncMutex<Option<Child>>,
     pending_rpcs: Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>,
     next_req_id: AtomicU64,
@@ -300,7 +300,7 @@ impl ElectronEngineAdapter {
         let stdout = child.stdout.take().context("missing Electron stdout")?;
         let stderr = child.stderr.take();
 
-        *self.stdin.lock().await = Some(BufWriter::new(stdin));
+        *self.stdin.lock().await = Some(stdin);
         *self.child.lock().await = Some(child);
         self.worker_pid.store(pid, Ordering::Relaxed);
 
