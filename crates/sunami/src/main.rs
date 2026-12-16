@@ -390,6 +390,12 @@ async fn run_interactive_tui(
                         frame_run.push(ev);
                         continue;
                     }
+                    // The pointer is independent of page pixels. Keep queued frames
+                    // together so a newer full frame can still supersede an older one.
+                    if let DaemonEvent::SetPointerShape { cursor } = ev {
+                        guard.set_pointer_shape(&cursor)?;
+                        continue;
+                    }
                     flush_frame_run(&mut frame_run, &mut renderer, &guard, &mut rpc_writer).await?;
                     match ev {
                         DaemonEvent::WindowAttached { snapshot, .. } | DaemonEvent::RenderState(snapshot) => {
@@ -408,9 +414,6 @@ async fn run_interactive_tui(
                         }
                         DaemonEvent::SetMouseCapture { enabled } => {
                             guard.set_mouse_capture(enabled)?;
-                        }
-                        DaemonEvent::SetPointerShape { cursor } => {
-                            guard.set_pointer_shape(&cursor)?;
                         }
                         DaemonEvent::Shutdown { .. } => {
                             should_break = true;
