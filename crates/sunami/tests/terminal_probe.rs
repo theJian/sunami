@@ -305,6 +305,7 @@ fn pty_probing_ghostty_kitty_and_inline_fallback() {
             text.contains("\x1b[?1049l")
                 && text.contains("\x1b[?25h")
                 && text.contains("\x1b[<u")
+                && text.contains("\x1b]9;4;0\x1b\\")
                 && text.contains("a=d,d=A")
         }));
         drop(_term_guard);
@@ -363,6 +364,7 @@ fn pty_probing_ghostty_kitty_and_inline_fallback() {
         assert!(wait_for_cond(Duration::from_secs(2), || {
             let text = String::from_utf8_lossy(&transcript.lock().unwrap()).into_owned();
             text.contains("\x1b[>4;0m") && text.contains("\x1b[?1049l") && text.contains("\x1b[?25h")
+                && !text.contains("\x1b]9;4;")
         }));
         drop(_term_guard);
     }

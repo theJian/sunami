@@ -3,13 +3,15 @@ use std::fmt::Write as _;
 
 use sunami_proto::{
     BufferId, BufferLifecycle, InputMode, PaneContentSnapshot, PaneId, PaneRenderSnapshot,
-    PixelRect, PromptRenderSnapshot, StatusBarSnapshot, WindowRenderSnapshot,
+    PixelRect, PromptRenderSnapshot, WindowRenderSnapshot,
 };
+use tokio::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
 use crate::kitty_gfx::{
     KittyTransmitter, PatchRect, PlacementRect, unlink_shm_best_effort,
 };
+use crate::progress::PageProgress;
 use crate::terminal::TerminalCapabilities;
 
 const PATCH_ID_BASE: u32 = 100_000;
@@ -51,6 +53,7 @@ struct PlacedPaneState {
 #[derive(Debug)]
 pub struct TuiRenderer {
     transmitter: KittyTransmitter,
+    progress: PageProgress,
     cell_w: u16,
     cell_h: u16,
     frames: HashMap<BufferId, CachedBufferFrame>,
@@ -82,6 +85,7 @@ impl TuiRenderer {
     pub fn with_cell_size(caps: TerminalCapabilities, cell_px: (u16, u16)) -> Self {
         Self {
             transmitter: KittyTransmitter::new(caps),
+            progress: PageProgress::default(),
             cell_w: cell_px.0.max(1),
             cell_h: cell_px.1.max(1),
             frames: HashMap::new(),
@@ -173,6 +177,21 @@ impl TuiRenderer {
 
     pub fn last_snapshot(&self) -> Option<&WindowRenderSnapshot> {
         self.last_snapshot.as_ref()
+    }
+
+    pub fn progress_deadline(&self) -> Option<Instant> {
+        self.progress.deadline()
+    }
+
+    pub fn render_progress(&mut self, now: Instant) -> Option<String> {
+        let snap = self.last_snapshot.as_ref()?;
+        let previous = self.progress.shown();
+        let mut out = String::new();
+        self.progress.tick(now, &mut out);
+        if snap.status_bar.loading && previous != self.progress.shown() {
+            render_status_bar(snap, self.progress.shown(), &mut out);
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// Appends Kitty graphics sequences for visible pane(s) displaying `buffer_id`
@@ -505,7 +524,10 @@ impl TuiRenderer {
         }
 
         // 6. Render global 1-row bottom status/echo bar.
-        render_status_bar(snap.cols, snap.rows, &snap.status_bar, &mut out);
+        if self.transmitter.capabilities().native_progress() {
+            self.progress.update(snap, Instant::now(), &mut out);
+        }
+        render_status_bar(snap, self.progress.shown(), &mut out);
 
         out.push_str("\x1b[?2026l");
         out
@@ -869,9 +891,10 @@ fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, 
     }
 }
 
-fn render_status_bar(term_cols: u16, term_rows: u16, st: &StatusBarSnapshot, out: &mut String) {
-    let row = term_rows.max(1);
-    let width = usize::from(term_cols);
+fn render_status_bar(snap: &WindowRenderSnapshot, progress: Option<u8>, out: &mut String) {
+    let st = &snap.status_bar;
+    let row = snap.rows.max(1);
+    let width = usize::from(snap.cols);
     let mode_color = match st.input_mode {
         InputMode::Normal => "\x1b[38;5;232;48;5;114m",
         InputMode::Insert => "\x1b[38;5;232;48;5;221m",
@@ -881,7 +904,7 @@ fn render_status_bar(term_cols: u16, term_rows: u16, st: &StatusBarSnapshot, out
     };
 
     let spin = if st.loading {
-        format!(" ⟳{}%", st.progress_pct)
+        format!(" ⟳{}%", progress.unwrap_or(st.progress_pct))
     } else {
         String::new()
     };

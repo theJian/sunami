@@ -1,4 +1,7 @@
+use std::time::Duration;
+
 use sunami::renderer::TuiRenderer;
+use sunami::terminal::{TerminalCapabilities, TerminalIdentity};
 use sunami_proto::{
     BufferId, BufferLifecycle, CellRect, InputMode, InternalBufferKind,
     InternalBufferRenderSnapshot, PaneContentSnapshot, PaneId, PaneRenderSnapshot, PixelRect,
@@ -72,6 +75,135 @@ fn base(renderer: &mut TuiRenderer, id: BufferId, seq: u64) -> String {
     let mut out = String::new();
     renderer.render_full_frame_into(id, &mut out);
     out
+}
+
+fn progress_renderer(identity: TerminalIdentity) -> TuiRenderer {
+    TuiRenderer::new(TerminalCapabilities {
+        identity,
+        ..TerminalCapabilities::default()
+    })
+}
+
+fn status_percent(seq: &str) -> u8 {
+    let (_, status) = seq.split_once('⟳').unwrap();
+    let (percent, _) = status.split_once('%').unwrap();
+    percent.parse().unwrap()
+}
+
+#[test]
+fn native_progress_advances_between_milestones_and_lingers_only_after_success() {
+    let mut snap = snapshot(&[BufferId(1)]);
+    let mut renderer = progress_renderer(TerminalIdentity::Ghostty { version: (1, 2, 0) });
+    assert!(!renderer.render(&snap).contains("\x1b]9;4;"));
+    assert!(renderer.progress_deadline().is_none());
+
+    snap.status_bar.loading = true;
+    snap.status_bar.progress_pct = 5;
+    let start = renderer.render(&snap);
+    assert!(start.contains("\x1b]9;4;1;8\x1b\\") && start.contains("⟳8%"));
+    let first = renderer.progress_deadline().unwrap();
+    assert!(!renderer.render(&snap).contains("\x1b]9;4;"));
+    assert_eq!(renderer.progress_deadline(), Some(first));
+    let tick = renderer
+        .render_progress(first + Duration::from_millis(500))
+        .unwrap();
+    let pct = status_percent(&tick);
+    assert!((9..45).contains(&pct));
+    assert!(tick.contains(&format!("\x1b]9;4;1;{pct}\x1b\\")));
+    assert!(!tick.contains("\x1b_G"));
+
+    snap.status_bar.progress_pct = 75;
+    assert!(renderer.render(&snap).contains(&format!("⟳{pct}%")));
+    let milestone = renderer.progress_deadline().unwrap() + Duration::from_millis(250);
+    let advanced = renderer.render_progress(milestone).unwrap();
+    assert!((75..95).contains(&status_percent(&advanced)));
+    let slow = renderer
+        .render_progress(milestone + Duration::from_secs(20))
+        .unwrap();
+    assert!(slow.contains("⟳95%"));
+    let keepalive = renderer.progress_deadline().unwrap();
+    assert_eq!(
+        renderer.render_progress(keepalive).unwrap(),
+        "\x1b]9;4;1;95\x1b\\"
+    );
+
+    snap.status_bar.progress_pct = 8;
+    assert!(renderer.render(&snap).contains("\x1b]9;4;1;8\x1b\\"));
+    snap.status_bar.loading = false;
+    snap.status_bar.progress_pct = 100;
+    renderer.render(&snap);
+    let done = renderer.progress_deadline().unwrap() + Duration::from_millis(250);
+    assert_eq!(
+        renderer.render_progress(done).unwrap(),
+        "\x1b]9;4;1;100\x1b\\"
+    );
+    renderer.render(&snap);
+    assert!(
+        renderer
+            .render_progress(done + Duration::from_millis(150))
+            .is_none()
+    );
+    assert_eq!(
+        renderer
+            .render_progress(done + Duration::from_millis(200))
+            .unwrap(),
+        "\x1b]9;4;0\x1b\\"
+    );
+    assert!(renderer.progress_deadline().is_none());
+}
+
+#[test]
+fn native_progress_tracks_focus_and_cancels_pending_completion_on_reload() {
+    let mut snap = snapshot(&[BufferId(1), BufferId(2)]);
+    let mut renderer = progress_renderer(TerminalIdentity::Kitty {
+        version: (0, 47, 0),
+    });
+    snap.status_bar.loading = true;
+    snap.status_bar.progress_pct = 75;
+    assert!(renderer.render(&snap).contains("\x1b]9;4;1;75\x1b\\"));
+
+    snap.focused_pane = PaneId(2);
+    snap.status_bar.loading = false;
+    snap.status_bar.progress_pct = 100;
+    assert!(renderer.render(&snap).contains("\x1b]9;4;0\x1b\\"));
+    assert!(renderer.progress_deadline().is_none());
+    snap.status_bar.loading = true;
+    snap.status_bar.progress_pct = 8;
+    renderer.render(&snap);
+    snap.status_bar.loading = false;
+    snap.status_bar.progress_pct = 100;
+    renderer.render(&snap);
+    let old_deadline = renderer.progress_deadline().unwrap() + Duration::from_millis(500);
+    snap.status_bar.loading = true;
+    snap.status_bar.progress_pct = 8;
+    assert!(renderer.render(&snap).contains("\x1b]9;4;1;8\x1b\\"));
+    let reloading = renderer.render_progress(old_deadline).unwrap();
+    assert!((9..95).contains(&status_percent(&reloading)));
+    snap.status_bar.loading = false;
+    snap.status_bar.progress_pct = 0;
+    assert!(renderer.render(&snap).contains("\x1b]9;4;0\x1b\\"));
+    assert!(renderer.progress_deadline().is_none());
+}
+
+#[test]
+fn other_terminals_keep_the_status_percentage_without_osc_or_a_timer() {
+    let mut snap = snapshot(&[BufferId(1)]);
+    snap.status_bar.loading = true;
+    snap.status_bar.progress_pct = 45;
+    for identity in [
+        TerminalIdentity::Unknown,
+        TerminalIdentity::WezTerm,
+        TerminalIdentity::Ghostty { version: (1, 1, 3) },
+        TerminalIdentity::Kitty {
+            version: (0, 46, 0),
+        },
+    ] {
+        let mut renderer = progress_renderer(identity);
+        let seq = renderer.render(&snap);
+        assert!(seq.contains("⟳45%"));
+        assert!(!seq.contains("\x1b]9;4;"));
+        assert!(renderer.progress_deadline().is_none());
+    }
 }
 
 fn patch(renderer: &mut TuiRenderer, id: BufferId, y: u32, seq: u64) -> Option<String> {

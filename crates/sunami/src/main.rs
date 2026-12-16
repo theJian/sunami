@@ -222,6 +222,13 @@ async fn handle_subcommand(
     Ok(())
 }
 
+async fn wait_for_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_interactive_tui(
     socket_path: &PathBuf,
     initial_urls: Vec<String>,
@@ -296,14 +303,6 @@ async fn run_interactive_tui(
     }
 
     loop {
-        let esc_sleep = async {
-            if let Some(dl) = esc_deadline {
-                tokio::time::sleep_until(dl).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-
         tokio::select! {
             biased;
             _ = sig_quit_rx.recv() => {
@@ -345,10 +344,15 @@ async fn run_interactive_tui(
                     None
                 };
             }
-            _ = esc_sleep => {
+            _ = wait_for_deadline(esc_deadline) => {
                 esc_deadline = None;
                 if let Some(parsed) = parser.flush_pending_escape() {
                     handle_parsed_input(&mut rpc_writer, &mut metrics, &mut parser, &mut renderer, parsed).await?;
+                }
+            }
+            _ = wait_for_deadline(renderer.progress_deadline()) => {
+                if let Some(seq) = renderer.render_progress(tokio::time::Instant::now()) {
+                    guard.write_frame(seq.as_bytes())?;
                 }
             }
             maybe_ev_res = ev_rx.recv() => {

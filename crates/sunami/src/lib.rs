@@ -1,6 +1,7 @@
 pub mod daemon_client;
 pub mod input_parser;
 pub mod kitty_gfx;
+mod progress;
 pub mod renderer;
 pub mod terminal;
 

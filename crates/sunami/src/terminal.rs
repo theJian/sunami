@@ -93,11 +93,25 @@ pub struct TerminalCapabilities {
     pub mouse_pixels: bool,
 }
 
+impl TerminalCapabilities {
+    pub fn native_progress(self) -> bool {
+        !self.wrapper.relayed()
+            && match self.identity {
+                TerminalIdentity::Ghostty { version } => version >= (1, 2, 0),
+                TerminalIdentity::Kitty { version } => version >= (0, 47, 0),
+                _ => false,
+            }
+    }
+}
+
+pub(crate) const CLEAR_PROGRESS: &str = "\x1b]9;4;0\x1b\\";
+
 struct RestoreState {
     read_fd: RawFd,
     write_fd: RawFd,
     orig: libc::termios,
     kitty_keyboard: bool,
+    native_progress: bool,
     wrapper: Wrapper,
 }
 
@@ -124,6 +138,9 @@ pub fn restore_terminal_now() {
             seq.extend_from_slice(b"\x1b[<u");
         } else {
             seq.extend_from_slice(b"\x1b[>4;0m");
+        }
+        if state.native_progress {
+            seq.extend_from_slice(CLEAR_PROGRESS.as_bytes());
         }
         seq.extend_from_slice(&state.wrapper.wrap(b"\x1b_Ga=d,d=A,q=2\x1b\\"));
         seq.extend_from_slice(b"\x1b[?1049l\x1b[?25h");
@@ -189,6 +206,7 @@ impl TerminalGuard {
             write_fd,
             orig,
             kitty_keyboard: false,
+            native_progress: false,
             wrapper,
         });
 
@@ -258,13 +276,6 @@ impl TerminalGuard {
             probe_mouse_pixels(read_fd, write_fd, mouse_on_start, &mut pending)?
         };
 
-        if let Ok(mut st) = ORIG_TERMIOS.lock()
-            && let Some(ref mut s) = *st
-        {
-            s.kitty_keyboard = kitty_keyboard;
-            s.wrapper = wrapper;
-        }
-
         let caps = TerminalCapabilities {
             identity,
             transport,
@@ -272,6 +283,12 @@ impl TerminalGuard {
             kitty_keyboard,
             mouse_pixels,
         };
+        if let Ok(mut st) = ORIG_TERMIOS.lock()
+            && let Some(ref mut s) = *st
+        {
+            s.kitty_keyboard = kitty_keyboard;
+            s.native_progress = caps.native_progress();
+        }
         guard.caps = caps;
 
         if mouse_on_start {
