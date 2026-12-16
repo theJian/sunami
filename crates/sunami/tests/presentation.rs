@@ -116,6 +116,87 @@ fn status_bar_uses_terminal_palette_and_resets_after_mode_badge() {
 }
 
 #[test]
+fn prompt_menu_uses_terminal_palette_and_default_colors() {
+    let mut snap = snapshot(&[BufferId(1)]);
+    snap.status_bar.input_mode = InputMode::Prompt;
+    snap.prompt = Some(PromptRenderSnapshot {
+        prompt_label: "Execute Command".into(),
+        input: "re".into(),
+        cursor_pos: 2,
+        total_candidates: 2,
+        filtered_candidates: 2,
+        selected_index: 0,
+        scroll_offset: 0,
+        max_rows: 10,
+        alt_actions_active: false,
+        candidates: vec![
+            PromptCandidateSnapshot {
+                id: "reload-config".into(),
+                source_label: "Command".into(),
+                primary: "reload-config".into(),
+                secondary: "Reload config".into(),
+                selected: true,
+                marked: false,
+            },
+            PromptCandidateSnapshot {
+                id: "reload".into(),
+                source_label: "Command".into(),
+                primary: "reload".into(),
+                secondary: "Reload page".into(),
+                selected: false,
+                marked: false,
+            },
+        ],
+    });
+
+    let mut renderer = TuiRenderer::default();
+    let out = renderer.render(&snap);
+    let start = out.rfind("\x1b[28;1H").unwrap();
+    let end = out[start..].find("\x1b[31;1H").unwrap() + start;
+    let prompt_out = &out[start..end];
+    assert!(!prompt_out.contains("38;5;") && !prompt_out.contains("48;5;"));
+
+    let (header, rest) = prompt_out.split_once("\x1b[29;1H").unwrap();
+    assert!(
+        header.starts_with("\x1b[28;1H\x1b[0m Execute Command (2/2) > re\x1b[7m \x1b[27m"),
+        "{header:?}"
+    );
+    let (selected_body, unselected_body) = rest.split_once("\x1b[30;1H").unwrap();
+    let selected_row = format!("\x1b[29;1H{selected_body}");
+    let unselected_row = format!("\x1b[30;1H{unselected_body}");
+    assert!(
+        selected_row.starts_with("\x1b[29;1H\x1b[0;1;36m  [Command] "),
+        "{selected_row:?}"
+    );
+    assert!(selected_row.ends_with("\x1b[0m"), "{selected_row:?}");
+    assert!(
+        unselected_row.starts_with("\x1b[30;1H\x1b[0m  [Command] "),
+        "{unselected_row:?}"
+    );
+    assert!(
+        !unselected_row["\x1b[30;1H\x1b[0m".len()..].contains('\x1b'),
+        "{unselected_row:?}"
+    );
+
+    let prompt = snap.prompt.as_mut().unwrap();
+    prompt.filtered_candidates = 0;
+    prompt.candidates.clear();
+    let empty_out = renderer.render(&snap);
+    let empty_start = empty_out.rfind("\x1b[29;1H").unwrap();
+    let empty_end = empty_out[empty_start..].find("\x1b[31;1H").unwrap() + empty_start;
+    let empty_prompt = &empty_out[empty_start..empty_end];
+    assert!(!empty_prompt.contains("38;5;") && !empty_prompt.contains("48;5;"));
+
+    let (_, empty_body) = empty_prompt.split_once("\x1b[30;1H").unwrap();
+    let empty_row = format!("\x1b[30;1H{empty_body}");
+    assert!(
+        empty_row.starts_with("\x1b[30;1H\x1b[0;2m  (no matches - Enter submits raw input)"),
+        "{empty_row:?}"
+    );
+    assert!(empty_row.ends_with("\x1b[0m"), "{empty_row:?}");
+}
+
+#[test]
 fn native_progress_advances_between_milestones_and_lingers_only_after_success() {
     let mut snap = snapshot(&[BufferId(1)]);
     let mut renderer = progress_renderer(TerminalIdentity::Ghostty { version: (1, 2, 0) });

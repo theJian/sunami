@@ -811,6 +811,10 @@ fn prompt_row_range(term_rows: u16, prompt: &PromptRenderSnapshot) -> (u16, u16)
     (top_row, status_row)
 }
 
+// ANSI cyan foreground on the terminal's default background highlights the
+// selected candidate, matching the PROMPT badge accent in `render_status_bar`.
+const PROMPT_ACCENT_COLOR: u8 = 36;
+
 fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, out: &mut String) {
     let (top_row, status_row) = prompt_row_range(term_rows, prompt);
     let cand_rows = status_row.saturating_sub(top_row + 1);
@@ -853,7 +857,7 @@ fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, 
     // Draw the cursor in the prompt so Kitty frame updates cannot move it.
     let _ = write!(
         out,
-        "\x1b[{};1H\x1b[38;5;255;48;5;236m{}{}\x1b[7m{}\x1b[27m{}{}{}\x1b[0m",
+        "\x1b[{};1H\x1b[0m{}{}\x1b[7m{}\x1b[27m{}{}{}",
         top_row + 1,
         label,
         &before[start..],
@@ -875,9 +879,14 @@ fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, 
             let text = format!("{mark}[{}] {}  {}", c.source_label, c.primary, c.secondary);
             let clipped = truncate_width(&text, width);
             if c.selected {
-                let _ = write!(out, "\x1b[38;5;232;48;5;153m{:<w$}\x1b[0m", clipped, w = width);
+                let _ = write!(
+                    out,
+                    "\x1b[0;1;{PROMPT_ACCENT_COLOR}m{:<w$}\x1b[0m",
+                    clipped,
+                    w = width
+                );
             } else {
-                let _ = write!(out, "\x1b[48;5;234m{:<w$}\x1b[0m", clipped, w = width);
+                let _ = write!(out, "\x1b[0m{:<w$}", clipped, w = width);
             }
         } else {
             let empty_msg = if prompt.candidates.is_empty() && i == 0 {
@@ -886,7 +895,7 @@ fn render_prompt(term_cols: u16, term_rows: u16, prompt: &PromptRenderSnapshot, 
                 ""
             };
             let clipped = truncate_width(empty_msg, width);
-            let _ = write!(out, "\x1b[38;5;244;48;5;234m{:<w$}\x1b[0m", clipped, w = width);
+            let _ = write!(out, "\x1b[0;2m{:<w$}\x1b[0m", clipped, w = width);
         }
     }
 }
