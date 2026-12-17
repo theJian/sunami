@@ -1923,48 +1923,24 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     self.split_window_with_target(window_id, axis, target).await?;
                 }
             }
-            "focus-pane-left" | "focus-pane-down" | "focus-pane-up" | "focus-pane-right" => {
-                let dir = match command {
-                    "focus-pane-left" => Direction::Left,
-                    "focus-pane-down" => Direction::Down,
-                    "focus-pane-up" => Direction::Up,
-                    _ => Direction::Right,
-                };
-                let new_focus = self
-                    .windows
-                    .get_mut(&window_id)
-                    .and_then(|w| w.pane_tree.focus_direction(dir));
-                if let Some(pid) = new_focus {
-                    self.recompute_window_layout(window_id);
-                    if let Some(PaneTarget::WebBuffer(bid)) = self
-                        .windows
-                        .get(&window_id)
-                        .and_then(|w| w.pane_tree.root.find_leaf(pid).map(|l| l.target.clone()))
-                    {
-                        if let Some(w) = self.windows.get_mut(&window_id) {
-                            w.last_focused_web_buffer = Some(bid);
-                        }
-                        self.viewport_owners.set_owner(bid, window_id, pid);
+            "focus-pane-left" | "focus-pane-down" | "focus-pane-up" | "focus-pane-right"
+            | "focus-next-pane" => {
+                let new_focus = self.windows.get_mut(&window_id).and_then(|w| {
+                    let tree = &mut w.pane_tree;
+                    match command {
+                        "focus-pane-left" => tree.focus_direction(Direction::Left),
+                        "focus-pane-down" => tree.focus_direction(Direction::Down),
+                        "focus-pane-up" => tree.focus_direction(Direction::Up),
+                        "focus-pane-right" => tree.focus_direction(Direction::Right),
+                        _ => tree.focus_next(),
                     }
-                    self.ensure_pane_buffer_awake(window_id, pid).await?;
-                    self.reconcile_visibility_and_painting().await?;
-                }
-            }
-            "focus-next-pane" => {
-                let new_focus = self
-                    .windows
-                    .get_mut(&window_id)
-                    .and_then(|w| w.pane_tree.focus_next());
+                });
                 if let Some(pid) = new_focus {
                     self.recompute_window_layout(window_id);
-                    if let Some(PaneTarget::WebBuffer(bid)) = self
-                        .windows
-                        .get(&window_id)
-                        .and_then(|w| w.pane_tree.root.find_leaf(pid).map(|l| l.target.clone()))
+                    if let Some(w) = self.windows.get_mut(&window_id)
+                        && let PaneTarget::WebBuffer(bid) = w.pane_tree.focused_leaf().target
                     {
-                        if let Some(w) = self.windows.get_mut(&window_id) {
-                            w.last_focused_web_buffer = Some(bid);
-                        }
+                        w.last_focused_web_buffer = Some(bid);
                         self.viewport_owners.set_owner(bid, window_id, pid);
                     }
                     self.ensure_pane_buffer_awake(window_id, pid).await?;
