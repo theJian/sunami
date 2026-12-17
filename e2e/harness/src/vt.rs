@@ -82,7 +82,10 @@ fn decode_png_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
     let mut reader = decoder.read_info()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let size = reader
+        .output_buffer_size()
+        .context("decoded PNG is too large")?;
+    let mut buf = vec![0u8; size];
     let info = reader.next_frame(&mut buf)?;
     let raw = &buf[..info.buffer_size()];
     let pixel_count = (info.width as usize).saturating_mul(info.height as usize);
@@ -2169,10 +2172,14 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("sunami-vt-test-{}", std::process::id()));
         let dumped = vt.dump_artifacts(&tmp).unwrap();
         assert_eq!(dumped.png_files.len(), 2);
+        let mut images = Vec::new();
         for path in &dumped.png_files {
             let data = fs::read(path).unwrap();
             assert_eq!(&data[..4], b"\x89PNG");
+            images.push(decode_png_to_rgba(&data).unwrap());
         }
+        images.sort_by_key(|(width, _, _)| *width);
+        assert_eq!(images, [(2, 2, green_rgba), (4, 4, red_rgba)]);
         let _ = fs::remove_dir_all(&tmp);
     }
 
