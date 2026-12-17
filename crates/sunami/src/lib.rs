@@ -389,8 +389,6 @@ mod tests {
             cursor_pos: Some(0),
             total_candidates: 0,
             filtered_candidates: 0,
-            selected_index: 0,
-            scroll_offset: 0,
             rows: 2,
             candidates: vec![],
         };
@@ -435,8 +433,6 @@ mod tests {
             cursor_pos: Some(7),
             total_candidates: 10,
             filtered_candidates: 1,
-            selected_index: 0,
-            scroll_offset: 0,
             rows: 2,
             candidates: vec![PromptCandidateSnapshot {
                 id: "1".to_string(),
@@ -856,8 +852,6 @@ mod tests {
             cursor_pos: Some(0),
             total_candidates: 0,
             filtered_candidates: 0,
-            selected_index: 0,
-            scroll_offset: 0,
             rows: 2,
             candidates: vec![],
         };

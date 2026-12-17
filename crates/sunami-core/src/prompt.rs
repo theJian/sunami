@@ -653,12 +653,11 @@ impl PromptSession {
     pub fn to_snapshot(&self) -> PromptRenderSnapshot {
         let cursor_pos = self.is_editable().then_some(self.cursor_pos);
         if self.alt_actions_active {
-            let scroll_offset = self.alt_scroll_offset();
             let candidates = self
                 .alt_actions
                 .iter()
                 .enumerate()
-                .skip(scroll_offset)
+                .skip(self.alt_scroll_offset())
                 .take(self.visible_capacity())
                 .map(|(i, a)| PromptCandidateSnapshot {
                     id: format!("alt_{i}"),
@@ -675,8 +674,6 @@ impl PromptSession {
                 cursor_pos,
                 total_candidates: self.alt_actions.len(),
                 filtered_candidates: self.alt_actions.len(),
-                selected_index: self.alt_selected_idx,
-                scroll_offset,
                 rows: self.desired_rows(),
                 candidates,
             };
@@ -714,8 +711,6 @@ impl PromptSession {
             cursor_pos,
             total_candidates: self.candidates.len(),
             filtered_candidates: self.filtered.len(),
-            selected_index: self.selected_idx,
-            scroll_offset: self.scroll_offset,
             rows: self.desired_rows(),
             candidates,
         }

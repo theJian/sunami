@@ -330,9 +330,10 @@ mod tests {
 
         let snap = prompt.to_snapshot();
         assert_eq!(snap.rows, 3);
-        assert_eq!(snap.scroll_offset, 1);
         assert_eq!(snap.candidates.len(), 2);
         assert_eq!(snap.candidates[0].primary, "Private");
+        assert!(!snap.candidates[0].selected);
+        assert_eq!(snap.candidates[1].primary, "Copy");
         assert!(snap.candidates[1].selected);
         prompt.mouse_on_row(0, MouseEventKind::Down, MouseButton::Left);
         assert!(matches!(

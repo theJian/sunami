@@ -198,8 +198,6 @@ pub struct PromptRenderSnapshot {
     pub cursor_pos: Option<usize>,
     pub total_candidates: usize,
     pub filtered_candidates: usize,
-    pub selected_index: usize,
-    pub scroll_offset: usize,
     /// Prompt height including the header and excluding the status bar.
     pub rows: u16,
     pub candidates: Vec<PromptCandidateSnapshot>,

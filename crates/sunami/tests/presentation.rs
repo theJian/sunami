@@ -164,8 +164,6 @@ fn prompt_menu_uses_terminal_palette_and_default_colors() {
         cursor_pos: Some(2),
         total_candidates: 2,
         filtered_candidates: 2,
-        selected_index: 0,
-        scroll_offset: 0,
         rows: 3,
         candidates: vec![
             PromptCandidateSnapshot {
@@ -498,8 +496,6 @@ fn terminal_text_normalizes_controls_before_clipping_and_preserves_unicode_curso
         cursor_pos: Some("路\u{009b}".len()),
         total_candidates: 1,
         filtered_candidates: 1,
-        selected_index: 0,
-        scroll_offset: 0,
         rows: 2,
         candidates: vec![PromptCandidateSnapshot {
             id: "1".into(),
