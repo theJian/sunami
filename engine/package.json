@@ -1,5 +1,6 @@
 {
   "name": "sunami-engine",
+  "packageManager": "bun@1.4.5",
   "version": "0.1.0",
   "private": true,
   "main": "dist/main.js",
