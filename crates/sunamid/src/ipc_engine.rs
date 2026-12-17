@@ -587,14 +587,6 @@ impl EngineAdapter for ElectronEngineAdapter {
         .await
     }
 
-    async fn stop(&self, id: BufferId, runtime_gen: RuntimeGen) -> Result<()> {
-        self.send_only(&EngineRequest::Stop {
-            buffer_id: id,
-            runtime_gen,
-        })
-        .await
-    }
-
     async fn request_full_frame(&self, buffer_id: BufferId, runtime_gen: RuntimeGen) -> Result<()> {
         self.send_only(&EngineRequest::RequestFullFrame { buffer_id, runtime_gen }).await
     }

@@ -346,11 +346,6 @@ export class RuntimeManager {
         }
         break;
       }
-      case "stop": {
-        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
-        if (slot) slot.win.webContents.stop();
-        break;
-      }
       case "frame_consumed": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
         if (slot?.framesInFlight.delete(req.seq) && slot.painting && slot.paintDeferred) {

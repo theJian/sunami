@@ -93,7 +93,6 @@ pub trait EngineAdapter: Send + Sync {
         runtime_gen: RuntimeGen,
         ignore_cache: bool,
     ) -> Result<()>;
-    async fn stop(&self, id: BufferId, runtime_gen: RuntimeGen) -> Result<()>;
     async fn request_full_frame(&self, buffer_id: BufferId, runtime_gen: RuntimeGen) -> Result<()>;
     async fn resize_viewport(
         &self,
@@ -413,10 +412,6 @@ impl EngineAdapter for MockEngineAdapter {
             runtime_gen,
             ignore_cache,
         });
-        Ok(())
-    }
-
-    async fn stop(&self, _id: BufferId, _runtime_gen: RuntimeGen) -> Result<()> {
         Ok(())
     }
 

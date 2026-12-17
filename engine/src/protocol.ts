@@ -106,7 +106,6 @@ export type EngineRequest =
   | { type: "navigate"; buffer_id: number; runtime_gen: number; url: string }
   | { type: "history_step"; buffer_id: number; runtime_gen: number; delta: number }
   | { type: "reload"; buffer_id: number; runtime_gen: number; ignore_cache: boolean }
-  | { type: "stop"; buffer_id: number; runtime_gen: number }
   | { type: "request_full_frame"; buffer_id: number; runtime_gen: number }
   | { type: "frame_consumed"; buffer_id: number; runtime_gen: number; seq: number }
   | { type: "resize_viewport"; buffer_id: number; runtime_gen: number; viewport: ViewportSpec }
