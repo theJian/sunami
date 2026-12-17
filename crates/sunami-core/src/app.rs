@@ -1095,8 +1095,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             }
             PromptActionKind::ConfirmDeleteBuffer => {
                 if let PromptKind::ConfirmDeleteBuffer { buffer_id } = kind {
-                    self.delete_buffer(buffer_id).await?;
-                    self.buffer_list_changed(&mut effects);
+                    self.delete_buffer_and_notify(buffer_id, &mut effects).await?;
                 }
             }
             PromptActionKind::PageMenu => {
@@ -1677,8 +1676,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             "execute-command" => self.open_execute_command_prompt(window_id),
             "delete-current-buffer" => {
                 if let Some(bid) = target_buf_id {
-                    self.delete_buffer(bid).await?;
-                    self.buffer_list_changed(&mut effects);
+                    self.delete_buffer_and_notify(bid, &mut effects).await?;
                 } else if let Some(fallback) = self
                     .windows
                     .get(&window_id)
@@ -2254,6 +2252,16 @@ impl<E: EngineAdapter> BrowserApp<E> {
 
     pub fn take_released_ssh_partitions(&mut self) -> Vec<String> {
         std::mem::take(&mut self.released_ssh_partitions)
+    }
+
+    async fn delete_buffer_and_notify(
+        &mut self,
+        buffer_id: BufferId,
+        effects: &mut Vec<AppEffect>,
+    ) -> Result<()> {
+        self.delete_buffer(buffer_id).await?;
+        self.buffer_list_changed(effects);
+        Ok(())
     }
 
     pub async fn delete_buffer(&mut self, buffer_id: BufferId) -> Result<()> {
@@ -3354,9 +3362,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             (InternalTarget::Buffer(bid), "internal-delete") => {
-                self.delete_buffer(bid).await?;
+                self.delete_buffer_and_notify(bid, effects).await?;
                 self.clamp_internal_selection(window_id);
-                self.buffer_list_changed(effects);
             }
             (InternalTarget::Buffer(bid), "internal-yank") => {
                 if let Some(buf) = self.buffers.get(&bid) {
