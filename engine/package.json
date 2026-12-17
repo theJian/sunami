@@ -13,7 +13,7 @@
     "electron": "45.7.0"
   },
   "devDependencies": {
-    "@types/node": "*",
+    "@types/node": "24.19.5",
     "typescript": "5.9.3"
   }
 }
