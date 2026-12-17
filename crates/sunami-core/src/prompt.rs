@@ -216,6 +216,10 @@ impl PromptSession {
         matches!(self.kind, PromptKind::ConfirmDeleteBuffer { .. })
     }
 
+    fn visible_capacity(&self) -> usize {
+        usize::from(self.max_rows.saturating_sub(2)).max(1)
+    }
+
     pub fn refilter(&mut self) {
         self.pressed_row = None;
         self.filtered.clear();
@@ -265,7 +269,7 @@ impl PromptSession {
             self.selected_idx = 0;
             self.scroll_offset = 0;
         }
-        let visible = usize::from(self.max_rows.saturating_sub(2)).max(1);
+        let visible = self.visible_capacity();
         self.scroll_offset = self.scroll_offset.min(self.filtered.len().saturating_sub(visible));
     }
 
@@ -597,7 +601,7 @@ impl PromptSession {
             self.alt_selected_idx = self.alt_selected_idx.saturating_add_signed(delta)
                 .min(self.alt_actions.len().saturating_sub(1));
         } else {
-            let visible = usize::from(self.max_rows.saturating_sub(2)).max(1);
+            let visible = self.visible_capacity();
             self.scroll_offset = self.scroll_offset.saturating_add_signed(delta)
                 .min(self.filtered.len().saturating_sub(visible));
             self.selected_idx = self.selected_idx.saturating_add_signed(delta)
@@ -615,7 +619,7 @@ impl PromptSession {
         let next = (self.selected_idx as isize + delta).rem_euclid(len) as usize;
         self.selected_idx = next;
 
-        let visible_cap = usize::from(self.max_rows.saturating_sub(2)).max(1);
+        let visible_cap = self.visible_capacity();
         if self.selected_idx < self.scroll_offset {
             self.scroll_offset = self.selected_idx;
         } else if self.selected_idx >= self.scroll_offset + visible_cap {
@@ -654,12 +658,10 @@ impl PromptSession {
         } else {
             self.filtered.len()
         };
-        let visible_items = (list_len as u16).min(self.max_rows.saturating_sub(2));
-        1 + visible_items.max(1) // input bar + at least 1 row
+        1 + list_len.clamp(1, self.visible_capacity()) as u16
     }
 
     pub fn to_snapshot(&self) -> PromptRenderSnapshot {
-        let visible_cap = usize::from(self.max_rows.saturating_sub(2)).max(1);
         if self.alt_actions_active {
             let candidates = self
                 .alt_actions
@@ -694,7 +696,7 @@ impl PromptSession {
             .iter()
             .enumerate()
             .skip(self.scroll_offset)
-            .take(visible_cap)
+            .take(self.visible_capacity())
             .map(|(pos, (r, _))| {
                 let c = self.resolve_ref(*r);
                 let primary = if let Some(code) = &c.hint_code {
