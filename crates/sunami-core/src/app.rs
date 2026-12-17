@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::Utc;
 use sunami_proto::{
-    BufferId, BufferLifecycle, Direction, DownloadState, EngineEvent, EngineInputEvent,
+    BorderCell, BufferId, BufferLifecycle, Direction, DownloadState, EngineEvent, EngineInputEvent,
     HistoryNodeId, InputMode, InternalBufferKind, JsDialogKind, KeyEvent, KeyEventKind,
     PaneContentSnapshot, PaneId,
     PaneRenderSnapshot, PixelRect, RuntimeGen, SplitAxis, StatusBarSnapshot, StorageContext,
@@ -66,6 +66,14 @@ pub struct WindowState {
     pub ssh_host: Option<String>,
     pub last_focused_web_buffer: Option<BufferId>,
     pub supports_patches: bool,
+}
+
+impl WindowState {
+    fn compute_layout(&mut self) -> Vec<BorderCell> {
+        let prompt_rows = self.prompt.as_ref().map_or(0, PromptSession::desired_rows);
+        self.pane_tree
+            .compute_layout(self.cols, self.rows, self.cell_w, self.cell_h, prompt_rows)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -429,9 +437,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             win.cell_w = cell_w;
             win.cell_h = cell_h;
             win.dpr = dpr;
-            let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
-            win.pane_tree
-                .compute_layout(cols, rows, cell_w, cell_h, prompt_rows);
+            win.compute_layout();
             self.reconcile_visibility_and_painting().await?;
         }
         Ok(vec![AppEffect::RenderWindow(window_id)])
@@ -2207,9 +2213,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         if !win.pane_tree.split(axis, new_pane_id, target.clone()) {
             return Ok(());
         }
-        let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
-        win.pane_tree
-            .compute_layout(win.cols, win.rows, win.cell_w, win.cell_h, prompt_rows);
+        win.compute_layout();
 
         if let PaneTarget::WebBuffer(bid) = target {
             win.last_focused_web_buffer = Some(bid);
@@ -2926,14 +2930,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let all_bufs: Vec<&WebBuffer> = self.buffers.values().collect();
         let win = self.windows.get_mut(&window_id)?;
         win.pointer.dirty |= win.pointer.position.is_some();
-        let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
-        let borders = win.pane_tree.compute_layout(
-            win.cols,
-            win.rows,
-            win.cell_w,
-            win.cell_h,
-            prompt_rows,
-        );
+        let borders = win.compute_layout();
 
         let focused_web = match win.pane_tree.focused_leaf().target {
             PaneTarget::WebBuffer(id) => Some(id),
@@ -3185,9 +3182,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
 
     fn recompute_window_layout(&mut self, window_id: WindowId) {
         if let Some(win) = self.windows.get_mut(&window_id) {
-            let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
-            win.pane_tree
-                .compute_layout(win.cols, win.rows, win.cell_w, win.cell_h, prompt_rows);
+            win.compute_layout();
         }
     }
 
@@ -3242,9 +3237,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             } else {
                 win.prompt = Some(s);
             }
-            let prompt_rows = win.prompt.as_ref().map_or(0, PromptSession::desired_rows);
-            win.pane_tree
-                .compute_layout(win.cols, win.rows, win.cell_w, win.cell_h, prompt_rows);
+            win.compute_layout();
         }
     }
 
