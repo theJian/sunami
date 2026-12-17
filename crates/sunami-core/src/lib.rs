@@ -529,7 +529,8 @@ mod tests {
 
     #[tokio::test]
     async fn private_download_row_routes_actions_without_persisting_history() {
-        use crate::{app::BrowserApp, engine::{MockEngineAdapter, MockCall}, storage::SqliteStore};
+        use crate::app::{AppEffect, BrowserApp};
+        use crate::{engine::{MockEngineAdapter, MockCall}, storage::SqliteStore};
         use std::sync::Arc;
         use sunami_proto::{EngineEvent, DownloadAction, DownloadState};
         let dir = tempfile::tempdir().unwrap();
@@ -545,6 +546,13 @@ mod tests {
         for cmd in ["list-downloads", "internal-bottom", "internal-activate", "internal-cancel-download"] {
             app.run_named_command(Some(wid), None, cmd, &[]).await.unwrap();
         }
+        let (_, _, _, effects) = app
+            .run_named_command(Some(wid), None, "internal-yank", &[])
+            .await
+            .unwrap();
+        assert!(effects.iter().any(|e| matches!(
+            e, AppEffect::ClipboardCopy { text, .. } if text == "/tmp/file"
+        )));
         app.handle_engine_event(EngineEvent::DownloadProgress { download_id: "one".into(), received_bytes: 0,
             total_bytes: None, state: DownloadState::Cancelled }).await.unwrap();
         app.run_named_command(Some(wid), None, "internal-retry-download", &[]).await.unwrap();
@@ -1263,7 +1271,7 @@ mod tests {
     #[test]
     fn file_chooser_raw_path_priority_and_downloads_basename_display() {
         use crate::command::CommandRegistry;
-        use crate::internal_buffers::{InternalRowAction, build_internal_buffer_view};
+        use crate::internal_buffers::{InternalTarget, build_internal_buffer_view};
         use crate::keymap::{KeymapManager, KeymapScheme};
         use crate::prompt::{PromptActionKind, PromptCandidate, PromptKind, PromptOutcome, PromptSession};
         use crate::storage::DownloadRecord;
@@ -1330,12 +1338,9 @@ mod tests {
             &[dl],
             &[],
         );
-        assert!(view.lines[2].contains("test-dl.txt"));
-        assert!(!view.lines[2].contains("/very/long/isolated/temp/dir/Downloads/"));
-        assert!(matches!(
-            &view.yank_actions[2],
-            InternalRowAction::YankText(p) if p == "/very/long/isolated/temp/dir/Downloads/test-dl.txt"
-        ));
+        assert!(view[2].text.contains("test-dl.txt"));
+        assert!(!view[2].text.contains("/very/long/isolated/temp/dir/Downloads/"));
+        assert!(matches!(&view[2].target, InternalTarget::Download(id) if id == "dl_1"));
     }
 
     #[test]

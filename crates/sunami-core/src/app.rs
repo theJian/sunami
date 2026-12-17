@@ -17,7 +17,7 @@ use crate::command::{CommandRegistry, CommandScope};
 use crate::config::{Config, RestorePolicy, UserStyle};
 use crate::engine::{CreateRuntimeParams, DocumentRules, EngineAdapter, FindQuery};
 use crate::history::{HistoryNode, HistoryTree};
-use crate::internal_buffers::{InternalRowAction, build_internal_buffer_view, render_snapshot};
+use crate::internal_buffers::{InternalTarget, build_internal_buffer_view, render_snapshot};
 use crate::keymap::{KeyStroke, KeymapManager, ResolveResult};
 use crate::modes::{AutoModeMatcher, DEFAULT_DARK_MODE_CSS, ModeRegistry};
 use crate::pane::{PaneTarget, PaneTree, ViewportOwnershipMap};
@@ -2974,7 +2974,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     );
                     PaneContentSnapshot::Internal(render_snapshot(
                         kind,
-                        &view,
+                        view,
                         leaf.internal_scroll,
                         leaf.internal_selected,
                     ))
@@ -3277,7 +3277,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             &self.downloads,
             &self.messages,
         );
-        let len = view.lines.len();
+        let len = view.len();
         if len == 0 {
             return;
         }
@@ -3300,7 +3300,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         command: &str,
         effects: &mut Vec<AppEffect>,
     ) -> Result<()> {
-        let action = {
+        let target = {
             let all_bufs: Vec<&WebBuffer> = self.buffers.values().collect();
             let Some(win) = self.windows.get(&window_id) else {
                 return Ok(());
@@ -3319,19 +3319,13 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 &self.downloads,
                 &self.messages,
             );
-            let idx = leaf.internal_selected;
-            if command == "internal-delete" {
-                view.delete_actions.get(idx).cloned()
-            } else if command == "internal-yank" {
-                view.yank_actions.get(idx).cloned()
-            } else if command == "internal-toggle-suspend" {
-                view.toggle_suspend_actions.get(idx).cloned()
-            } else {
-                view.row_actions.get(idx).cloned()
-            }
+            let Some(row) = view.into_iter().nth(leaf.internal_selected) else {
+                return Ok(());
+            };
+            row.target
         };
-        match action {
-            Some(InternalRowAction::Download(id)) => {
+        match (target, command) {
+            (InternalTarget::Download(id), _) => {
                 let Some(record) = self.downloads.iter().find(|d| d.id == id) else { return Ok(()); };
                 use sunami_proto::DownloadAction;
                 let action = match command {
@@ -3353,11 +3347,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 };
                 self.engine.control_download(action).await?;
             }
-            _ if matches!(command, "internal-cancel-download" | "internal-retry-download") => {}
-            Some(InternalRowAction::FocusBuffer(bid)) => {
+            (InternalTarget::Buffer(bid), "internal-activate") => {
                 self.focus_buffer_in_window(window_id, bid).await?;
             }
-            Some(InternalRowAction::ToggleSuspendBuffer(bid)) => {
+            (InternalTarget::Buffer(bid), "internal-toggle-suspend") => {
                 if self
                     .buffers
                     .get(&bid)
@@ -3368,20 +3361,30 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     self.focus_buffer_in_window(window_id, bid).await?;
                 }
             }
-            Some(InternalRowAction::DeleteBuffer(bid)) => {
+            (InternalTarget::Buffer(bid), "internal-delete") => {
                 self.delete_buffer(bid).await?;
                 self.clamp_internal_selection(window_id);
                 self.buffer_list_changed(effects);
             }
-            Some(InternalRowAction::JumpHistoryNode(bid, nid)) => {
+            (InternalTarget::Buffer(bid), "internal-yank") => {
+                if let Some(buf) = self.buffers.get(&bid) {
+                    self.copy_text_effect(window_id, buf.url.clone(), effects);
+                }
+            }
+            (InternalTarget::HistoryNode(bid, nid), "internal-activate") => {
                 self.navigate_history(bid, |history| history.jump_to(nid))
                     .await?;
                 self.focus_buffer_in_window(window_id, bid).await?;
             }
-            Some(InternalRowAction::YankText(text)) => {
+            (InternalTarget::HistoryNode(bid, nid), "internal-yank") => {
+                if let Some(node) = self.buffers.get(&bid).and_then(|buf| buf.history.get(nid)) {
+                    self.copy_text_effect(window_id, node.url.clone(), effects);
+                }
+            }
+            (InternalTarget::YankText(text), "internal-activate" | "internal-yank") => {
                 self.copy_text_effect(window_id, text, effects);
             }
-            Some(InternalRowAction::None) | None => {}
+            _ => {}
         }
         Ok(())
     }
@@ -3727,7 +3730,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             &self.downloads,
             &self.messages,
         );
-        let len = view.lines.len();
+        let len = view.len();
         let leaf = win.pane_tree.focused_leaf_mut();
         leaf.internal_selected = leaf.internal_selected.min(len.saturating_sub(1));
         leaf.internal_scroll = leaf.internal_scroll.min(leaf.internal_selected);

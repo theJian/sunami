@@ -76,6 +76,32 @@ async fn press(app: &mut App, wid: WindowId, keys: &str) -> Vec<AppEffect> {
 }
 
 #[tokio::test]
+async fn internal_commands_follow_the_selected_buffer_or_history_row() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = app(&root);
+    let wid = attach(&mut app, "work").await;
+    let id = focused(&app, wid);
+    let header = press(&mut app, wid, "B y d s").await;
+    assert!(!header.iter().any(|e| matches!(e, AppEffect::ClipboardCopy { .. })));
+    assert!(app.buffers[&id].active_runtime.is_some());
+
+    let buffer = press(&mut app, wid, "G y s").await;
+    assert!(buffer.iter().any(|e| matches!(
+        e, AppEffect::ClipboardCopy { text, .. } if text == "https://work.test/"
+    )));
+    assert!(app.buffers[&id].active_runtime.is_none());
+    press(&mut app, wid, "s").await;
+    assert_eq!(focused(&app, wid), id);
+
+    app.buffers.get_mut(&id).unwrap().history.visit("https://other.test/", "Other", 2);
+    app.run_named_command(Some(wid), None, "history-tree", &[]).await.unwrap();
+    let history = press(&mut app, wid, "G y").await;
+    assert!(history.iter().any(|e| matches!(
+        e, AppEffect::ClipboardCopy { text, .. } if text == "https://other.test/"
+    )));
+}
+
+#[tokio::test]
 async fn single_key_delete_defaults_to_cancel_and_keeps_the_live_page() {
     let root = tempfile::tempdir().unwrap();
     let mut app = app(&root);
