@@ -337,11 +337,16 @@ impl PromptSession {
             return PromptOutcome::Continue;
         }
 
+        let code = match &key.code {
+            KeyCode::Char('n') if key.modifiers.ctrl => &KeyCode::Down,
+            KeyCode::Char('p') if key.modifiers.ctrl => &KeyCode::Up,
+            code => code,
+        };
         if self.alt_actions_active {
-            return self.handle_alt_action_key(key);
+            return self.handle_alt_action_key(code);
         }
 
-        match (&key.code, key.modifiers) {
+        match (code, key.modifiers) {
             (KeyCode::Enter, _) => self.execute_action(self.default_action),
             (KeyCode::Tab, m) if !m.shift => {
                 self.toggle_mark_current();
@@ -370,14 +375,6 @@ impl PromptSession {
                 PromptOutcome::Continue
             }
             (KeyCode::Up, _) => {
-                self.move_selection(-1);
-                PromptOutcome::Continue
-            }
-            (KeyCode::Char('n'), m) if m.ctrl => {
-                self.move_selection(1);
-                PromptOutcome::Continue
-            }
-            (KeyCode::Char('p'), m) if m.ctrl => {
                 self.move_selection(-1);
                 PromptOutcome::Continue
             }
@@ -445,15 +442,15 @@ impl PromptSession {
         }
     }
 
-    fn handle_alt_action_key(&mut self, key: &KeyEvent) -> PromptOutcome {
-        match (&key.code, key.modifiers) {
-            (KeyCode::Down, _) | (KeyCode::Char('j'), _) => {
+    fn handle_alt_action_key(&mut self, code: &KeyCode) -> PromptOutcome {
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
                 if !self.alt_actions.is_empty() {
                     self.alt_selected_idx = (self.alt_selected_idx + 1) % self.alt_actions.len();
                 }
                 PromptOutcome::Continue
             }
-            (KeyCode::Up, _) | (KeyCode::Char('k'), _) => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 if !self.alt_actions.is_empty() {
                     self.alt_selected_idx = self
                         .alt_selected_idx
@@ -462,22 +459,7 @@ impl PromptSession {
                 }
                 PromptOutcome::Continue
             }
-            (KeyCode::Char('n'), m) if m.ctrl => {
-                if !self.alt_actions.is_empty() {
-                    self.alt_selected_idx = (self.alt_selected_idx + 1) % self.alt_actions.len();
-                }
-                PromptOutcome::Continue
-            }
-            (KeyCode::Char('p'), m) if m.ctrl => {
-                if !self.alt_actions.is_empty() {
-                    self.alt_selected_idx = self
-                        .alt_selected_idx
-                        .checked_sub(1)
-                        .unwrap_or(self.alt_actions.len() - 1);
-                }
-                PromptOutcome::Continue
-            }
-            (KeyCode::Enter, _) => {
+            KeyCode::Enter => {
                 if let Some(entry) = self.alt_actions.get(self.alt_selected_idx).map(|e| e.kind) {
                     self.execute_action(entry)
                 } else {
