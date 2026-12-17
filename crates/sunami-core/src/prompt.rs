@@ -220,6 +220,10 @@ impl PromptSession {
         usize::from(self.max_rows.saturating_sub(2)).max(1)
     }
 
+    fn alt_scroll_offset(&self) -> usize {
+        (self.alt_selected_idx + 1).saturating_sub(self.visible_capacity())
+    }
+
     pub fn refilter(&mut self) {
         self.pressed_row = None;
         self.filtered.clear();
@@ -549,8 +553,12 @@ impl PromptSession {
         kind: MouseEventKind,
         button: MouseButton,
     ) -> Option<PromptOutcome> {
-        let index = if self.alt_actions_active { row } else { self.scroll_offset + row };
-        let count = if self.alt_actions_active { self.alt_actions.len() } else { self.filtered.len() };
+        let (offset, count) = if self.alt_actions_active {
+            (self.alt_scroll_offset(), self.alt_actions.len())
+        } else {
+            (self.scroll_offset, self.filtered.len())
+        };
+        let index = offset + row;
         if index >= count {
             self.pressed_row = None;
             return None;
@@ -645,10 +653,13 @@ impl PromptSession {
 
     pub fn to_snapshot(&self) -> PromptRenderSnapshot {
         if self.alt_actions_active {
+            let scroll_offset = self.alt_scroll_offset();
             let candidates = self
                 .alt_actions
                 .iter()
                 .enumerate()
+                .skip(scroll_offset)
+                .take(self.visible_capacity())
                 .map(|(i, a)| PromptCandidateSnapshot {
                     id: format!("alt_{i}"),
                     primary: a.label.clone(),
@@ -665,8 +676,8 @@ impl PromptSession {
                 total_candidates: self.alt_actions.len(),
                 filtered_candidates: self.alt_actions.len(),
                 selected_index: self.alt_selected_idx,
-                scroll_offset: 0,
-                max_rows: self.max_rows,
+                scroll_offset,
+                rows: self.desired_rows(),
                 alt_actions_active: true,
                 confirmation: false,
                 candidates,
@@ -707,7 +718,7 @@ impl PromptSession {
             filtered_candidates: self.filtered.len(),
             selected_index: self.selected_idx,
             scroll_offset: self.scroll_offset,
-            max_rows: self.max_rows,
+            rows: self.desired_rows(),
             alt_actions_active: false,
             confirmation: self.is_confirmation(),
             candidates,

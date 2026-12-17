@@ -310,6 +310,42 @@ mod tests {
     }
 
     #[test]
+    fn prompt_action_menu_scrolls_and_clicks_the_visible_action() {
+        use crate::prompt::{
+            PromptActionEntry, PromptActionKind::*, PromptKind, PromptOutcome, PromptSession,
+        };
+        use sunami_proto::{MouseButton, MouseEventKind};
+
+        let mut prompt = PromptSession::new(
+            PromptKind::SetUrl { new_buffer: false, background: false },
+            "Open URL",
+            "https://example.com",
+            vec![],
+            NavigateCurrent,
+            vec![
+                PromptActionEntry { kind: OpenInSplit, label: "Split".into() },
+                PromptActionEntry { kind: OpenNewPrivateBuffer, label: "Private".into() },
+                PromptActionEntry { kind: CopyUrl, label: "Copy".into() },
+            ],
+        );
+        prompt.max_rows = 4;
+        prompt.alt_actions_active = true;
+        prompt.scroll_rows(2);
+
+        let snap = prompt.to_snapshot();
+        assert_eq!(snap.rows, 3);
+        assert_eq!(snap.scroll_offset, 1);
+        assert_eq!(snap.candidates.len(), 2);
+        assert_eq!(snap.candidates[0].primary, "Private");
+        assert!(snap.candidates[1].selected);
+        prompt.mouse_on_row(0, MouseEventKind::Down, MouseButton::Left);
+        assert!(matches!(
+            prompt.mouse_on_row(0, MouseEventKind::Up, MouseButton::Left),
+            Some(PromptOutcome::Execute { action: OpenNewPrivateBuffer, .. })
+        ));
+    }
+
+    #[test]
     fn keymap_precedence_and_auto_mode_rules() {
         use crate::keymap::{KeyStroke, KeymapManager, KeymapScheme, ResolveResult};
         use crate::modes::{AutoModeMatcher, CompiledAutoModeRule};

@@ -5,7 +5,7 @@ use crate::types::{
     PaneId, PixelRect, RuntimeGen, StorageContext, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Requests sent from a `sunami` TTY/CLI client to `sunamid`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,7 +199,8 @@ pub struct PromptRenderSnapshot {
     pub filtered_candidates: usize,
     pub selected_index: usize,
     pub scroll_offset: usize,
-    pub max_rows: u16,
+    /// Prompt height including the header and excluding the status bar.
+    pub rows: u16,
     pub alt_actions_active: bool,
     #[serde(default)]
     pub confirmation: bool,

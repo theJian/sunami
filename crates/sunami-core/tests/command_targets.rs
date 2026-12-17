@@ -93,6 +93,7 @@ async fn single_key_delete_defaults_to_cancel_and_keeps_the_live_page() {
         assert_eq!(snapshot.panes[0].visible_rows, snapshot.rows - 2);
         let prompt = snapshot.prompt.unwrap();
         assert_eq!(prompt.prompt_label, "Delete buffer? [pinned] work.test (y or n)");
+        assert_eq!(prompt.rows, 1);
         assert!(prompt.confirmation);
         assert!(prompt.candidates.is_empty());
         app.handle_text_input(wid, "y".into()).await.unwrap();

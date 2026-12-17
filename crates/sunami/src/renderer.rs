@@ -805,12 +805,7 @@ fn render_centered_text(pane: &PaneRenderSnapshot, lines: &[String], color: &str
 
 fn prompt_row_range(term_rows: u16, prompt: &PromptRenderSnapshot) -> (u16, u16) {
     let status_row = term_rows.saturating_sub(1);
-    let total_rows = if prompt.confirmation {
-        1
-    } else {
-        1 + prompt.candidates.len().max(1) as u16
-    };
-    let top_row = status_row.saturating_sub(total_rows);
+    let top_row = status_row.saturating_sub(prompt.rows);
     (top_row, status_row)
 }
 

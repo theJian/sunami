@@ -166,7 +166,7 @@ fn prompt_menu_uses_terminal_palette_and_default_colors() {
         filtered_candidates: 2,
         selected_index: 0,
         scroll_offset: 0,
-        max_rows: 10,
+        rows: 3,
         alt_actions_active: false,
         confirmation: false,
         candidates: vec![
@@ -221,6 +221,7 @@ fn prompt_menu_uses_terminal_palette_and_default_colors() {
     let prompt = snap.prompt.as_mut().unwrap();
     prompt.filtered_candidates = 0;
     prompt.candidates.clear();
+    prompt.rows = 2;
     let empty_out = renderer.render(&snap);
     let empty_start = empty_out.rfind("\x1b[29;1H").unwrap();
     let empty_end = empty_out[empty_start..].find("\x1b[31;1H").unwrap() + empty_start;
@@ -501,7 +502,7 @@ fn terminal_text_normalizes_controls_before_clipping_and_preserves_unicode_curso
         filtered_candidates: 1,
         selected_index: 0,
         scroll_offset: 0,
-        max_rows: 10,
+        rows: 2,
         alt_actions_active: false,
         confirmation: false,
         candidates: vec![PromptCandidateSnapshot {
