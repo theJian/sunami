@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use globset::{Glob, GlobMatcher};
 use regex::Regex;
-use sunami_proto::BufferId;
 
 pub const DEFAULT_DARK_MODE_CSS: &str = r#"
 html {
@@ -66,33 +65,6 @@ impl ModeRegistry {
             .iter()
             .filter_map(|m| self.modes.get(m.as_str()).map(|s| s.badge.to_string()))
             .collect()
-    }
-}
-
-/// Lifecycle hooks emitted by `sunami-core` (extensible hook seam for future scripting).
-#[derive(Debug, Clone)]
-pub enum HookEvent {
-    BufferCreated { buffer_id: BufferId },
-    NavigationCommitted { buffer_id: BufferId, url: String },
-    ModeToggled { buffer_id: BufferId, mode: String, enabled: bool },
-}
-
-pub type HookCallback = Box<dyn Fn(&HookEvent) + Send + Sync>;
-
-#[derive(Default)]
-pub struct HookBus {
-    listeners: Vec<HookCallback>,
-}
-
-impl HookBus {
-    pub fn subscribe(&mut self, cb: HookCallback) {
-        self.listeners.push(cb);
-    }
-
-    pub fn emit(&self, event: &HookEvent) {
-        for cb in &self.listeners {
-            cb(event);
-        }
     }
 }
 

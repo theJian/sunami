@@ -19,9 +19,7 @@ use crate::engine::{CreateRuntimeParams, DocumentRules, EngineAdapter, FindQuery
 use crate::history::{HistoryNode, HistoryTree};
 use crate::internal_buffers::{InternalRowAction, build_internal_buffer_view, render_snapshot};
 use crate::keymap::{KeyStroke, KeymapManager, ResolveResult};
-use crate::modes::{
-    AutoModeMatcher, DEFAULT_DARK_MODE_CSS, HookBus, HookEvent, ModeRegistry,
-};
+use crate::modes::{AutoModeMatcher, DEFAULT_DARK_MODE_CSS, ModeRegistry};
 use crate::pane::{PaneTarget, PaneTree, ViewportOwnershipMap};
 use crate::prompt::{
     PromptActionEntry, PromptActionKind, PromptCandidate, PromptKind, PromptOutcome, PromptSession,
@@ -126,7 +124,6 @@ pub struct BrowserApp<E: EngineAdapter> {
     pub commands: CommandRegistry,
     pub modes: ModeRegistry,
     pub keymaps: KeymapManager,
-    pub hooks: HookBus,
     pub buffers: BTreeMap<BufferId, WebBuffer>,
     pub windows: BTreeMap<WindowId, WindowState>,
     pub viewport_owners: ViewportOwnershipMap,
@@ -184,7 +181,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
             commands: CommandRegistry::new(),
             modes: ModeRegistry::new(),
             keymaps,
-            hooks: HookBus::default(),
             buffers: BTreeMap::new(),
             windows: BTreeMap::new(),
             viewport_owners: ViewportOwnershipMap::default(),
@@ -500,7 +496,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
             self.default_input_mode(),
         );
         self.buffers.insert(id, buf);
-        self.hooks.emit(&HookEvent::BufferCreated { buffer_id: id });
         id
     }
 
@@ -2144,12 +2139,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
             (enabled, buf.active_runtime, key)
         };
 
-        self.hooks.emit(&HookEvent::ModeToggled {
-            buffer_id,
-            mode: mode_name.to_string(),
-            enabled,
-        });
-
         match mode_name {
             "blocker-mode" => {
                 if let Some(rg) = runtime_gen {
@@ -2510,10 +2499,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     &visit_title,
                     now,
                 );
-                self.hooks.emit(&HookEvent::NavigationCommitted {
-                    buffer_id,
-                    url: url.clone(),
-                });
 
                 // A hash or pushState transition keeps the current document and its policy.
                 if !is_in_page && let Some(buf) = self.buffers.get_mut(&buffer_id)
