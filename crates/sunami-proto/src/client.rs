@@ -194,16 +194,14 @@ pub struct InternalBufferRenderSnapshot {
 pub struct PromptRenderSnapshot {
     pub prompt_label: String,
     pub input: String,
-    pub cursor_pos: usize,
+    /// Byte offset in `input`, or `None` for a read-only header.
+    pub cursor_pos: Option<usize>,
     pub total_candidates: usize,
     pub filtered_candidates: usize,
     pub selected_index: usize,
     pub scroll_offset: usize,
     /// Prompt height including the header and excluding the status bar.
     pub rows: u16,
-    pub alt_actions_active: bool,
-    #[serde(default)]
-    pub confirmation: bool,
     pub candidates: Vec<PromptCandidateSnapshot>,
 }
 

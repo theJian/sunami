@@ -207,8 +207,12 @@ impl PromptSession {
         session
     }
 
-    pub(crate) fn is_confirmation(&self) -> bool {
+    fn is_confirmation(&self) -> bool {
         matches!(self.kind, PromptKind::ConfirmDeleteBuffer { .. })
+    }
+
+    pub(crate) fn is_editable(&self) -> bool {
+        !self.alt_actions_active && !self.is_confirmation()
     }
 
     fn visible_capacity(&self) -> usize {
@@ -287,7 +291,7 @@ impl PromptSession {
     }
 
     pub fn insert_text(&mut self, text: &str) -> PromptOutcome {
-        if self.alt_actions_active || self.is_confirmation() {
+        if !self.is_editable() {
             return PromptOutcome::Continue;
         }
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -647,6 +651,7 @@ impl PromptSession {
     }
 
     pub fn to_snapshot(&self) -> PromptRenderSnapshot {
+        let cursor_pos = self.is_editable().then_some(self.cursor_pos);
         if self.alt_actions_active {
             let scroll_offset = self.alt_scroll_offset();
             let candidates = self
@@ -667,14 +672,12 @@ impl PromptSession {
             return PromptRenderSnapshot {
                 prompt_label: format!("{} [Choose Action]", self.prompt_label),
                 input: self.input.clone(),
-                cursor_pos: self.cursor_pos,
+                cursor_pos,
                 total_candidates: self.alt_actions.len(),
                 filtered_candidates: self.alt_actions.len(),
                 selected_index: self.alt_selected_idx,
                 scroll_offset,
                 rows: self.desired_rows(),
-                alt_actions_active: true,
-                confirmation: false,
                 candidates,
             };
         }
@@ -708,14 +711,12 @@ impl PromptSession {
         PromptRenderSnapshot {
             prompt_label: self.prompt_label.clone(),
             input: self.input.clone(),
-            cursor_pos: self.cursor_pos,
+            cursor_pos,
             total_candidates: self.candidates.len(),
             filtered_candidates: self.filtered.len(),
             selected_index: self.selected_idx,
             scroll_offset: self.scroll_offset,
             rows: self.desired_rows(),
-            alt_actions_active: false,
-            confirmation: self.is_confirmation(),
             candidates,
         }
     }

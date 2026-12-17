@@ -161,14 +161,12 @@ fn prompt_menu_uses_terminal_palette_and_default_colors() {
     snap.prompt = Some(PromptRenderSnapshot {
         prompt_label: "Execute Command".into(),
         input: "re".into(),
-        cursor_pos: 2,
+        cursor_pos: Some(2),
         total_candidates: 2,
         filtered_candidates: 2,
         selected_index: 0,
         scroll_offset: 0,
         rows: 3,
-        alt_actions_active: false,
-        confirmation: false,
         candidates: vec![
             PromptCandidateSnapshot {
                 id: "reload-config".into(),
@@ -497,14 +495,12 @@ fn terminal_text_normalizes_controls_before_clipping_and_preserves_unicode_curso
     snap.prompt = Some(PromptRenderSnapshot {
         prompt_label: "Open\x1b]".into(),
         input: "路\u{009b}径\n".into(),
-        cursor_pos: "路\u{009b}".len(),
+        cursor_pos: Some("路\u{009b}".len()),
         total_candidates: 1,
         filtered_candidates: 1,
         selected_index: 0,
         scroll_offset: 0,
         rows: 2,
-        alt_actions_active: false,
-        confirmation: false,
         candidates: vec![PromptCandidateSnapshot {
             id: "1".into(),
             source_label: "Web".into(),

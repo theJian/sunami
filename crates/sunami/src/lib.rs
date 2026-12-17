@@ -386,14 +386,12 @@ mod tests {
         let mut prompt = PromptRenderSnapshot {
             prompt_label: "Command".into(),
             input: String::new(),
-            cursor_pos: 0,
+            cursor_pos: Some(0),
             total_candidates: 0,
             filtered_candidates: 0,
             selected_index: 0,
             scroll_offset: 0,
             rows: 2,
-            alt_actions_active: false,
-            confirmation: false,
             candidates: vec![],
         };
         let out = renderer.render(&base_snap(vec![], Some(prompt.clone())));
@@ -401,16 +399,22 @@ mod tests {
 
         prompt.prompt_label = "Open URL".into();
         prompt.input = "https://example.com/路径/end".into();
-        prompt.cursor_pos = prompt.input.len();
+        prompt.cursor_pos = Some(prompt.input.len());
         let mut snap = base_snap(vec![], Some(prompt));
         snap.cols = 27;
         let out = renderer.render(&snap);
         assert!(out.contains(" > 路径/end\x1b[7m \x1b[27m"));
         assert!(!out.contains("Tab:mark"));
 
-        snap.prompt.as_mut().unwrap().cursor_pos = "https://example.com/路".len();
+        snap.prompt.as_mut().unwrap().cursor_pos = Some("https://example.com/路".len());
         let out = renderer.render(&snap);
         assert!(out.contains(" > .com/路\x1b[7m径\x1b[27m"));
+
+        snap.cols = 80;
+        snap.prompt.as_mut().unwrap().cursor_pos = None;
+        let out = renderer.render(&snap);
+        assert!(out.contains("Open URL https://example.com/路径/end"));
+        assert!(!out.contains("\x1b[7m") && !out.contains("Tab:mark"));
     }
 
     #[test]
@@ -428,14 +432,12 @@ mod tests {
         let prompt = PromptRenderSnapshot {
             prompt_label: "Open URL".to_string(),
             input: "example".to_string(),
-            cursor_pos: 7,
+            cursor_pos: Some(7),
             total_candidates: 10,
             filtered_candidates: 1,
             selected_index: 0,
             scroll_offset: 0,
             rows: 2,
-            alt_actions_active: false,
-            confirmation: false,
             candidates: vec![PromptCandidateSnapshot {
                 id: "1".to_string(),
                 primary: "Example Site".to_string(),
@@ -851,14 +853,12 @@ mod tests {
         let prompt = PromptRenderSnapshot {
             prompt_label: "Open URL".to_string(),
             input: String::new(),
-            cursor_pos: 0,
+            cursor_pos: Some(0),
             total_candidates: 0,
             filtered_candidates: 0,
             selected_index: 0,
             scroll_offset: 0,
             rows: 2,
-            alt_actions_active: false,
-            confirmation: false,
             candidates: vec![],
         };
 

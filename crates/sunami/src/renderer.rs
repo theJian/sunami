@@ -813,20 +813,18 @@ fn prompt_row_range(term_rows: u16, prompt: &PromptRenderSnapshot) -> (u16, u16)
 const PROMPT_ACCENT_COLOR: u8 = 36;
 
 fn render_prompt_header(top_row: u16, width: usize, prompt: &PromptRenderSnapshot, out: &mut String) {
-    if prompt.alt_actions_active || prompt.confirmation {
-        // Action menus and confirmations have no editable field or marking shortcuts.
+    let Some(cursor_pos) = prompt.cursor_pos else {
         let label = truncate_width(&format!(" {} {}", prompt.prompt_label, prompt.input), width);
         let pad = " ".repeat(width - display_width(&label));
         let _ = write!(out, "\x1b[{};1H\x1b[0m{label}{pad}", top_row + 1);
         return;
-    }
+    };
 
     let label = format!(
         " {} ({}/{}) > ",
         prompt.prompt_label, prompt.filtered_candidates, prompt.total_candidates
     );
-    let (before, after) = prompt.input.split_at(prompt.cursor_pos);
-    // The cursor is a byte offset into the original UTF-8 input.
+    let (before, after) = prompt.input.split_at(cursor_pos);
     let before: String = before.chars().map(plain_cell).collect();
     let after: String = after.chars().map(plain_cell).collect();
     let hint = "[Tab:mark M-o:action Esc:cancel]";

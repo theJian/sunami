@@ -282,8 +282,11 @@ mod tests {
             kind: KeyEventKind::Press,
             text: None,
         };
+        assert_eq!(multi.to_snapshot().cursor_pos, Some("Manual".len()));
         multi.handle_key(&alt_o);
-        assert!(multi.alt_actions_active);
+        assert_eq!(multi.to_snapshot().cursor_pos, None);
+        assert_eq!(multi.insert_text("paste"), PromptOutcome::Continue);
+        assert_eq!(multi.input, "Manual");
 
         let enter = KeyEvent {
             code: KeyCode::Enter,
