@@ -16,7 +16,7 @@ use crate::buffer::{FrameMeta, WebBuffer};
 use crate::command::{CommandRegistry, CommandScope};
 use crate::config::{Config, RestorePolicy, UserStyle};
 use crate::engine::{CreateRuntimeParams, DocumentRules, EngineAdapter, FindQuery};
-use crate::history::HistoryTree;
+use crate::history::{HistoryNode, HistoryTree};
 use crate::internal_buffers::{InternalRowAction, build_internal_buffer_view, render_snapshot};
 use crate::keymap::{KeyStroke, KeymapManager, ResolveResult};
 use crate::modes::{
@@ -1164,7 +1164,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         t.payload.get("node_id").and_then(|v| v.as_u64()),
                     )
                 {
-                    self.jump_to_history_node(BufferId(bid), HistoryNodeId(nid))
+                    let node_id = HistoryNodeId(nid);
+                    self.navigate_history(BufferId(bid), |history| history.jump_to(node_id))
                         .await?;
                 }
             }
@@ -1451,12 +1452,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
             }
             "history-backwards" => {
                 if let Some(bid) = target_buf_id {
-                    self.history_backwards(bid).await?;
+                    self.navigate_history(bid, HistoryTree::back).await?;
                 }
             }
             "history-forwards" => {
                 if let Some(bid) = target_buf_id {
-                    self.history_forwards(bid).await?;
+                    self.navigate_history(bid, HistoryTree::forward).await?;
                 }
             }
             "history-forwards-all-query" => {
@@ -2267,78 +2268,25 @@ impl<E: EngineAdapter> BrowserApp<E> {
         Ok(())
     }
 
-    async fn history_backwards(&mut self, buffer_id: BufferId) -> Result<()> {
-        let (target_url, runtime_gen) = {
-            let Some(buf) = self.buffers.get_mut(&buffer_id) else {
-                return Ok(());
-            };
-            let Some(node) = buf.history.back() else {
-                return Ok(());
-            };
-            let url = node.url.clone();
-            let title = if node.title.is_empty() {
-                url.clone()
-            } else {
-                node.title.clone()
-            };
-            buf.url = url.clone();
-            buf.title = title;
-            (url, buf.active_runtime)
-        };
-        if let Some(rg) = runtime_gen {
-            self.engine.navigate(buffer_id, rg, &target_url).await?;
-        }
-        Ok(())
-    }
-
-    async fn history_forwards(&mut self, buffer_id: BufferId) -> Result<()> {
-        let (target_url, runtime_gen) = {
-            let Some(buf) = self.buffers.get_mut(&buffer_id) else {
-                return Ok(());
-            };
-            let Some(node) = buf.history.forward() else {
-                return Ok(());
-            };
-            let url = node.url.clone();
-            let title = if node.title.is_empty() {
-                url.clone()
-            } else {
-                node.title.clone()
-            };
-            buf.url = url.clone();
-            buf.title = title;
-            (url, buf.active_runtime)
-        };
-        if let Some(rg) = runtime_gen {
-            self.engine.navigate(buffer_id, rg, &target_url).await?;
-        }
-        Ok(())
-    }
-
-    async fn jump_to_history_node(
+    async fn navigate_history(
         &mut self,
         buffer_id: BufferId,
-        node_id: HistoryNodeId,
+        select: impl FnOnce(&mut HistoryTree) -> Option<&HistoryNode>,
     ) -> Result<()> {
-        let (target_url, runtime_gen) = {
-            let Some(buf) = self.buffers.get_mut(&buffer_id) else {
-                return Ok(());
-            };
-            let Some(node) = buf.history.jump_to(node_id) else {
-                return Ok(());
-            };
-            let url = node.url.clone();
-            let title = if node.title.is_empty() {
-                url.clone()
-            } else {
-                node.title.clone()
-            };
-            buf.url = url.clone();
-            buf.title = title;
-            (url, buf.active_runtime)
+        let Some(buf) = self.buffers.get_mut(&buffer_id) else {
+            return Ok(());
         };
-        if let Some(rg) = runtime_gen {
-            self.engine.navigate(buffer_id, rg, &target_url).await?;
+        let Some(node) = select(&mut buf.history) else {
+            return Ok(());
+        };
+        buf.url = node.url.clone();
+        buf.title = if node.title.is_empty() {
+            node.url.clone()
+        } else {
+            node.title.clone()
+        };
+        if let Some(rg) = buf.active_runtime {
+            self.engine.navigate(buffer_id, rg, &buf.url).await?;
         }
         Ok(())
     }
@@ -3472,7 +3420,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 self.buffer_list_changed(effects);
             }
             Some(InternalRowAction::JumpHistoryNode(bid, nid)) => {
-                self.jump_to_history_node(bid, nid).await?;
+                self.navigate_history(bid, |history| history.jump_to(nid))
+                    .await?;
                 self.focus_buffer_in_window(window_id, bid).await?;
             }
             Some(InternalRowAction::YankText(text)) => {
