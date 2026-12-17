@@ -44,7 +44,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             || self.pending_hints.contains_key(&buffer)
             || self.windows.values().any(|w| {
                 matches!(w.prompt.as_ref().map(|p| &p.kind),
-                Some(PromptKind::FollowHint { buffer_id, .. }) if *buffer_id == buffer)
+                Some(PromptKind::FollowHint { buffer_id }) if *buffer_id == buffer)
             })
         {
             self.set_echo(window, "Hint lookup busy");
@@ -151,7 +151,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 self.show_hint_prompt(job.window, query.buffer, job.new_tab, job.copy_only, items);
                 for key in job.keys {
                     if !matches!(self.windows.get(&job.window).and_then(|w| w.prompt.as_ref()).map(|p| &p.kind),
-                        Some(PromptKind::FollowHint { buffer_id, .. }) if *buffer_id == query.buffer)
+                        Some(PromptKind::FollowHint { buffer_id }) if *buffer_id == query.buffer)
                     {
                         break;
                     }

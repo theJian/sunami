@@ -221,11 +221,7 @@ mod tests {
 
         // Exact unique hint code triggers auto-follow immediately.
         let mut session = PromptSession::new(
-            PromptKind::FollowHint {
-                buffer_id: BufferId(1),
-                new_tab: false,
-                copy_only: false,
-            },
+            PromptKind::FollowHint { buffer_id: BufferId(1) },
             "Follow Hint",
             "",
             candidates.clone(),
@@ -237,7 +233,8 @@ mod tests {
         );
         let outcome = session.insert_text("a");
         match outcome {
-            PromptOutcome::Execute { targets, .. } => {
+            PromptOutcome::Execute { action, targets, .. } => {
+                assert_eq!(action, PromptActionKind::ClickHint { new_tab: false });
                 assert_eq!(targets.len(), 1);
                 assert_eq!(targets[0].id, "1");
             }
@@ -246,11 +243,7 @@ mod tests {
 
         // Fuzzy link-text search + Tab multi-marking + M-o alternate action.
         let mut multi = PromptSession::new(
-            PromptKind::FollowHint {
-                buffer_id: BufferId(1),
-                new_tab: true,
-                copy_only: false,
-            },
+            PromptKind::FollowHint { buffer_id: BufferId(1) },
             "Follow Hint (New Buffer)",
             "",
             candidates,
@@ -317,7 +310,7 @@ mod tests {
         use sunami_proto::{MouseButton, MouseEventKind};
 
         let mut prompt = PromptSession::new(
-            PromptKind::SetUrl { new_buffer: false, background: false },
+            PromptKind::SetUrl,
             "Open URL",
             "https://example.com",
             vec![],
@@ -1020,10 +1013,7 @@ mod tests {
             payload: serde_json::json!({ "url": "http://127.0.0.1/page/sub" }),
         }];
         let mut set_url = PromptSession::new(
-            PromptKind::SetUrl {
-                new_buffer: false,
-                background: false,
-            },
+            PromptKind::SetUrl,
             "Open URL",
             "http://127.0.0.1/page/sub",
             cands.clone(),
@@ -1047,10 +1037,7 @@ mod tests {
 
         // Pressing Down picks the candidate suggestion below RawInput.
         let mut set_url_pick = PromptSession::new(
-            PromptKind::SetUrl {
-                new_buffer: false,
-                background: false,
-            },
+            PromptKind::SetUrl,
             "Open URL",
             "page",
             cands,
@@ -1067,11 +1054,7 @@ mod tests {
 
         // 2. FollowHint leading space disables auto-follow and lets fuzzy search match.
         let mut hints = PromptSession::new(
-            PromptKind::FollowHint {
-                buffer_id: BufferId(1),
-                new_tab: false,
-                copy_only: false,
-            },
+            PromptKind::FollowHint { buffer_id: BufferId(1) },
             "Follow Hint",
             "",
             vec![PromptCandidate {

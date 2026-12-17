@@ -910,7 +910,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             PromptOutcome::LiveInputChanged(_) => {
                 let live_hint_update = self.windows.get(&window_id).and_then(|w| {
                     let p = w.prompt.as_ref()?;
-                    if let PromptKind::FollowHint { buffer_id, .. } = p.kind {
+                    if let PromptKind::FollowHint { buffer_id } = p.kind {
                         Some((buffer_id, p.matching_hint_ids()))
                     } else {
                         None
@@ -954,7 +954,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             PromptOutcome::Cancelled => {
                 let kind = self.take_prompt(window_id).map(|p| p.kind);
                 match kind {
-                    Some(PromptKind::FollowHint { buffer_id, .. }) => {
+                    Some(PromptKind::FollowHint { buffer_id }) => {
                         if let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
                         {
                             let _ = self.engine.clear_hints(buffer_id, rg).await;
@@ -1013,7 +1013,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
     ) -> Result<Vec<AppEffect>> {
         let mut effects = vec![AppEffect::RenderWindow(window_id)];
 
-        let clear_hint_buffer = if let PromptKind::FollowHint { buffer_id, .. } = &kind {
+        let clear_hint_buffer = if let PromptKind::FollowHint { buffer_id } = &kind {
             Some(*buffer_id)
         } else {
             None
@@ -1127,7 +1127,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             PromptActionKind::ClickHint { new_tab } => {
-                if let PromptKind::FollowHint { buffer_id, .. } = kind
+                if let PromptKind::FollowHint { buffer_id } = kind
                     && let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime)
                 {
                     for t in &targets {
@@ -3446,10 +3446,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             PromptActionKind::NavigateCurrent
         };
         let session = PromptSession::new(
-            PromptKind::SetUrl {
-                new_buffer,
-                background: false,
-            },
+            PromptKind::SetUrl,
             if new_buffer {
                 "Open URL (New Buffer)"
             } else {
@@ -3640,11 +3637,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             PromptActionKind::ClickHint { new_tab }
         };
         let mut session = PromptSession::new(
-            PromptKind::FollowHint {
-                buffer_id,
-                new_tab,
-                copy_only,
-            },
+            PromptKind::FollowHint { buffer_id },
             if copy_only {
                 "Copy Hint URL"
             } else if new_tab {

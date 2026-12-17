@@ -10,10 +10,7 @@ use crate::fuzzy::fuzzy_score;
 /// Supported Prompt Buffer workflows in V1.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptKind {
-    SetUrl {
-        new_buffer: bool,
-        background: bool,
-    },
+    SetUrl,
     SwitchBuffer,
     ConfirmDeleteBuffer {
         buffer_id: BufferId,
@@ -25,8 +22,6 @@ pub enum PromptKind {
     },
     FollowHint {
         buffer_id: BufferId,
-        new_tab: bool,
-        copy_only: bool,
     },
     JumpToHeading {
         buffer_id: BufferId,
@@ -183,7 +178,7 @@ impl PromptSession {
         let cursor_pos = input.len();
         let allow_raw_input = matches!(
             kind,
-            PromptKind::SetUrl { .. }
+            PromptKind::SetUrl
                 | PromptKind::FindInPage { .. }
                 | PromptKind::SetBookmark { .. }
                 | PromptKind::JsDialogPrompt { .. }
@@ -263,7 +258,7 @@ impl PromptSession {
         }
         let trimmed = self.input.trim();
         if !trimmed.is_empty()
-            && (matches!(self.kind, PromptKind::SetUrl { .. })
+            && (matches!(self.kind, PromptKind::SetUrl)
                 || (matches!(self.kind, PromptKind::FileChooser { .. })
                     && (trimmed.starts_with('/') || trimmed.starts_with('~'))))
         {
