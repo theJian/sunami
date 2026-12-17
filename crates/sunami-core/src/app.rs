@@ -1018,15 +1018,16 @@ impl<E: EngineAdapter> BrowserApp<E> {
         } else {
             None
         };
+        let url_or_input = || {
+            targets
+                .first()
+                .and_then(|target| target.payload.get("url")?.as_str())
+                .unwrap_or(&input)
+        };
 
         match action {
             PromptActionKind::NavigateCurrent => {
-                let raw = targets
-                    .first()
-                    .and_then(|t| t.payload.get("url").and_then(|u| u.as_str()))
-                    .map(str::to_string)
-                    .unwrap_or(input);
-                let url = self.config.resolve_url_or_search(&raw);
+                let url = self.config.resolve_url_or_search(url_or_input());
                 if let Some(bid) = self.focused_web_buffer_id(window_id) {
                     self.navigate_buffer(bid, &url).await?;
                     effects.push(AppEffect::SaveSession);
@@ -1051,11 +1052,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 effects.append(&mut open_eff);
             }
             PromptActionKind::OpenNewPrivateBuffer => {
-                let raw = targets
-                    .first()
-                    .and_then(|t| t.payload.get("url").and_then(|u| u.as_str()))
-                    .map(str::to_string)
-                    .unwrap_or(input);
+                let raw = url_or_input().to_owned();
                 let ctx = StorageContext::Private {
                     id: uuid::Uuid::new_v4().to_string(),
                 };
@@ -1063,13 +1060,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 effects.append(&mut open_eff);
             }
             PromptActionKind::OpenInSplit => {
-                let raw = targets
-                    .first()
-                    .and_then(|t| t.payload.get("url").and_then(|u| u.as_str()))
-                    .map(str::to_string)
-                    .unwrap_or(input);
                 let ctx = self.window_context(window_id);
-                let resolved = self.config.resolve_url_or_search(&raw);
+                let resolved = self.config.resolve_url_or_search(url_or_input());
                 let bid = self.create_buffer_record(ctx, resolved);
                 self.split_window_with_target(
                     window_id,
