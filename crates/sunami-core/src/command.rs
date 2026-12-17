@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 pub enum CommandScope {
     Global,
     WebBuffer,
-    InternalBuffer,
-    Prompt,
 }
 
 #[derive(Debug, Clone)]
