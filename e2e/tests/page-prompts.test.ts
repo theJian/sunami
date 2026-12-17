@@ -164,13 +164,13 @@ describe("page prompt and file chooser edge-case E2E", () => {
             await term.waitForTextGone("Choose File(s) [Tab: mark]");
             await term.waitForText("files:alpha.txt:1");
 
-            // 3. Multi-file upload via Tab marking both alpha.txt and beta.txt.
+            // 3. Mark both files. Include Downloads/ so the random home path can't match both queries.
             await clickHintByText(term, "Upload Multi");
             await term.waitForText("Choose File(s) [Tab: mark]", 10_000);
-            await term.type("alpha.txt");
+            await term.type("Downloads/alpha.txt");
             await term.press("Tab");
             await term.press("ctrl+u");
-            await term.type("beta.txt");
+            await term.type("Downloads/beta.txt");
             await term.press("Tab");
             await term.press("Enter");
             await term.waitForTextGone("Choose File(s) [Tab: mark]");
