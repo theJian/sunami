@@ -90,15 +90,18 @@ describe("sunami tabs, history tree, splits, and isolation E2E", () => {
 
         // Enter cancels by default, leaving the live page intact.
         await term.press("d");
-        await term.waitForText("Delete buffer? PageBeta");
-        await term.waitForText("Cancel (n)");
+        const question = `Delete buffer? ${new URL(fixtures.baseUrl).hostname} (y or n)`;
+        const prompt = await term.waitForText(question);
+        const lines = prompt.text.trimEnd().split("\n");
+        expect(lines.at(-2)?.trim()).toBe(question);
+        expect(lines.at(-1)).toContain("[PROMPT] PageBeta");
         await term.press("Enter");
         await term.waitForTextGone("Delete buffer?");
         expect((await session.daemonStatus()).live_runtimes).toBe(3);
 
         // Confirm deletion and reopen the closed buffer.
         await term.press("d");
-        await term.waitForText("Delete (y)");
+        await term.waitForText(question);
         await term.press("y");
         await term.waitForText("/2]");
         await term.press("u");

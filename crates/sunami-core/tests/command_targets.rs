@@ -83,19 +83,20 @@ async fn single_key_delete_defaults_to_cancel_and_keeps_the_live_page() {
     let id = focused(&app, wid);
     let buf = app.buffers.get_mut(&id).unwrap();
     buf.title = "Draft".into();
+    buf.url = "https://work.test:8443/edit?draft=123#body".into();
     buf.is_pinned = true;
     let runtime = buf.active_runtime.unwrap();
 
-    for cancel in ["Enter", "n", "N", "Esc", "C-g", "M-o C-y Enter"] {
+    for cancel in ["Enter", "n", "N", "Esc", "C-g", "Down Enter", "M-o C-y Enter"] {
         assert_rendered(&press(&mut app, wid, "d").await, wid);
-        let prompt = app.snapshot_for_window(wid).unwrap().prompt.unwrap();
-        assert!(prompt.prompt_label.contains("[pinned]"));
-        assert!(prompt.prompt_label.contains("Draft — https://work.test/"));
-        assert_eq!(prompt.candidates.len(), 2);
-        assert!(prompt.candidates[0].selected);
-        assert!(prompt.candidates[0].primary.starts_with("Cancel"));
-        assert!(prompt.candidates[1].primary.starts_with("Delete"));
+        let snapshot = app.snapshot_for_window(wid).unwrap();
+        assert_eq!(snapshot.panes[0].visible_rows, snapshot.rows - 2);
+        let prompt = snapshot.prompt.unwrap();
+        assert_eq!(prompt.prompt_label, "Delete buffer? [pinned] work.test (y or n)");
+        assert!(prompt.confirmation);
+        assert!(prompt.candidates.is_empty());
         app.handle_text_input(wid, "y".into()).await.unwrap();
+        assert!(app.windows[&wid].prompt.as_ref().unwrap().input.is_empty());
         press(&mut app, wid, cancel).await;
         assert!(app.windows[&wid].prompt.is_none(), "{cancel}");
         assert_eq!(app.buffers[&id].active_runtime, Some(runtime));
@@ -105,7 +106,7 @@ async fn single_key_delete_defaults_to_cancel_and_keeps_the_live_page() {
 
 #[tokio::test]
 async fn confirmation_deletes_the_original_buffer_and_updates_all_windows() {
-    for confirm in ["y", "Y", "Down Enter"] {
+    for confirm in ["y", "Y"] {
         let root = tempfile::tempdir().unwrap();
         let mut app = app(&root);
         let wid = attach(&mut app, "home").await;
@@ -125,9 +126,7 @@ async fn confirmation_deletes_the_original_buffer_and_updates_all_windows() {
 }
 
 #[tokio::test]
-async fn delete_confirmation_warns_about_ephemeral_buffers_and_accepts_clicks() {
-    use sunami_proto::{MouseButton, MouseEvent, MouseEventKind};
-
+async fn delete_confirmation_warns_about_ephemeral_buffers() {
     for context in [
         StorageContext::Private {
             id: "private".into(),
@@ -143,29 +142,13 @@ async fn delete_confirmation_warns_about_ephemeral_buffers_and_accepts_clicks() 
             .attach_window(80, 30, 10, 20, 1.0, vec![], context.clone(), None, true)
             .await
             .unwrap();
-        for (rows_above_status, delete) in [(2, false), (1, true)] {
-            press(&mut app, wid, "d").await;
-            let win = &app.windows[&wid];
-            let label = &win.prompt.as_ref().unwrap().prompt_label;
-            assert!(label.contains(&context.badge()));
-            assert!(label.contains("Cannot reopen"));
-            let y_px = u32::from((win.rows - 1 - rows_above_status) * win.cell_h);
-            for kind in [MouseEventKind::Down, MouseEventKind::Up] {
-                let click = MouseEvent {
-                    kind,
-                    button: MouseButton::Left,
-                    x_px: 50,
-                    y_px,
-                    modifiers: Modifiers::none(),
-                    delta_x: 0,
-                    delta_y: 0,
-                };
-                app.handle_mouse_input(wid, click).await.unwrap();
-            }
-            assert!(app.windows[&wid].prompt.is_none());
-            assert_eq!(app.buffers.is_empty(), delete);
-            assert!(app.closed_stack.is_empty());
-        }
+        press(&mut app, wid, "d").await;
+        let label = &app.windows[&wid].prompt.as_ref().unwrap().prompt_label;
+        assert!(label.contains(&context.badge()));
+        assert!(label.contains("Cannot reopen"));
+        press(&mut app, wid, "y").await;
+        assert!(app.buffers.is_empty());
+        assert!(app.closed_stack.is_empty());
     }
 }
 

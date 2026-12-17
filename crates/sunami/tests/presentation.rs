@@ -168,6 +168,7 @@ fn prompt_menu_uses_terminal_palette_and_default_colors() {
         scroll_offset: 0,
         max_rows: 10,
         alt_actions_active: false,
+        confirmation: false,
         candidates: vec![
             PromptCandidateSnapshot {
                 id: "reload-config".into(),
@@ -502,6 +503,7 @@ fn terminal_text_normalizes_controls_before_clipping_and_preserves_unicode_curso
         scroll_offset: 0,
         max_rows: 10,
         alt_actions_active: false,
+        confirmation: false,
         candidates: vec![PromptCandidateSnapshot {
             id: "1".into(),
             source_label: "Web".into(),

@@ -94,7 +94,6 @@ pub enum PromptActionKind {
     SuspendBuffer,
     DeleteBuffer,
     ConfirmDeleteBuffer,
-    Cancel,
     RunCommand,
     PageMenu,
     ClickHint { new_tab: bool },
@@ -213,27 +212,8 @@ impl PromptSession {
         session
     }
 
-    pub(crate) fn confirm_delete_buffer(buffer_id: BufferId, label: String) -> Self {
-        let mut session = Self::new(
-            PromptKind::ConfirmDeleteBuffer { buffer_id },
-            label,
-            "",
-            vec![],
-            PromptActionKind::Cancel,
-            vec![
-                PromptActionEntry {
-                    kind: PromptActionKind::Cancel,
-                    label: "Cancel (n)".into(),
-                },
-                PromptActionEntry {
-                    kind: PromptActionKind::ConfirmDeleteBuffer,
-                    label: "Delete (y)".into(),
-                },
-            ],
-        );
-        // Start in the action menu so typing and pasting cannot filter out Cancel.
-        session.alt_actions_active = true;
-        session
+    pub(crate) fn is_confirmation(&self) -> bool {
+        matches!(self.kind, PromptKind::ConfirmDeleteBuffer { .. })
     }
 
     pub fn refilter(&mut self) {
@@ -304,7 +284,7 @@ impl PromptSession {
     }
 
     pub fn insert_text(&mut self, text: &str) -> PromptOutcome {
-        if self.alt_actions_active {
+        if self.alt_actions_active || self.is_confirmation() {
             return PromptOutcome::Continue;
         }
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
@@ -323,31 +303,27 @@ impl PromptSession {
             return PromptOutcome::Continue;
         }
         self.pressed_row = None;
-        let confirming_delete = matches!(self.kind, PromptKind::ConfirmDeleteBuffer { .. });
 
         // Cancel on Esc or C-g.
         if key.code == KeyCode::Escape
             || (key.modifiers.ctrl && key.code == KeyCode::Char('g'))
         {
-            if self.alt_actions_active && !confirming_delete {
+            if self.alt_actions_active {
                 self.alt_actions_active = false;
                 return PromptOutcome::Continue;
             }
             return PromptOutcome::Cancelled;
         }
 
-        if confirming_delete {
+        if self.is_confirmation() {
             let mods = key.modifiers;
-            if !mods.ctrl && !mods.alt && !mods.meta {
-                match key.code {
-                    KeyCode::Char('y' | 'Y') => {
-                        return self.execute_action(PromptActionKind::ConfirmDeleteBuffer);
-                    }
-                    KeyCode::Char('n' | 'N') => return PromptOutcome::Cancelled,
-                    _ => {}
-                }
-            }
-            return self.handle_alt_action_key(key);
+            let plain = !mods.ctrl && !mods.alt && !mods.meta;
+            return match key.code {
+                KeyCode::Char('y' | 'Y') if plain => self.execute_action(self.default_action),
+                KeyCode::Char('n' | 'N') if plain => PromptOutcome::Cancelled,
+                KeyCode::Enter => PromptOutcome::Cancelled,
+                _ => PromptOutcome::Continue,
+            };
         }
 
         // Toggle M-o alternate action menu.
@@ -656,7 +632,7 @@ impl PromptSession {
                 .collect()
         } else if let Some((r, _)) = self.filtered.get(self.selected_idx) {
             vec![self.resolve_ref(*r)]
-        } else if self.allow_raw_input || matches!(self.kind, PromptKind::ConfirmDeleteBuffer { .. }) {
+        } else if self.allow_raw_input || self.is_confirmation() {
             vec![]
         } else {
             return PromptOutcome::Continue;
@@ -670,6 +646,9 @@ impl PromptSession {
     }
 
     pub fn desired_rows(&self) -> u16 {
+        if self.is_confirmation() {
+            return 1;
+        }
         let list_len = if self.alt_actions_active {
             self.alt_actions.len()
         } else {
@@ -696,11 +675,7 @@ impl PromptSession {
                 })
                 .collect();
             return PromptRenderSnapshot {
-                prompt_label: if matches!(self.kind, PromptKind::ConfirmDeleteBuffer { .. }) {
-                    self.prompt_label.clone()
-                } else {
-                    format!("{} [Choose Action]", self.prompt_label)
-                },
+                prompt_label: format!("{} [Choose Action]", self.prompt_label),
                 input: self.input.clone(),
                 cursor_pos: self.cursor_pos,
                 total_candidates: self.alt_actions.len(),
@@ -709,6 +684,7 @@ impl PromptSession {
                 scroll_offset: 0,
                 max_rows: self.max_rows,
                 alt_actions_active: true,
+                confirmation: false,
                 candidates,
             };
         }
@@ -749,6 +725,7 @@ impl PromptSession {
             scroll_offset: self.scroll_offset,
             max_rows: self.max_rows,
             alt_actions_active: false,
+            confirmation: self.is_confirmation(),
             candidates,
         }
     }

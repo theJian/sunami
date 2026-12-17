@@ -130,6 +130,9 @@ impl WindowState {
         let (Some(prompt), Some((_, y))) = (&self.prompt, self.pointer.position) else {
             return "default";
         };
+        if prompt.is_confirmation() {
+            return "default";
+        }
         let row = y / u32::from(self.cell_h.max(1));
         let status = u32::from(self.rows.saturating_sub(1));
         let top = status.saturating_sub(u32::from(prompt.desired_rows()));

@@ -1100,7 +1100,6 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
                 self.buffer_list_changed(&mut effects);
             }
-            PromptActionKind::Cancel => {}
             PromptActionKind::ConfirmDeleteBuffer => {
                 if let PromptKind::ConfirmDeleteBuffer { buffer_id } = kind {
                     self.delete_buffer(buffer_id).await?;
@@ -3586,12 +3585,18 @@ impl<E: EngineAdapter> BrowserApp<E> {
         if buf.context.is_ephemeral() {
             label.push_str(&format!("[{}] Cannot reopen. ", buf.context.badge()));
         }
-        if !buf.title.is_empty() && buf.title != buf.url {
-            label.push_str(&buf.title);
-            label.push_str(" — ");
-        }
-        label.push_str(&buf.url);
-        let session = PromptSession::confirm_delete_buffer(buffer_id, label);
+        let url = url::Url::parse(&buf.url).ok();
+        let fallback = if buf.title.is_empty() { &buf.url } else { &buf.title };
+        label.push_str(url.as_ref().and_then(url::Url::host_str).unwrap_or(fallback));
+        label.push_str(" (y or n)");
+        let session = PromptSession::new(
+            PromptKind::ConfirmDeleteBuffer { buffer_id },
+            label,
+            "",
+            vec![],
+            PromptActionKind::ConfirmDeleteBuffer,
+            vec![],
+        );
         self.install_prompt(window_id, session);
     }
 

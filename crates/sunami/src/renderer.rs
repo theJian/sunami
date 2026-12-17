@@ -805,8 +805,11 @@ fn render_centered_text(pane: &PaneRenderSnapshot, lines: &[String], color: &str
 
 fn prompt_row_range(term_rows: u16, prompt: &PromptRenderSnapshot) -> (u16, u16) {
     let status_row = term_rows.saturating_sub(1);
-    let cand_rows = prompt.candidates.len().max(1) as u16;
-    let total_rows = 1 + cand_rows;
+    let total_rows = if prompt.confirmation {
+        1
+    } else {
+        1 + prompt.candidates.len().max(1) as u16
+    };
     let top_row = status_row.saturating_sub(total_rows);
     (top_row, status_row)
 }
@@ -815,8 +818,8 @@ fn prompt_row_range(term_rows: u16, prompt: &PromptRenderSnapshot) -> (u16, u16)
 const PROMPT_ACCENT_COLOR: u8 = 36;
 
 fn render_prompt_header(top_row: u16, width: usize, prompt: &PromptRenderSnapshot, out: &mut String) {
-    if prompt.alt_actions_active {
-        // Action menus have no editable field or marking shortcuts.
+    if prompt.alt_actions_active || prompt.confirmation {
+        // Action menus and confirmations have no editable field or marking shortcuts.
         let label = truncate_width(&format!(" {} {}", prompt.prompt_label, prompt.input), width);
         let pad = " ".repeat(width - display_width(&label));
         let _ = write!(out, "\x1b[{};1H\x1b[0m{label}{pad}", top_row + 1);

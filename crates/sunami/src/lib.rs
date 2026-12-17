@@ -393,6 +393,7 @@ mod tests {
             scroll_offset: 0,
             max_rows: 10,
             alt_actions_active: false,
+            confirmation: false,
             candidates: vec![],
         };
         let out = renderer.render(&base_snap(vec![], Some(prompt.clone())));
@@ -434,6 +435,7 @@ mod tests {
             scroll_offset: 0,
             max_rows: 10,
             alt_actions_active: false,
+            confirmation: false,
             candidates: vec![PromptCandidateSnapshot {
                 id: "1".to_string(),
                 primary: "Example Site".to_string(),
@@ -856,6 +858,7 @@ mod tests {
             scroll_offset: 0,
             max_rows: 10,
             alt_actions_active: false,
+            confirmation: false,
             candidates: vec![],
         };
 

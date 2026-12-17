@@ -201,6 +201,8 @@ pub struct PromptRenderSnapshot {
     pub scroll_offset: usize,
     pub max_rows: u16,
     pub alt_actions_active: bool,
+    #[serde(default)]
+    pub confirmation: bool,
     pub candidates: Vec<PromptCandidateSnapshot>,
 }
 
