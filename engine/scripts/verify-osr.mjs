@@ -26,6 +26,7 @@ function findFreePort() {
 
 function startTestHttpServer() {
   const seenRequests = [];
+  let downloadAttempts = 0;
   const server = http.createServer((req, res) => {
     seenRequests.push(req.url);
     if (req.url === "/blocked-ad.js") {
@@ -40,9 +41,11 @@ function startTestHttpServer() {
     }
     if (req.url === "/fixture-download") {
       res.writeHead(200, { "content-type": "application/octet-stream", "content-length": 12,
+        "x-content-type-options": "nosniff",
         "content-disposition": 'attachment; filename="sunami-fixture.txt"' });
       res.write("hello ");
-      setTimeout(() => res.end("world!"), 600);
+      // Keep the first transfer open until cancelled. Only the retry should finish.
+      if (++downloadAttempts > 1) res.end("world!");
       return;
     }
     if (req.url?.startsWith("/sign-in?")) {
