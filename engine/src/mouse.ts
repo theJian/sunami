@@ -54,6 +54,11 @@ export class PageMouse {
     });
   }
 
+  refreshHover(): void {
+    if (!this.position || this.pressed.size > 0) return;
+    this.contents.sendInputEvent({ type: "mouseMove", ...this.position });
+  }
+
   leave(): void {
     // Release outside the page so losing capture cannot activate a link under the last position.
     for (const [button, clickCount] of this.pressed) {

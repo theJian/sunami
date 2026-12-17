@@ -10,7 +10,7 @@
     "verify-osr": "node scripts/verify-osr.mjs"
   },
   "dependencies": {
-    "electron": "40.10.2"
+    "electron": "45.7.0"
   },
   "devDependencies": {
     "@types/node": "*",

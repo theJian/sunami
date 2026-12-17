@@ -98,7 +98,9 @@ describe("sunami commands, modes, internal buffers, and CLI E2E", () => {
         await term.press("/");
         await term.waitForText("Find (");
         await term.type("needle");
+        await term.waitForText("Find: 1/3");
         await term.press("Enter");
+        await term.waitForTextGone("Find (");
         await term.waitForText("Find: 1/3");
 
         await term.press("n");

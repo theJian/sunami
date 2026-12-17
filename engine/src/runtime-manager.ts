@@ -1126,6 +1126,8 @@ export class RuntimeManager {
 
     win.webContents.on("did-navigate", (_e, url) => {
       if (this.runtimes.get(slot.bufferId) !== slot) return;
+      // A navigation started while hidden can commit a paused view after the buffer resumes.
+      if (slot.painting && !win.webContents.isPainting()) win.webContents.startPainting();
       if (loading) reportLoad(LOAD_PROGRESS.committed);
       this.cancelPreloadRequests(slot);
       slot.mediaGranted = false;
@@ -1153,6 +1155,8 @@ export class RuntimeManager {
 
     win.webContents.on("dom-ready", () => {
       if (loading) reportLoad(LOAD_PROGRESS.domReady);
+      // A buffer switch can deliver the stationary pointer to the previous document.
+      slot.mouse.refreshHover();
     });
 
     win.webContents.on("did-finish-load", () => {

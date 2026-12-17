@@ -736,13 +736,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
         window_id: WindowId,
         key: KeyEvent,
     ) -> Result<Vec<AppEffect>> {
-        let cleared_echo = if key.kind != KeyEventKind::Release {
-            self.windows
-                .get_mut(&window_id)
-                .is_some_and(|w| w.echo_message.take().is_some())
-        } else {
-            false
-        };
+        let cleared_echo = key.kind != KeyEventKind::Release
+            && self.windows.get_mut(&window_id).is_some_and(|w| {
+                let accept_find = key.code == sunami_proto::KeyCode::Enter
+                    && w.prompt.as_ref().is_some_and(|p| {
+                        matches!(p.kind, PromptKind::FindInPage { .. }) && !p.input.is_empty()
+                    });
+                !accept_find && w.echo_message.take().is_some()
+            });
 
         if self.queue_hint_input(window_id, hints::Input::Key(&key)) {
             return Ok(vec![]);
@@ -1270,20 +1271,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
                             .await;
                         self.last_find = None;
                     } else {
-                        self.last_find = Some((buffer_id, input.clone()));
-                        self.engine
-                            .find_in_page(
-                                buffer_id,
-                                rg,
-                                FindQuery {
-                                    text: input,
-                                    forward,
-                                    match_case: false,
-                                    find_next: true,
-                                    stop: false,
-                                },
-                            )
-                            .await?;
+                        // Live input already selected a match. Enter accepts it without advancing.
+                        self.last_find = Some((buffer_id, input));
                     }
                 }
             }
