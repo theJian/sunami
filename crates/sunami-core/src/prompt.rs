@@ -651,9 +651,20 @@ impl PromptSession {
     }
 
     pub fn to_snapshot(&self) -> PromptRenderSnapshot {
-        let cursor_pos = self.is_editable().then_some(self.cursor_pos);
+        let mut snapshot = PromptRenderSnapshot {
+            prompt_label: self.prompt_label.clone(),
+            input: self.input.clone(),
+            cursor_pos: self.is_editable().then_some(self.cursor_pos),
+            total_candidates: self.candidates.len(),
+            filtered_candidates: self.filtered.len(),
+            rows: self.desired_rows(),
+            candidates: Vec::new(),
+        };
         if self.alt_actions_active {
-            let candidates = self
+            snapshot.prompt_label.push_str(" [Choose Action]");
+            snapshot.total_candidates = self.alt_actions.len();
+            snapshot.filtered_candidates = self.alt_actions.len();
+            snapshot.candidates = self
                 .alt_actions
                 .iter()
                 .enumerate()
@@ -668,18 +679,10 @@ impl PromptSession {
                     selected: i == self.alt_selected_idx,
                 })
                 .collect();
-            return PromptRenderSnapshot {
-                prompt_label: format!("{} [Choose Action]", self.prompt_label),
-                input: self.input.clone(),
-                cursor_pos,
-                total_candidates: self.alt_actions.len(),
-                filtered_candidates: self.alt_actions.len(),
-                rows: self.desired_rows(),
-                candidates,
-            };
+            return snapshot;
         }
 
-        let candidates = self
+        snapshot.candidates = self
             .filtered
             .iter()
             .enumerate()
@@ -705,15 +708,7 @@ impl PromptSession {
             })
             .collect();
 
-        PromptRenderSnapshot {
-            prompt_label: self.prompt_label.clone(),
-            input: self.input.clone(),
-            cursor_pos,
-            total_candidates: self.candidates.len(),
-            filtered_candidates: self.filtered.len(),
-            rows: self.desired_rows(),
-            candidates,
-        }
+        snapshot
     }
 }
 
