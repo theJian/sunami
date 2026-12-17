@@ -443,6 +443,30 @@ mod tests {
         assert_eq!(dis_loc, vec!["blocker-mode"]);
     }
 
+    #[test]
+    fn auto_mode_reenables_defaults_in_rule_order() {
+        use crate::modes::{AutoModeMatcher, CompiledAutoModeRule};
+
+        let rule = |enable: &str, disable: &str| {
+            CompiledAutoModeRule::compile("*", false, vec![enable.into()], vec![disable.into()])
+                .unwrap()
+        };
+        let matcher = AutoModeMatcher::new(vec![
+            rule("no-script-mode", "blocker-mode"),
+            rule("blocker-mode", "reader-mode"),
+            rule("no-script-mode", "no-script-mode"),
+        ]);
+        let url = "https://example.com/";
+        let (enable, disable) = matcher.matching_diffs(url);
+        assert_eq!(enable, ["blocker-mode"]);
+        assert_eq!(disable, ["reader-mode", "no-script-mode"]);
+
+        let defaults = ["blocker-mode", "dark-mode", "reader-mode"].map(String::from);
+        let (desired, disabled) = matcher.evaluate(url, &defaults);
+        assert_eq!(desired, ["dark-mode", "blocker-mode"]);
+        assert_eq!(disabled, ["reader-mode"]);
+    }
+
     #[tokio::test]
     async fn adopted_popup_close_removes_only_its_generation() {
         use crate::{app::BrowserApp, engine::MockEngineAdapter, storage::SqliteStore};
