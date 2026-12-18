@@ -168,7 +168,7 @@ async function main() {
   const worker = spawn(
     electronBin,
     [
-      path.join(engineDir, "dist/main.js"),
+      path.join(engineDir, "scripts/verify-osr-worker.cjs"),
       `--remote-debugging-port=${debugPort}`,
       "--remote-debugging-address=127.0.0.1",
       "--use-fake-device-for-media-stream",
@@ -416,25 +416,18 @@ async function main() {
       "malformed devtools_frontend_url"
     );
 
-    const dlgRpcId = reqId++;
-    send({
-      type: "execute_script",
-      req_id: dlgRpcId,
-      buffer_id: 1,
-      runtime_gen: 1,
-      js: "confirm('Sunami?')",
-    });
-    const dlgEv = await waitFor(
-      (e) => e.type === "dialog_requested" && e.buffer_id === 1,
-      "dialog_requested"
-    );
-    assert.equal(dlgEv.kind, "confirm");
-    send({ type: "respond_dialog", req_id: dlgEv.req_id, accept: true, prompt_text: null });
-    const dlgReply = await waitFor(
-      (e) => e.type === "command_response" && e.req_id === dlgRpcId,
-      "confirm script result"
-    );
-    assert.equal(dlgReply.payload, true);
+    async function checkConfirm(buffer_id, message, accept) {
+      const scriptId = reqId++;
+      send({ type: "execute_script", req_id: scriptId, buffer_id, runtime_gen: 1,
+        js: `confirm(${JSON.stringify(message)})` });
+      const dialog = await waitFor(e => e.type === "dialog_requested" && e.message === message, message);
+      assert.equal(dialog.kind, "confirm");
+      assert.equal(dialog.buffer_id, buffer_id);
+      send({ type: "respond_dialog", req_id: dialog.req_id, accept, prompt_text: null });
+      const result = await waitFor(e => e.type === "command_response" && e.req_id === scriptId, "dialog closed");
+      assert.equal(result.payload, accept);
+    }
+    await checkConfirm(1, "Sunami?", true);
 
     // File chooser upload via hint click on <input type="file">.
     const fileHints = await rpc(
@@ -469,15 +462,7 @@ async function main() {
     }, "open duplicate URL");
     await waitFor(e => e.type === "load_state_changed" && e.buffer_id === 5 && !e.loading, "duplicate ready");
     for (const buffer_id of [1, 5]) {
-      const scriptId = reqId++;
-      const message = `Confirm view ${buffer_id}`;
-      send({ type: "execute_script", req_id: scriptId, buffer_id, runtime_gen: 1,
-        js: `confirm(${JSON.stringify(message)})` });
-      const dialog = await waitFor(e => e.type === "dialog_requested" && e.message === message, message);
-      assert.equal(dialog.buffer_id, buffer_id);
-      send({ type: "respond_dialog", req_id: dialog.req_id, accept: false, prompt_text: null });
-      const result = await waitFor(e => e.type === "command_response" && e.req_id === scriptId, "dialog closed");
-      assert.equal(result.payload, false);
+      await checkConfirm(buffer_id, `Confirm view ${buffer_id}`, false);
       const prior = events.length;
       await rpc({ type: "execute_script", buffer_id, runtime_gen: 1,
         js: "document.querySelector('input[type=file]').click()" }, "open file picker");
@@ -498,6 +483,7 @@ async function main() {
       const check = await rpc({ type: "execute_script", buffer_id: child, runtime_gen: 1,
         js: "[location.search,document.cookie,!!opener]" }, "inspect child");
       assert.deepEqual(check, ["?" + name, "fixture=shared", true]);
+      await checkConfirm(child, `Confirm popup ${name}`, true);
       await rpc({ type: "execute_script", buffer_id: child, runtime_gen: 1,
         js: "setTimeout(() => window.close(), 10); true" }, "child closes itself");
       await waitFor(e => e.type === "popup_closed" && e.buffer_id === child, "closed child");
@@ -646,6 +632,7 @@ async function main() {
 
     send({ type: "shutdown" });
     await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual(events.filter(e => e.type === "window_shown"), [], "OSR windows must stay hidden");
     console.log("ALL 6 ELECTRON OSR MILESTONE-0 GATES PASSED");
   } finally {
     worker.kill();
