@@ -195,4 +195,103 @@ describe("cold daemon lifecycle and CLI E2E", () => {
     },
     35_000,
   );
+
+  test(
+    "sunami buffers lists background-queued URLs as JSON before any window opens and matches Switch Buffer",
+    async () => {
+      interface BufferSummaryJson {
+        id: number;
+        url: string;
+        title: string;
+        context:
+          | { kind: "profile"; name: string }
+          | { kind: "private"; id: string }
+          | { kind: "ssh"; host: string; session_id: string };
+        lifecycle: { state: string; reason?: string };
+        modes: string[];
+        is_pinned: boolean;
+        is_devtools: boolean;
+      }
+
+      interface BufferListJson {
+        type: string;
+        buffers: BufferSummaryJson[];
+      }
+
+      await withColdSunamiEnv("cli-buffers-list", async (cold) => {
+        const urlB = fixtures.url("/page-b");
+        const urlC = fixtures.url("/page-c");
+        const urlA = fixtures.url("/page-a");
+
+        const openDefault = await cold.runCli(["open", "--background", urlB, urlC]);
+        expect(openDefault.exitCode).toBe(0);
+        const defaultIds = (
+          JSON.parse(openDefault.stdout) as { ok: boolean; data?: { buffer_ids?: number[] } }
+        ).data?.buffer_ids;
+        expect(defaultIds).toHaveLength(2);
+
+        const openWork = await cold.runCli(["open", "--background", "--profile", "work", urlA]);
+        expect(openWork.exitCode).toBe(0);
+        const workIds = (
+          JSON.parse(openWork.stdout) as { ok: boolean; data?: { buffer_ids?: number[] } }
+        ).data?.buffer_ids;
+        expect(workIds).toHaveLength(1);
+
+        const openPrivate = await cold.runCli(["open", "--background", "--private", urlA]);
+        expect(openPrivate.exitCode).toBe(0);
+        const privateIds = (
+          JSON.parse(openPrivate.stdout) as { ok: boolean; data?: { buffer_ids?: number[] } }
+        ).data?.buffer_ids;
+        expect(privateIds).toHaveLength(1);
+
+        const listRes = await cold.runCli(["buffers"]);
+        expect(listRes.exitCode).toBe(0);
+        const parsed = JSON.parse(listRes.stdout) as BufferListJson;
+        expect(parsed.type).toBe("buffer_list");
+        expect(parsed.buffers).toHaveLength(4);
+
+        const expectedIds = [...defaultIds!, ...workIds!, ...privateIds!];
+        expect(parsed.buffers.map((b) => b.id)).toEqual(expectedIds);
+        expect(parsed.buffers.map((b) => b.url)).toEqual([urlB, urlC, urlA, urlA]);
+        for (const buf of parsed.buffers) {
+          expect(buf.lifecycle.state).toBe("unloaded");
+          expect(buf.is_pinned).toBe(false);
+          expect(buf.is_devtools).toBe(false);
+        }
+        expect(parsed.buffers[0].context).toEqual({ kind: "profile", name: "default" });
+        expect(parsed.buffers[1].context).toEqual({ kind: "profile", name: "default" });
+        expect(parsed.buffers[2].context).toEqual({ kind: "profile", name: "work" });
+        expect(parsed.buffers[3].context.kind).toBe("private");
+
+        // Querying `sunami buffers` must not wake background buffers or open windows.
+        const st = await cold.daemonStatus();
+        expect(st.windows).toBe(0);
+        expect(st.live_runtimes).toBe(0);
+        expect(st.buffers).toBe(4);
+
+        // Next interactive window sees those background buffers under `b` (Switch Buffer).
+        const term = await cold.open(urlA, { profile: "ghostty" });
+        await term.waitForText("PageAlpha", 15_000);
+        await term.waitForPixel(400, 240, [204, 51, 51], 20, 15_000);
+
+        await term.press("b");
+        const promptScreen = await term.waitForText("Switch Buffer");
+        expect(promptScreen.text).toContain("/page-b");
+        expect(promptScreen.text).toContain("/page-c");
+
+        await term.press("Escape");
+        await term.waitForTextGone("Switch Buffer");
+        await term.type("ZQ");
+        expect((await term.waitForExit()).exitCode).toBe(0);
+        await waitForFileGone(cold.socketPath);
+        await expectCleanTerminalRestore(term);
+
+        // Querying buffers after sunamid stops must fail instead of auto-starting the daemon.
+        const stoppedRes = await cold.runCli(["buffers"]);
+        expect(stoppedRes.exitCode).not.toBe(0);
+        expect(fs.existsSync(cold.socketPath)).toBe(false);
+      });
+    },
+    35_000,
+  );
 });

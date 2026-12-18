@@ -53,6 +53,8 @@ enum Commands {
         command: String,
         args: Vec<String>,
     },
+    /// List buffers in the running daemon.
+    Buffers,
     /// Inspect or control the sunamid daemon.
     Daemon {
         #[command(subcommand)]
@@ -194,6 +196,16 @@ async fn handle_subcommand(
                     reply,
                     DaemonEvent::CommandResult { ok: false, .. } | DaemonEvent::Error { .. }
                 ) {
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Buffers => {
+            let mut conn = DaemonRpcConn::connect_existing(socket_path).await?;
+            conn.send(&ClientRequest::ListBuffers).await?;
+            if let Some(reply) = conn.recv().await? {
+                println!("{}", serde_json::to_string_pretty(&reply)?);
+                if matches!(reply, DaemonEvent::Error { .. }) {
                     std::process::exit(1);
                 }
             }

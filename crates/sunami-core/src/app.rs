@@ -5,11 +5,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::Utc;
 use sunami_proto::{
-    BorderCell, BufferId, BufferLifecycle, Direction, DownloadState, EngineEvent, EngineInputEvent,
-    HistoryNodeId, InputMode, InternalBufferKind, JsDialogKind, KeyEvent, KeyEventKind,
-    PaneContentSnapshot, PaneId,
-    PaneRenderSnapshot, PixelRect, RuntimeGen, SplitAxis, StatusBarSnapshot, StorageContext,
-    ViewportSpec, WindowId, WindowRenderSnapshot,
+    BorderCell, BufferId, BufferLifecycle, BufferSummary, Direction, DownloadState, EngineEvent,
+    EngineInputEvent, HistoryNodeId, InputMode, InternalBufferKind, JsDialogKind, KeyEvent,
+    KeyEventKind, PaneContentSnapshot, PaneId, PaneRenderSnapshot, PixelRect, RuntimeGen,
+    SplitAxis, StatusBarSnapshot, StorageContext, ViewportSpec, WindowId, WindowRenderSnapshot,
 };
 
 use crate::buffer::{FrameMeta, WebBuffer};
@@ -476,6 +475,23 @@ impl<E: EngineAdapter> BrowserApp<E> {
         }
         self.buffer_list_changed(&mut effects);
         Ok((created, effects))
+    }
+
+    /// Returns metadata for every tracked buffer ordered by `BufferId`.
+    pub fn list_buffers(&self) -> Vec<BufferSummary> {
+        self.buffers
+            .values()
+            .map(|b| BufferSummary {
+                id: b.id,
+                url: b.url.clone(),
+                title: b.title.clone(),
+                context: b.context.clone(),
+                lifecycle: b.lifecycle.clone(),
+                modes: b.modes.clone(),
+                is_pinned: b.is_pinned,
+                is_devtools: b.is_devtools,
+            })
+            .collect()
     }
 
     fn buffer_list_changed(&self, effects: &mut Vec<AppEffect>) {

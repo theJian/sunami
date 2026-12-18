@@ -1374,4 +1374,78 @@ mod tests {
             ResolveResult::Exact("internal-yank".to_string())
         );
     }
+
+    #[tokio::test]
+    async fn list_buffers_projects_headless_and_live_buffers_in_id_order() {
+        use std::sync::Arc;
+        use crate::app::BrowserApp;
+        use crate::engine::MockEngineAdapter;
+        use crate::storage::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Arc::new(MockEngineAdapter::new());
+        let mut app = BrowserApp::new(
+            mock,
+            dir.path().into(),
+            dir.path().into(),
+            SqliteStore::open_in_memory().unwrap(),
+        )
+        .unwrap();
+
+        assert!(app.list_buffers().is_empty());
+
+        let default_ctx = StorageContext::Profile {
+            name: "default".into(),
+        };
+        let work_ctx = StorageContext::Profile {
+            name: "work".into(),
+        };
+        let private_ctx = StorageContext::Private {
+            id: "priv-1".into(),
+        };
+
+        let (default_ids, _) = app
+            .open_urls(
+                vec!["https://a.test/".into(), "https://b.test/".into()],
+                default_ctx.clone(),
+                true,
+            )
+            .await
+            .unwrap();
+        let (work_ids, _) = app
+            .open_urls(vec!["https://work.test/".into()], work_ctx.clone(), true)
+            .await
+            .unwrap();
+        let (private_ids, _) = app
+            .open_urls(vec!["https://secret.test/".into()], private_ctx.clone(), true)
+            .await
+            .unwrap();
+
+        let listed = app.list_buffers();
+        assert_eq!(listed.len(), 4);
+        assert_eq!(
+            listed.iter().map(|b| b.id).collect::<Vec<_>>(),
+            vec![default_ids[0], default_ids[1], work_ids[0], private_ids[0]]
+        );
+        assert_eq!(listed[0].url, "https://a.test/");
+        assert_eq!(listed[0].title, "https://a.test/");
+        assert_eq!(listed[0].context, default_ctx);
+        assert_eq!(listed[0].lifecycle, BufferLifecycle::Unloaded);
+        assert_eq!(listed[0].modes, app.config.default_modes_for_profile("default"));
+        assert!(!listed[0].is_pinned);
+        assert!(!listed[0].is_devtools);
+        assert_eq!(listed[2].context, work_ctx);
+        assert_eq!(listed[3].context, private_ctx);
+
+        // Pin one buffer and attach a window to wake the first default buffer.
+        app.buffers.get_mut(&work_ids[0]).unwrap().is_pinned = true;
+        app.attach_window(80, 24, 10, 20, 1.0, vec![], default_ctx, None, true)
+            .await
+            .unwrap();
+
+        let updated = app.list_buffers();
+        assert_eq!(updated[0].lifecycle, BufferLifecycle::Loading);
+        assert_eq!(updated[1].lifecycle, BufferLifecycle::Unloaded);
+        assert!(updated[2].is_pinned);
+    }
 }

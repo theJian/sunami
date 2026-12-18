@@ -518,6 +518,13 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                     }
                     break;
                 }
+                ClientRequest::ListBuffers => {
+                    if let Some(ch) = clients.get(&conn_id) {
+                        let _ = ch.tx.send(DaemonEvent::BufferList {
+                            buffers: app.list_buffers(),
+                        });
+                    }
+                }
                 ClientRequest::RefreshFrame { buffer_id } => {
                     if let Some(ch) = clients.get_mut(&conn_id)
                         && let Some(generation) = app.buffers.get(&buffer_id).and_then(|b| b.active_runtime)

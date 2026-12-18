@@ -224,4 +224,42 @@ mod tests {
         );
         assert_eq!(val.get("req_id").and_then(|v| v.as_u64()), Some(2));
     }
+
+    #[test]
+    fn list_buffers_request_and_response_round_trip_over_json() {
+        let req_val = serde_json::to_value(ClientRequest::ListBuffers).unwrap();
+        assert_eq!(
+            req_val.get("type").and_then(|v| v.as_str()),
+            Some("list_buffers")
+        );
+        let req_back: ClientRequest = serde_json::from_value(req_val).unwrap();
+        assert!(matches!(req_back, ClientRequest::ListBuffers));
+
+        let summary = BufferSummary {
+            id: BufferId(3),
+            url: "https://example.com/".to_string(),
+            title: "Example".to_string(),
+            context: StorageContext::Profile {
+                name: "default".to_string(),
+            },
+            lifecycle: BufferLifecycle::Unloaded,
+            modes: vec!["blocker-mode".to_string()],
+            is_pinned: true,
+            is_devtools: false,
+        };
+        let ev = DaemonEvent::BufferList {
+            buffers: vec![summary.clone()],
+        };
+        let ev_val = serde_json::to_value(&ev).unwrap();
+        assert_eq!(
+            ev_val.get("type").and_then(|v| v.as_str()),
+            Some("buffer_list")
+        );
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        let ev_back: DaemonEvent = serde_json::from_str(&ev_json).unwrap();
+        match ev_back {
+            DaemonEvent::BufferList { buffers } => assert_eq!(buffers, vec![summary]),
+            other => panic!("expected BufferList, got {other:?}"),
+        }
+    }
 }

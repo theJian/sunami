@@ -5,7 +5,7 @@ use crate::types::{
     PaneId, PixelRect, RuntimeGen, StorageContext, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Requests sent from a `sunami` TTY/CLI client to `sunamid`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +54,7 @@ pub enum ClientRequest {
     },
     DaemonStatus,
     DaemonStop,
+    ListBuffers,
     RefreshFrame {
         buffer_id: BufferId,
     },
@@ -122,12 +123,28 @@ pub enum DaemonEvent {
         windows: usize,
         ssh_tunnels: usize,
     },
+    BufferList {
+        buffers: Vec<BufferSummary>,
+    },
     Shutdown {
         reason: String,
     },
     Error {
         message: String,
     },
+}
+
+/// Public metadata for one buffer returned by `ClientRequest::ListBuffers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BufferSummary {
+    pub id: BufferId,
+    pub url: String,
+    pub title: String,
+    pub context: StorageContext,
+    pub lifecycle: BufferLifecycle,
+    pub modes: Vec<String>,
+    pub is_pinned: bool,
+    pub is_devtools: bool,
 }
 
 /// Complete render snapshot of one terminal Window.
