@@ -942,6 +942,8 @@ export class RuntimeManager {
         sandbox: true,
         nodeIntegration: false,
         nodeIntegrationInWorker: false,
+        // A popup can run scripts before it has a terminal buffer and CDP session.
+        disableDialogs: true,
         webSecurity: true,
         allowRunningInsecureContent: false,
         backgroundThrottling: false,
@@ -1212,7 +1214,7 @@ export class RuntimeManager {
       reportLoad(win.webContents.isLoadingMainFrame() ? LOAD_PROGRESS.started : LOAD_PROGRESS.finished);
     }
     try {
-      await this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents.id,
+      await this.cdp.attachForBuffer(slot.bufferId, slot.runtimeGen, win.webContents,
         () => this.getSlot(slot.bufferId, slot.runtimeGen) === slot);
       if (this.getSlot(slot.bufferId, slot.runtimeGen) !== slot) throw new Error("Runtime cancelled");
     } catch (err) {

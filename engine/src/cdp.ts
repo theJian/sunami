@@ -19,6 +19,7 @@ interface AttachedTargetSession {
   sessionId: string;
   bufferId: number;
   runtimeGen: number;
+  cancelDialog?: () => void;
 }
 
 export interface CdpDialogEvent {
@@ -89,6 +90,8 @@ export class CdpBridge {
       });
       ws.addEventListener("close", () => {
         this.ws = null;
+        for (const target of this.targetsBySession.values()) target.cancelDialog?.();
+        this.openDialogSessions.clear();
         for (const p of this.pending.values()) {
           p.reject(new Error("CDP browser socket closed"));
         }
@@ -119,9 +122,10 @@ export class CdpBridge {
   async attachForBuffer(
     bufferId: number,
     runtimeGen: number,
-    contentsId: number,
+    contents: Electron.WebContents,
     isCurrent: () => boolean
   ): Promise<void> {
+    const contentsId = contents.id;
     await this.connect();
     if (!isCurrent()) throw new Error("Runtime cancelled");
     const targets = await this.listPageTargets();
@@ -141,22 +145,36 @@ export class CdpBridge {
       await this.send("Target.detachFromTarget", { sessionId }).catch(() => {});
       throw new Error("Runtime cancelled");
     }
-    this.targetsBySession.set(sessionId, {
-      targetId: target.id,
-      sessionId,
-      bufferId,
-      runtimeGen,
-    });
+    const session: AttachedTargetSession = { targetId: target.id, sessionId, bufferId, runtimeGen };
+    this.targetsBySession.set(sessionId, session);
     this.sessionByBuffer.set(bufferId, sessionId);
 
     await this.send("Page.enable", {}, sessionId);
     await this.send("DOM.enable", {}, sessionId);
     await this.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
     await this.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
+    if (!isCurrent()) throw new Error("Runtime cancelled");
+
+    // Electron's internal handler opens a native sheet alongside CDP, or answers
+    // false immediately with disableDialogs. Let the terminal answer via CDP
+    // instead, and cancel locally if this session is no longer connected.
+    const socket = this.ws;
+    const events: NodeJS.EventEmitter = contents;
+    events.removeAllListeners("-run-dialog");
+    events.on("-run-dialog", (_info, reply: (accept: boolean, text: string) => void) => {
+      session.cancelDialog = () => {
+        session.cancelDialog = undefined;
+        reply(false, "");
+      };
+      if (socket?.readyState !== WebSocket.OPEN || this.sessionByBuffer.get(bufferId) !== sessionId) {
+        session.cancelDialog();
+      }
+    });
   }
 
   forgetDocument(bufferId: number): void {
     const session = this.sessionByBuffer.get(bufferId);
+    if (session) this.targetsBySession.get(session)?.cancelDialog?.();
     for (const [id, sid] of this.openDialogSessions) {
       if (sid === session) this.openDialogSessions.delete(id);
     }
@@ -271,6 +289,8 @@ export class CdpBridge {
         defaultText:
           typeof params.defaultPrompt === "string" ? params.defaultPrompt : null,
       });
+    } else if (method === "Page.javascriptDialogClosed") {
+      target.cancelDialog = undefined;
     } else if (method === "Page.fileChooserOpened") {
       const reqId = this.nextReqId++;
       const backendNodeId =
