@@ -35,7 +35,7 @@ async function quitCleanly(term: TerminalHarness, waitDaemonExit: () => Promise<
 
 describe("sunami tabs, history tree, splits, and isolation E2E", () => {
   test(
-    "tab lifecycle: O open, [b/]b cycle, b switch, *Buffers* s suspend/wake, d close, u reopen, and M-o batch delete",
+    "tab lifecycle: O open, [b/]b cycle, b switch, *Buffers* s suspend/wake, D close, u reopen, and M-o batch delete",
     async () => {
       await withSunamiSession("tabs-lifecycle", async (session) => {
         const term = await session.open(fixtures.url("/page-a"), { profile: "ghostty" });
@@ -89,7 +89,7 @@ describe("sunami tabs, history tree, splits, and isolation E2E", () => {
         expect((await session.daemonStatus()).live_runtimes).toBe(3);
 
         // Enter cancels by default, leaving the live page intact.
-        await term.press("d");
+        await term.press("D");
         const question = `Delete buffer? ${new URL(fixtures.baseUrl).hostname} (y or n)`;
         const prompt = await term.waitForText(question);
         const lines = prompt.text.trimEnd().split("\n");
@@ -100,7 +100,7 @@ describe("sunami tabs, history tree, splits, and isolation E2E", () => {
         expect((await session.daemonStatus()).live_runtimes).toBe(3);
 
         // Confirm deletion and reopen the closed buffer.
-        await term.press("d");
+        await term.press("D");
         await term.waitForText(question);
         await term.press("y");
         await term.waitForText("/2]");
@@ -294,7 +294,7 @@ describe("sunami tabs, history tree, splits, and isolation E2E", () => {
             await termDef.waitForText("PageBeta");
             await termDef.waitForPixel(400, 240, [34, 136, 51], 20);
 
-            await termDef.press("d");
+            await termDef.press("D");
             await termDef.waitForText("[PRIVATE] Cannot reopen");
             await termDef.press("y");
             await termDef.waitForText("popup-ok:sid=parent123");

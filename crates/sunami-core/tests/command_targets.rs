@@ -102,6 +102,25 @@ async fn internal_commands_follow_the_selected_buffer_or_history_row() {
 }
 
 #[tokio::test]
+async fn lowercase_d_neither_prompts_nor_deletes_the_current_buffer() {
+    for confirm in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.toml"),
+            format!("[general]\nconfirm_delete_buffer = {confirm}"),
+        )
+        .unwrap();
+        let mut app = app(&root);
+        let wid = attach(&mut app, "work").await;
+        let original = focused(&app, wid);
+        press(&mut app, wid, "d").await;
+        assert!(app.windows[&wid].prompt.is_none());
+        assert_eq!(focused(&app, wid), original);
+        assert!(app.buffers.contains_key(&original));
+    }
+}
+
+#[tokio::test]
 async fn single_key_delete_defaults_to_cancel_and_keeps_the_live_page() {
     let root = tempfile::tempdir().unwrap();
     let mut app = app(&root);
@@ -114,7 +133,7 @@ async fn single_key_delete_defaults_to_cancel_and_keeps_the_live_page() {
     let runtime = buf.active_runtime.unwrap();
 
     for cancel in ["Enter", "n", "N", "Esc", "C-g", "Down Enter", "M-o C-y Enter"] {
-        assert_rendered(&press(&mut app, wid, "d").await, wid);
+        assert_rendered(&press(&mut app, wid, "D").await, wid);
         let snapshot = app.snapshot_for_window(wid).unwrap();
         assert_eq!(snapshot.panes[0].visible_rows, snapshot.rows - 2);
         let prompt = snapshot.prompt.unwrap();
@@ -140,7 +159,7 @@ async fn confirmation_deletes_the_original_buffer_and_updates_all_windows() {
         let original = focused(&app, wid);
         let other = attach(&mut app, "work").await;
         let replacement = focused(&app, other);
-        press(&mut app, wid, "d").await;
+        press(&mut app, wid, "D").await;
         assert!(app.buffers.contains_key(&original));
         app.focus_buffer_in_window(wid, replacement).await.unwrap();
         let effects = press(&mut app, wid, confirm).await;
@@ -169,7 +188,7 @@ async fn delete_confirmation_warns_about_ephemeral_buffers() {
             .attach_window(80, 30, 10, 20, 1.0, vec![], context.clone(), None, true)
             .await
             .unwrap();
-        press(&mut app, wid, "d").await;
+        press(&mut app, wid, "D").await;
         let label = &app.windows[&wid].prompt.as_ref().unwrap().prompt_label;
         assert!(label.contains(&context.badge()));
         assert!(label.contains("Cannot reopen"));
@@ -182,7 +201,7 @@ async fn delete_confirmation_warns_about_ephemeral_buffers() {
 #[tokio::test]
 async fn deliberate_and_opted_out_deletes_are_immediate() {
     for (config, keys) in [
-        ("[general]\nconfirm_delete_buffer = false", "d"),
+        ("[general]\nconfirm_delete_buffer = false", "D"),
         ("[keymap]\nscheme = \"emacs\"", "C-x k"),
         ("", "B j j d"),
         ("", "b M-o Down Enter"),

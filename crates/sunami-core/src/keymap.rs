@@ -285,7 +285,7 @@ impl KeymapManager {
             ("g h", "jump-to-heading"),
             ("b", "switch-buffer"),
             ("B", "list-buffers"),
-            ("d", "delete-current-buffer"),
+            ("D", "delete-current-buffer"),
             ("u", "reopen-last-buffer"),
             ("[ b", "previous-buffer"),
             ("] b", "next-buffer"),
