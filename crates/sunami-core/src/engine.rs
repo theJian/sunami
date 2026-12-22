@@ -180,6 +180,7 @@ pub trait EngineAdapter: Send + Sync {
         prompt_text: Option<String>,
     ) -> Result<()>;
     async fn respond_file_chooser(&self, req_id: u64, files: Vec<PathBuf>) -> Result<()>;
+    async fn set_devtools_theme(&self, buffer_id: BufferId, runtime_gen: RuntimeGen, dark: bool) -> Result<()>;
     async fn create_devtools(&self, inspector: InspectorSpec) -> Result<()>;
     async fn list_devtools_targets(&self) -> Result<Vec<DevToolsTarget>>;
     async fn query_sleep_readiness(
@@ -194,6 +195,7 @@ pub trait EngineAdapter: Send + Sync {
 #[derive(Debug, Clone, PartialEq)]
 pub enum MockCall {
     CreateDevTools(InspectorSpec),
+    SetDevToolsTheme { buffer_id: BufferId, runtime_gen: RuntimeGen, dark: bool },
     ControlDownload(sunami_proto::DownloadAction),
     ReleasePartition(String),
     CreateRuntime {
@@ -682,6 +684,11 @@ impl EngineAdapter for MockEngineAdapter {
             .unwrap()
             .calls
             .push(MockCall::RespondFileChooser { req_id, files });
+        Ok(())
+    }
+
+    async fn set_devtools_theme(&self, buffer_id: BufferId, runtime_gen: RuntimeGen, dark: bool) -> Result<()> {
+        self.state.lock().unwrap().calls.push(MockCall::SetDevToolsTheme { buffer_id, runtime_gen, dark });
         Ok(())
     }
 

@@ -15,6 +15,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inspector_theme_wire_identity() {
+        for dark in [true, false] {
+            let fixture = serde_json::json!({
+                "type": "set_devtools_theme", "req_id": 9, "buffer_id": 30, "runtime_gen": 2, "dark": dark
+            });
+            let request: EngineRequest = serde_json::from_value(fixture.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), fixture);
+        }
+    }
+
+    #[test]
     fn native_inspector_wire_identity() {
         let fixture = serde_json::json!({
             "type": "create_devtools", "req_id": 4, "buffer_id": 30, "runtime_gen": 2,

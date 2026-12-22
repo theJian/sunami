@@ -894,6 +894,13 @@ impl EngineAdapter for ElectronEngineAdapter {
             .await
     }
 
+    async fn set_devtools_theme(&self, buffer_id: BufferId, runtime_gen: RuntimeGen, dark: bool) -> Result<()> {
+        self.send_rpc(|req_id| EngineRequest::SetDevToolsTheme {
+            req_id, buffer_id, runtime_gen, dark,
+        }).await?;
+        Ok(())
+    }
+
     async fn create_devtools(&self, inspector: sunami_proto::InspectorSpec) -> Result<()> {
         self.send_rpc(|req_id| EngineRequest::CreateDevTools { req_id, inspector }).await?;
         Ok(())

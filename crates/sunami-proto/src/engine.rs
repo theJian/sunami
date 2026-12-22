@@ -229,6 +229,13 @@ pub enum EngineRequest {
         req_id: u64,
         files: Vec<PathBuf>,
     },
+    #[serde(rename = "set_devtools_theme")]
+    SetDevToolsTheme {
+        req_id: u64,
+        buffer_id: BufferId,
+        runtime_gen: RuntimeGen,
+        dark: bool,
+    },
     #[serde(rename = "create_devtools")]
     CreateDevTools {
         req_id: u64,
