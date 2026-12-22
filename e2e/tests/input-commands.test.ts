@@ -133,6 +133,8 @@ describe("command coverage and input edge cases E2E", () => {
             return st.buffers === 2 && ps.length >= 2 ? st : false;
           }, "DevTools split opened");
 
+          // Chromium can restore Console with its editor focused.
+          await term.press("Escape");
           await term.type("gD");
           await term.waitFor(async () => {
             const st = await session.daemonStatus();

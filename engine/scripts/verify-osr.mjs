@@ -441,6 +441,14 @@ async function main() {
       const result = await waitFor(e => e.type === "command_response" && e.req_id === scriptId, "dialog closed");
       assert.equal(result.payload, accept);
     }
+    const focusStart = events.length;
+    await rpc({ type: "execute_script", ...pane, js: `
+      const probe = document.createElement("input");
+      document.body.append(probe);
+      probe.focus();
+    ` }, "focus inspector editor");
+    await waitFor(e => events.indexOf(e) >= focusStart && e.type === "editable_focus_changed" &&
+      e.buffer_id === pane.buffer_id && e.is_editable, "inspector editor focus", 1500);
     const interactionStart = events.length;
     await checkConfirm(1, "Sunami?", true);
     const promptResult = rpc({ type: "execute_script", buffer_id: 1, runtime_gen: 1,

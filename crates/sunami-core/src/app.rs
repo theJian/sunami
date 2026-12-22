@@ -823,7 +823,16 @@ impl<E: EngineAdapter> BrowserApp<E> {
             .unwrap_or_default();
         chord.push(stroke);
 
-        match self.keymaps.resolve(input_mode, is_internal, &chord) {
+        let mut binding = self.keymaps.resolve(input_mode, is_internal, &chord);
+        if input_mode == InputMode::Insert && matches!(binding, ResolveResult::Unbound)
+            && let PaneTarget::WebBuffer(id) = target
+            && self.buffers.get(&id).is_some_and(|b| b.is_devtools)
+            && let ResolveResult::Exact(cmd) = self.keymaps.resolve(InputMode::Normal, false, &chord)
+            && cmd == "toggle-devtools"
+        {
+            binding = ResolveResult::Exact(cmd);
+        }
+        match binding {
             ResolveResult::Exact(cmd) => {
                 if let Some(w) = self.windows.get_mut(&window_id) {
                     w.pending_chord.clear();

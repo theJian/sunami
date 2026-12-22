@@ -367,9 +367,17 @@ describe("sunami commands, modes, internal buffers, and CLI E2E", () => {
         const uploadPath = path.join(session.tempDir, "hello-upload.txt");
         fs.writeFileSync(uploadPath, "upload payload");
 
-        const term = await session.open(fixtures.url("/forms"), { profile: "ghostty" });
+        const term = await session.open(fixtures.url("/forms"), { profile: "ghostty", rows: 41 });
         await term.waitForText("Forms", 15_000);
         await term.waitForPixel(500, 240, [242, 242, 242], 20, 15_000);
+
+        await term.press("F12");
+        await term.waitForPlacement(ps => ps.length >= 2, "DevTools opened");
+        // Chromium can restore Console with its editor focused.
+        await term.press("Escape");
+        await term.press("ctrl+w");
+        await term.press("k");
+        await term.waitForText("Forms");
 
         // 1. JS confirm() via Prompt Buffer.
         await term.press("f");
@@ -406,17 +414,17 @@ describe("sunami commands, modes, internal buffers, and CLI E2E", () => {
         await term.press("Enter");
         await term.waitForText("file:hello-upload.txt");
 
-        // 4. F12 toggles in-pane DevTools open and closed.
-        await term.press("F12");
-        await term.waitForText("─");
-        await term.waitForPlacement((ps) => ps.length >= 2, "DevTools split placement");
-
+        await term.waitForPlacement(ps => ps.length >= 2, "DevTools remained open");
         await term.press("F12");
         await term.waitForTextGone("─");
         await term.waitForPlacement(
-          (ps) => ps.length === 1 && ps[0].pixelWidth === 800 && ps[0].pixelHeight === 480,
+          (ps) => ps.length === 1 && ps[0].pixelWidth === 800 && ps[0].pixelHeight === 800,
           "DevTools closed back to full single pane",
         );
+        await runPromptCommand(term, "toggle-devtools");
+        await term.waitForPlacement(ps => ps.length >= 2, "command opened inspector");
+        await term.press("F12");
+        await term.waitForText("file:hello-upload.txt");
 
         await quitCleanly(term, () => session.waitForDaemonExit());
       });

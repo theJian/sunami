@@ -1,3 +1,4 @@
+import { observeInspectorFocus } from "./inspector-focus";
 import type { DevToolsRequest } from "./protocol";
 import * as path from "node:path";
 import { BrowserWindow, ipcMain, screen, session, shell } from "electron";
@@ -988,6 +989,12 @@ export class RuntimeManager {
       if (target.inspector !== slot || page.devToolsWebContents !== host) {
         throw new Error("DevTools attachment cancelled");
       }
+      this.focusSlot(slot);
+      await observeInspectorFocus(host, is_editable => {
+        if (target.inspector !== slot) return;
+        emitEvent({ type: "editable_focus_changed", buffer_id: slot.bufferId,
+          runtime_gen: slot.runtimeGen, is_editable, tag: "devtools" });
+      });
       host.invalidate();
     } catch (error) {
       page.off("devtools-closed", close);
