@@ -125,6 +125,13 @@ const PAGE_A_HTML = `<!doctype html>
 <body>
   <a id="to-b" href="/page-b">Go Beta</a>
   <a id="to-c" href="/page-c">Go Gamma</a>
+  <script>
+    if (location.hash === "#watch-theme") {
+      matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+        document.title = "Unexpected page theme change";
+      });
+    }
+  </script>
 </body>
 </html>`;
 

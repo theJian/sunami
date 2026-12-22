@@ -274,3 +274,38 @@ describe("command coverage and input edge cases E2E", () => {
     30_000,
   );
 });
+
+test("DevTools follows only fresh terminal backgrounds on each open", async () => {
+  await withSunamiSession("inspector-appearance", async session => {
+    const term = await session.open(fixtures.url("/page-a#watch-theme"), {
+      rows: 41, cols: 110,
+      profile: { xtversion: "ghostty 1.3.1", backgroundReplies: [
+        null, { value: "rgb:0/0/0" }, { value: "rgb:ffff/ffff/ffff" },
+        { value: "malformed" }, { value: "rgb:0/0/0", delayMs: 400 },
+        { value: "rgb:f/f/f", delayMs: 400 },
+      ] },
+    });
+    await term.waitForText("PageAlpha");
+    async function sample() {
+      await term.press("F12");
+      await term.waitForText("DevTools");
+      await term.waitForPlacement(ps => ps.some(p => p.viewportRow > 0 && p.pixelWidth === 1100), "inspector");
+      // Wait through both the 250 ms probe deadline and the delayed replies.
+      await Bun.sleep(700);
+      const pixel = await term.pixelAt(400, 745);
+      expect(pixel).not.toBeNull();
+      await term.press("F12");
+      await term.waitForText("PageAlpha");
+      await term.waitForTextGone("─");
+      return pixel!.r < 128;
+    }
+    const system = await sample();
+    expect(await sample()).toBe(true);
+    expect(await sample()).toBe(false);
+    expect(await sample()).toBe(system);
+    expect(await sample()).toBe(system);
+    expect(await sample()).toBe(system);
+    await term.type("ZQ");
+    expect((await term.waitForExit()).exitCode).toBe(0);
+  });
+}, 30_000);

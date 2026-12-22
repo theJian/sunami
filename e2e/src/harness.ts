@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 export interface VtProfile {
+  backgroundReplies?: Array<{ value: string; delayMs?: number } | null>;
   xtversion?: string | null;
   allowShm?: boolean;
   allowFile?: boolean;

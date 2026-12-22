@@ -120,6 +120,7 @@ fn decode_png_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VtProfile {
+    pub background_replies: std::collections::VecDeque<Option<BackgroundReply>>,
     pub xtversion: Option<String>,
     pub allow_shm: bool,
     pub allow_file: bool,
@@ -130,9 +131,18 @@ pub struct VtProfile {
     pub allow_mouse_pixels: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundReply {
+    value: String,
+    #[serde(default)]
+    delay_ms: u64,
+}
+
 impl Default for VtProfile {
     fn default() -> Self {
         Self {
+            background_replies: Default::default(),
             xtversion: Some("ghostty 1.3.1".to_string()),
             allow_shm: true,
             allow_file: true,
@@ -723,7 +733,7 @@ impl VtTerminal {
                     } else {
                         prefix.push(b);
                         if prefix.len() == 3 {
-                            if matches!(prefix.as_slice(), b"52;" | b"22;") {
+                            if matches!(prefix.as_slice(), b"52;" | b"22;" | b"11;") {
                                 self.osc_scan.phase = OscScanPhase::Collect(std::mem::take(prefix));
                             } else {
                                 self.osc_scan.phase = OscScanPhase::IgnoreOsc;
@@ -757,6 +767,14 @@ impl VtTerminal {
     }
 
     fn record_osc(&mut self, data: &[u8]) {
+        if data == b"11;?" {
+            if let Some(Some(reply)) = self.profile.background_replies.pop_front() {
+                std::thread::sleep(std::time::Duration::from_millis(reply.delay_ms));
+                let bytes = format!("\x1b]11;{}\x07", reply.value);
+                unsafe { (*self.cb_state).write_reply(bytes.as_bytes()) };
+            }
+            return;
+        }
         if data.starts_with(b"22;") {
             self.pointer_writes += 1;
             return;
