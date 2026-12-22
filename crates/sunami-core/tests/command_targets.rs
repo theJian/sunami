@@ -81,7 +81,7 @@ async fn internal_commands_follow_the_selected_buffer_or_history_row() {
     let mut app = app(&root);
     let wid = attach(&mut app, "work").await;
     let id = focused(&app, wid);
-    let header = press(&mut app, wid, "B y d s").await;
+    let header = press(&mut app, wid, "B y D s").await;
     assert!(!header.iter().any(|e| matches!(e, AppEffect::ClipboardCopy { .. })));
     assert!(app.buffers[&id].active_runtime.is_some());
 
@@ -116,6 +116,10 @@ async fn lowercase_d_neither_prompts_nor_deletes_the_current_buffer() {
         press(&mut app, wid, "d").await;
         assert!(app.windows[&wid].prompt.is_none());
         assert_eq!(focused(&app, wid), original);
+        assert!(app.buffers.contains_key(&original));
+
+        press(&mut app, wid, "B G d").await;
+        assert!(app.windows[&wid].prompt.is_none());
         assert!(app.buffers.contains_key(&original));
     }
 }
@@ -203,7 +207,7 @@ async fn deliberate_and_opted_out_deletes_are_immediate() {
     for (config, keys) in [
         ("[general]\nconfirm_delete_buffer = false", "D"),
         ("[keymap]\nscheme = \"emacs\"", "C-x k"),
-        ("", "B j j d"),
+        ("", "B j j D"),
         ("", "b M-o Down Enter"),
         ("", ":"),
     ] {

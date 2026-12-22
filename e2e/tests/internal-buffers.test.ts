@@ -113,7 +113,7 @@ function buildLazyTwoTabSessionJson(urlA: string, urlB: string): string {
 
 describe("internal buffer actions and private downloads E2E", () => {
   test(
-    "*Buffers* (d, y, s wake Unloaded/Suspended), *History-Tree* (y), and mouse wheel in *Help*/*Bindings*",
+    "*Buffers* (D, y, s wake Unloaded/Suspended), *History-Tree* (y), and mouse wheel in *Help*/*Bindings*",
     async () => {
       await withSunamiSession(
         "internal-buffers-actions",
@@ -167,11 +167,11 @@ describe("internal buffer actions and private downloads E2E", () => {
           await term.waitForText("PageBeta", 10_000);
           await term.waitForPixel(400, 240, [34, 136, 51], 20);
 
-          // *Buffers* delete (d) deletes highlighted buffer #3 (line 4).
+          // *Buffers* delete (D) deletes highlighted buffer #3 (line 4).
           await term.press("B");
           await term.waitForText("ID    STATE");
           await term.type("jjjj"); // #3
-          await term.press("d");
+          await term.press("D");
           await term.waitForTextGone("/page-c");
           expect((await session.daemonStatus()).buffers).toBe(2);
           await term.press("q");

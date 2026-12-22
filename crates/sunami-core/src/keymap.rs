@@ -251,6 +251,7 @@ impl KeymapManager {
             let _ = global.bind(k, cmd);
         }
 
+        const DELETE_BUFFER_KEY: &str = "D";
         let mut vi_normal = Keymap::default();
         for (k, cmd) in [
             ("j", "scroll-down"),
@@ -285,7 +286,7 @@ impl KeymapManager {
             ("g h", "jump-to-heading"),
             ("b", "switch-buffer"),
             ("B", "list-buffers"),
-            ("D", "delete-current-buffer"),
+            (DELETE_BUFFER_KEY, "delete-current-buffer"),
             ("u", "reopen-last-buffer"),
             ("[ b", "previous-buffer"),
             ("] b", "next-buffer"),
@@ -322,7 +323,7 @@ impl KeymapManager {
             ("g g", "internal-top"),
             ("G", "internal-bottom"),
             ("Enter", "internal-activate"),
-            ("d", "internal-delete"),
+            (DELETE_BUFFER_KEY, "internal-delete"),
             ("x", "internal-cancel-download"),
             ("r", "internal-retry-download"),
             ("s", "internal-toggle-suspend"),
