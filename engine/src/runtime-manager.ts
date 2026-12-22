@@ -1,3 +1,4 @@
+import type { DevToolsRequest } from "./protocol";
 import * as path from "node:path";
 import { BrowserWindow, ipcMain, screen, session, shell } from "electron";
 import type { Event, OffscreenSharedTexture, NativeImage } from "electron";
@@ -41,6 +42,8 @@ const SUBFRAME_SELECTION_JS = `(() => {
 })()`;
 
 interface RuntimeSlot {
+  inspected?: RuntimeSlot;
+  inspector?: RuntimeSlot;
   bufferId: number;
   runtimeGen: number;
   partition: string;
@@ -266,9 +269,11 @@ export class RuntimeManager {
       case "respond_document_policy":
         this.pendingPolicies.get(req.req_id)?.(req.policy);
         break;
+      case "create_devtools":
       case "create_runtime": {
         try {
-          await this.createRuntime(req);
+          if (req.type === "create_devtools") await this.createDevTools(req);
+          else await this.createRuntime(req);
           this.replyOk(req.req_id, {});
         } catch (err) {
           this.replyErr(req.req_id, err);
@@ -324,7 +329,7 @@ export class RuntimeManager {
         break;
       case "navigate": {
         const slot = this.getSlot(req.buffer_id, req.runtime_gen);
-        if (slot) void slot.win.loadURL(req.url).catch(() => {});
+        if (slot && !slot.inspected) void slot.win.loadURL(req.url).catch(() => {});
         break;
       }
       case "history_step": {
@@ -820,6 +825,177 @@ export class RuntimeManager {
     }
   }
 
+  private createSurface(req: RuntimeRequest | DevToolsRequest, adopted?: BrowserWindow) {
+    const page = req.type === "create_runtime" ? req : undefined;
+    const partition = page?.partition ?? `sunami-inspector-${req.buffer_id}-${req.runtime_gen}`;
+    const dpr =
+      req.viewport.dpr > 0 && Number.isFinite(req.viewport.dpr)
+        ? req.viewport.dpr
+        : currentDisplayScale();
+    const size = cssSize(req.viewport.width_px, req.viewport.height_px, dpr);
+
+    const offscreen: Electron.Offscreen = req.gpu_osr
+      ? {
+          useSharedTexture: true,
+          sharedTexturePixelFormat: "argb",
+          deviceScaleFactor: dpr,
+        }
+      : {
+          useSharedTexture: false,
+          deviceScaleFactor: dpr,
+        };
+
+    const windowOptions: Electron.BrowserWindowConstructorOptions = {
+      frame: false,
+      skipTaskbar: true,
+      fullscreenable: false,
+      resizable: false,
+      acceptFirstMouse: true,
+      width: size.width,
+      height: size.height,
+      useContentSize: true,
+      show: false,
+      paintWhenInitiallyHidden: true,
+      backgroundColor: "#ffffff",
+      webPreferences: {
+        partition,
+        preload: page ? path.join(__dirname, "preload.js") : undefined,
+        contextIsolation: true,
+        sandbox: true,
+        nodeIntegration: false,
+        nodeIntegrationInWorker: false,
+        // A popup can run scripts before it has a terminal buffer and CDP session.
+        disableDialogs: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        backgroundThrottling: false,
+        offscreen,
+      },
+    };
+    const win = adopted ?? new BrowserWindow(windowOptions);
+    const slot: RuntimeSlot = {
+      bufferId: req.buffer_id,
+      runtimeGen: req.runtime_gen,
+      partition,
+      win,
+      permissionProfile: page?.permission_profile ?? null,
+      allowedPermissions: new Set((page?.allowed_permissions ?? []).map(tuple => JSON.stringify(tuple))),
+      mediaGranted: false,
+      pendingMedia: 0,
+      gpuOsr: req.gpu_osr,
+      painting: true,
+      allowPartial: Boolean(req.allow_partial),
+      focused: false,
+      dpr,
+      wholeSurfaceNext: true,
+      framesInFlight: new Set(),
+      paintDeferred: false,
+      capturing: false,
+      lastFullSize: null,
+      patchesSinceFull: 0,
+      mouse: new PageMouse(win.webContents, (x, y) => this.cdp.frameMouseAt(req.buffer_id, x, y)),
+      cssCounter: 0,
+      cssKeys: new Map(),
+      hintRects: new Map(),
+    };
+
+    this.runtimes.set(req.buffer_id, slot);
+    this.byWebContentsId.set(win.webContents.id, slot);
+    win.webContents.setFrameRate(Math.max(1, Math.min(240, req.max_fps || 60)));
+    let lastCursor = "default";
+    win.webContents.on("cursor-changed", (_event, type) => {
+      // Chromium calls its ordinary arrow "pointer" and its link cursor "hand".
+      const cursor = type === "pointer" ? "default" : type;
+      if (cursor === lastCursor) return;
+      lastCursor = cursor;
+      emitEvent({ type: "cursor_changed", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen, cursor });
+    });
+    win.webContents.on(
+      "paint",
+      (event: Event & { texture?: OffscreenSharedTexture }, dirtyRect, image: NativeImage) => {
+        try {
+          if (!slot.painting || !this.canCopyFrame(slot)) return;
+          let frame = null;
+          if (slot.gpuOsr && event.texture) {
+            frame = copySharedTextureToShm(
+              event.texture,
+              slot.allowPartial,
+              slot.wholeSurfaceNext,
+              slot.lastFullSize,
+              slot.patchesSinceFull
+            );
+          } else {
+            frame = copyNativeImageToShm(
+              image,
+              dirtyRect,
+              slot.dpr,
+              slot.allowPartial,
+              slot.wholeSurfaceNext,
+              slot.lastFullSize,
+              slot.patchesSinceFull
+            );
+          }
+          if (frame) this.emitFrame(slot, frame);
+        } catch (err) {
+          process.stderr.write(`[sunami-engine] paint copy error: ${String(err)}\n`);
+        } finally {
+          // Critical invariant: always release OffscreenSharedTexture synchronously.
+          if (event.texture) {
+            event.texture.release();
+          }
+        }
+      }
+    );
+
+    return { slot, windowOptions };
+  }
+
+  private async createDevTools(req: DevToolsRequest) {
+    const target = this.getSlot(req.target_id, req.target_gen);
+    if (!target || target.inspected || this.runtimes.has(req.buffer_id)) {
+      throw new Error("DevTools target unavailable");
+    }
+    const page = target.win.webContents;
+    if (target.inspector || page.isDevToolsOpened()) throw new Error("Page already inspected");
+    const { slot } = this.createSurface(req);
+    target.inspector = slot;
+    slot.inspected = target;
+    const host = slot.win.webContents;
+    const close = () => void this.destroyRuntime(slot.bufferId, slot.runtimeGen);
+    host.setWindowOpenHandler(() => ({ action: "deny" }));
+    host.once("render-process-gone", close);
+    page.once("devtools-closed", close);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const opened = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          page.off("devtools-opened", opened);
+          reject(new Error("DevTools attachment timed out"));
+        }, 5000);
+        page.once("devtools-opened", opened);
+        try {
+          page.setDevToolsWebContents(host);
+          page.openDevTools({ mode: "detach" });
+        } catch (error) {
+          clearTimeout(timer);
+          page.off("devtools-opened", opened);
+          reject(error);
+        }
+      });
+      if (target.inspector !== slot || page.devToolsWebContents !== host) {
+        throw new Error("DevTools attachment cancelled");
+      }
+      host.invalidate();
+    } catch (error) {
+      page.off("devtools-closed", close);
+      await this.destroyRuntime(slot.bufferId, slot.runtimeGen);
+      throw error;
+    }
+  }
+
   private async createRuntime(
     req: RuntimeRequest, adopted?: BrowserWindow
   ): Promise<void> {
@@ -905,80 +1081,9 @@ export class RuntimeManager {
     });
 
     this.configureDownloads(sess);
+    const { slot, windowOptions } = this.createSurface(req, adopted);
+    const { win, dpr } = slot;
 
-    const dpr =
-      req.viewport.dpr > 0 && Number.isFinite(req.viewport.dpr)
-        ? req.viewport.dpr
-        : currentDisplayScale();
-    const size = cssSize(req.viewport.width_px, req.viewport.height_px, dpr);
-
-    const offscreen: Electron.Offscreen = req.gpu_osr
-      ? {
-          useSharedTexture: true,
-          sharedTexturePixelFormat: "argb",
-          deviceScaleFactor: dpr,
-        }
-      : {
-          useSharedTexture: false,
-          deviceScaleFactor: dpr,
-        };
-
-    const windowOptions: Electron.BrowserWindowConstructorOptions = {
-      frame: false,
-      skipTaskbar: true,
-      fullscreenable: false,
-      resizable: false,
-      acceptFirstMouse: true,
-      width: size.width,
-      height: size.height,
-      useContentSize: true,
-      show: false,
-      paintWhenInitiallyHidden: true,
-      backgroundColor: "#ffffff",
-      webPreferences: {
-        partition: req.partition,
-        preload: path.join(__dirname, "preload.js"),
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        nodeIntegrationInWorker: false,
-        // A popup can run scripts before it has a terminal buffer and CDP session.
-        disableDialogs: true,
-        webSecurity: true,
-        allowRunningInsecureContent: false,
-        backgroundThrottling: false,
-        offscreen,
-      },
-    };
-    const win = adopted ?? new BrowserWindow(windowOptions);
-    const slot: RuntimeSlot = {
-      bufferId: req.buffer_id,
-      runtimeGen: req.runtime_gen,
-      partition: req.partition,
-      win,
-      permissionProfile: req.permission_profile ?? null,
-      allowedPermissions: new Set((req.allowed_permissions ?? []).map(tuple => JSON.stringify(tuple))),
-      mediaGranted: false,
-      pendingMedia: 0,
-      gpuOsr: req.gpu_osr,
-      painting: true,
-      allowPartial: Boolean(req.allow_partial),
-      focused: false,
-      dpr,
-      wholeSurfaceNext: true,
-      framesInFlight: new Set(),
-      paintDeferred: false,
-      capturing: false,
-      lastFullSize: null,
-      patchesSinceFull: 0,
-      mouse: new PageMouse(win.webContents, (x, y) => this.cdp.frameMouseAt(req.buffer_id, x, y)),
-      cssCounter: 0,
-      cssKeys: new Map(),
-      hintRects: new Map(),
-    };
-
-    this.runtimes.set(req.buffer_id, slot);
-    this.byWebContentsId.set(win.webContents.id, slot);
     if (!adopted) {
       try {
         await win.loadURL("about:blank");
@@ -990,15 +1095,6 @@ export class RuntimeManager {
     }
     if (!adopted) this.blocker.register(win.webContents.id, req.blocker_enabled, req.no_script_enabled);
 
-    win.webContents.setFrameRate(Math.max(1, Math.min(240, req.max_fps || 60)));
-    let lastCursor = "default";
-    win.webContents.on("cursor-changed", (_event, type) => {
-      // Chromium calls its ordinary arrow "pointer" and its link cursor "hand".
-      const cursor = type === "pointer" ? "default" : type;
-      if (cursor === lastCursor) return;
-      lastCursor = cursor;
-      emitEvent({ type: "cursor_changed", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen, cursor });
-    });
     win.webContents.on("context-menu", (_event, params) => {
       emitEvent({
         type: "context_menu_requested",
@@ -1050,43 +1146,6 @@ export class RuntimeManager {
         emitEvent({ type: "popup_closed", buffer_id: slot.bufferId, runtime_gen: slot.runtimeGen });
       });
     }
-
-    win.webContents.on(
-      "paint",
-      (event: Event & { texture?: OffscreenSharedTexture }, dirtyRect, image: NativeImage) => {
-        try {
-          if (!slot.painting || !this.canCopyFrame(slot)) return;
-          let frame = null;
-          if (slot.gpuOsr && event.texture) {
-            frame = copySharedTextureToShm(
-              event.texture,
-              slot.allowPartial,
-              slot.wholeSurfaceNext,
-              slot.lastFullSize,
-              slot.patchesSinceFull
-            );
-          } else {
-            frame = copyNativeImageToShm(
-              image,
-              dirtyRect,
-              slot.dpr,
-              slot.allowPartial,
-              slot.wholeSurfaceNext,
-              slot.lastFullSize,
-              slot.patchesSinceFull
-            );
-          }
-          if (frame) this.emitFrame(slot, frame);
-        } catch (err) {
-          process.stderr.write(`[sunami-engine] paint copy error: ${String(err)}\n`);
-        } finally {
-          // Critical invariant: always release OffscreenSharedTexture synchronously.
-          if (event.texture) {
-            event.texture.release();
-          }
-        }
-      }
-    );
 
     const scheduleRenderedInvalidate = () => {
       if (win.isDestroyed() || !slot.painting) return;
@@ -1252,6 +1311,13 @@ export class RuntimeManager {
     this.cancelPreloadRequests(slot);
     this.runtimes.delete(bufferId);
     this.byWebContentsId.delete(slot.win.webContents.id);
+    if (slot.inspector) {
+      await this.destroyRuntime(slot.inspector.bufferId, slot.inspector.runtimeGen);
+    }
+    if (slot.inspected) {
+      slot.inspected.inspector = undefined;
+      if (!slot.inspected.win.isDestroyed()) slot.inspected.win.webContents.closeDevTools();
+    }
     this.blocker.clearWebContents(slot.win.webContents.id);
 
     await this.cdp.detachBuffer(bufferId).catch(() => {});

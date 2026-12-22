@@ -75,7 +75,21 @@ export interface DocumentPolicy {
   end_scripts: string[];
 }
 
+export interface DevToolsRequest {
+  type: "create_devtools";
+  req_id: number;
+  buffer_id: number;
+  runtime_gen: number;
+  target_id: number;
+  target_gen: number;
+  viewport: ViewportSpec;
+  gpu_osr: boolean;
+  max_fps: number;
+  allow_partial?: boolean;
+}
+
 export type EngineRequest =
+  | DevToolsRequest
   | { type: "respond_document_policy"; req_id: number; policy: DocumentPolicy }
   | { type: "control_download"; req_id: number; action: DownloadAction }
   | {

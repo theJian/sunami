@@ -540,6 +540,35 @@ async function main() {
     }
     const partition = "verify_duplicate";
     const marker = (buffer_id, js) => rpc({ type: "execute_script", buffer_id, runtime_gen: 1, js }, "private marker");
+    const native = {
+      type: "create_devtools", buffer_id: 30, runtime_gen: 1, target_id: 5, target_gen: 1,
+      viewport: { width_px: 800, height_px: 600, dpr: 2 }, gpu_osr: true, max_fps: 60,
+    };
+    const inspectDOM = async expected => {
+      const found = await marker(30, `(async () => {
+        const SDK = await import("./core/sdk/sdk.js");
+        for (let i = 0; i < 80; i++) {
+          const target = SDK.TargetManager.TargetManager.instance().primaryPageTarget();
+          const model = target?.model(SDK.DOMModel.DOMModel);
+          const doc = await model?.requestDocument();
+          if (doc && await model.querySelector(doc.id, ${JSON.stringify(expected)})) return true;
+          await new Promise(resolve => setTimeout(resolve, 80));
+        }
+        return false;
+      })()`);
+      assert.equal(found, true, "DevTools DOM missing " + expected);
+    };
+    await marker(1, "document.body.id = 'first'");
+    await marker(5, "document.body.id = 'second'");
+    await assert.rejects(rpc({ ...native, target_gen: 2 }, "stale target"), /unavailable/i);
+    await rpc(native, "attach native inspector");
+    await assert.rejects(rpc({ ...native, buffer_id: 31 }, "duplicate"), /already/i);
+    await inspectDOM("#second");
+    await waitFor(e => e.type === "frame_ready" && e.buffer_id === 30, "inspector paint");
+    send({ type: "navigate", buffer_id: 5, runtime_gen: 1, url: `http://127.0.0.1:${httpPort}/plain` });
+    await inspectDOM("h1");
+    await rpc({ type: "destroy_runtime", buffer_id: 30, runtime_gen: 1 }, "close inspector");
+    await rpc({ ...native, runtime_gen: 2 }, "reopen inspector");
     const openPrivate = async (buffer_id, block = false) => {
       const prior = events.length;
       await rpc({ type: "create_runtime", buffer_id, runtime_gen: 1, partition,
@@ -569,6 +598,7 @@ async function main() {
     await rpc({ type: "destroy_runtime", buffer_id: 6, runtime_gen: 1 }, "close sibling");
     assert.equal(await marker(5, "localStorage.marker"), "shared");
     await rpc({ type: "destroy_runtime", buffer_id: 5, runtime_gen: 1 }, "close last runtime");
+    await waitFor(e => e.type === "runtime_destroyed" && e.buffer_id === 30 && e.runtime_gen === 2, "paired teardown");
     await rpc({ type: "release_partition", partition }, "release final owner");
     await openPrivate(6);
     assert.equal(await marker(6, "localStorage.getItem('marker')"), null);
