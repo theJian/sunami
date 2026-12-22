@@ -15,6 +15,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_inspector_wire_identity() {
+        let fixture = serde_json::json!({
+            "type": "create_devtools", "req_id": 4, "buffer_id": 30, "runtime_gen": 2,
+            "target_id": 5, "target_gen": 1, "gpu_osr": true, "max_fps": 60,
+            "viewport": { "width_px": 800, "height_px": 600, "dpr": 2.0 }
+        });
+        let request: EngineRequest = serde_json::from_value(fixture.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), fixture);
+    }
+
+    #[test]
     fn storage_context_partitions_and_privacy() {
         let profile = StorageContext::Profile {
             name: "work.dev".to_string(),

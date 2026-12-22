@@ -34,6 +34,17 @@ pub enum DownloadAction {
     Retry { id: String, partition: String, url: String, source: Option<BufferId> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InspectorSpec {
+    pub buffer_id: BufferId,
+    pub runtime_gen: RuntimeGen,
+    pub target_id: BufferId,
+    pub target_gen: RuntimeGen,
+    pub viewport: ViewportSpec,
+    pub gpu_osr: bool,
+    pub max_fps: u32,
+}
+
 /// Commands sent from `sunamid` to `sunami-engine` over framed stdio IPC.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -217,6 +228,12 @@ pub enum EngineRequest {
     RespondFileChooser {
         req_id: u64,
         files: Vec<PathBuf>,
+    },
+    #[serde(rename = "create_devtools")]
+    CreateDevTools {
+        req_id: u64,
+        #[serde(flatten)]
+        inspector: InspectorSpec,
     },
     #[serde(rename = "list_devtools_targets")]
     ListDevToolsTargets {

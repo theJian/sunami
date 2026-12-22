@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use crate::config::{UserScript, UserScriptRunAt};
 use crate::modes::AutoModeMatcher;
 use sunami_proto::{
-    BufferId, DevToolsTarget, EngineInputEvent, HeadingItem, HintItem, ProxyConfig, ReaderContent,
+    BufferId, DevToolsTarget, InspectorSpec, EngineInputEvent, HeadingItem, HintItem, ProxyConfig, ReaderContent,
     RuntimeGen, SleepReadiness, ViewportSpec,
 };
 
@@ -180,6 +180,7 @@ pub trait EngineAdapter: Send + Sync {
         prompt_text: Option<String>,
     ) -> Result<()>;
     async fn respond_file_chooser(&self, req_id: u64, files: Vec<PathBuf>) -> Result<()>;
+    async fn create_devtools(&self, inspector: InspectorSpec) -> Result<()>;
     async fn list_devtools_targets(&self) -> Result<Vec<DevToolsTarget>>;
     async fn query_sleep_readiness(
         &self,
@@ -192,6 +193,7 @@ pub trait EngineAdapter: Send + Sync {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MockCall {
+    CreateDevTools(InspectorSpec),
     ControlDownload(sunami_proto::DownloadAction),
     ReleasePartition(String),
     CreateRuntime {
@@ -683,6 +685,17 @@ impl EngineAdapter for MockEngineAdapter {
         Ok(())
     }
 
+    async fn create_devtools(&self, inspector: InspectorSpec) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.calls.push(MockCall::CreateDevTools(inspector));
+        anyhow::ensure!(
+            state.devtools_targets.iter().any(|t| t.buffer_id == inspector.target_id
+                && t.runtime_gen == inspector.target_gen),
+            "No DevTools target available"
+        );
+        Ok(())
+    }
+
     async fn list_devtools_targets(&self) -> Result<Vec<DevToolsTarget>> {
         Ok(self.state.lock().unwrap().devtools_targets.clone())
     }
@@ -714,4 +727,20 @@ impl EngineAdapter for MockEngineAdapter {
     fn worker_pid(&self) -> Option<u32> {
         Some(99999)
     }
+}
+
+#[tokio::test]
+async fn mock_rejects_missing_inspector_target() {
+    let engine = MockEngineAdapter::new();
+    let inspector = InspectorSpec {
+        buffer_id: BufferId(30),
+        runtime_gen: RuntimeGen(2),
+        target_id: BufferId(5),
+        target_gen: RuntimeGen(1),
+        viewport: ViewportSpec { width_px: 800, height_px: 600, dpr: 2.0 },
+        gpu_osr: true,
+        max_fps: 60,
+    };
+    assert!(engine.create_devtools(inspector).await.is_err());
+    assert_eq!(engine.calls(), [MockCall::CreateDevTools(inspector)]);
 }

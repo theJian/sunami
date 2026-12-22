@@ -894,6 +894,11 @@ impl EngineAdapter for ElectronEngineAdapter {
             .await
     }
 
+    async fn create_devtools(&self, inspector: sunami_proto::InspectorSpec) -> Result<()> {
+        self.send_rpc(|req_id| EngineRequest::CreateDevTools { req_id, inspector }).await?;
+        Ok(())
+    }
+
     async fn list_devtools_targets(&self) -> Result<Vec<DevToolsTarget>> {
         let val = self
             .send_rpc(|req_id| EngineRequest::ListDevToolsTargets { req_id })
