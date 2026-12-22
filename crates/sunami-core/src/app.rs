@@ -26,6 +26,7 @@ use crate::prompt::{
 use crate::session::{SavedBuffer, SavedPane, SavedWindow, SessionSnapshot, SessionStore};
 use crate::storage::{DownloadRecord, SqliteStore};
 
+mod devtools;
 mod hints;
 mod mouse;
 pub use hints::HintQuery;
@@ -48,6 +49,7 @@ pub struct ClosedBufferRecord {
 pub struct WindowState {
     pub id: WindowId,
     pub pane_tree: PaneTree,
+    inspector: Option<devtools::Pair>,
     pub cols: u16,
     pub rows: u16,
     pub cell_w: u16,
@@ -341,6 +343,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let win = WindowState {
             id: win_id,
             pane_tree,
+            inspector: None,
             cols,
             rows,
             cell_w,
@@ -552,7 +555,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let need_create = self
             .buffers
             .get(&buf_id)
-            .is_some_and(|b| b.active_runtime.is_none());
+            .is_some_and(|b| !b.is_devtools && b.active_runtime.is_none());
 
         if need_create {
             let Some(buf) = self.buffers.get_mut(&buf_id) else {
@@ -1854,70 +1857,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             "toggle-devtools" => {
-                let existing_devtools = self.windows.get(&window_id).and_then(|w| {
-                    w.pane_tree.root.leaves().into_iter().find_map(|l| {
-                        if let PaneTarget::WebBuffer(bid) = l.target
-                            && self.buffers.get(&bid).is_some_and(|b| b.is_devtools)
-                        {
-                            Some((l.id, bid))
-                        } else {
-                            None
-                        }
-                    })
-                });
-                if let Some((dev_pane_id, dev_bid)) = existing_devtools {
-                    let closed_pane = if let Some(w) = self.windows.get_mut(&window_id) {
-                        if w.pane_tree.root.leaf_count() > 1 {
-                            w.pane_tree.focused_pane = dev_pane_id;
-                            w.pane_tree.close_focused()
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if closed_pane {
-                        self.viewport_owners.remove_pane(window_id, dev_pane_id);
-                    }
-                    self.delete_buffer(dev_bid).await?;
-                    self.recompute_window_layout(window_id);
-                    if let Some(w) = self.windows.get(&window_id) {
-                        let next_pid = w.pane_tree.focused_pane;
-                        if let PaneTarget::WebBuffer(bid) = w.pane_tree.focused_leaf().target {
-                            if let Some(win) = self.windows.get_mut(&window_id) {
-                                win.record_buffer_focus(bid);
-                            }
-                            self.viewport_owners.set_owner(bid, window_id, next_pid);
-                        }
-                        self.ensure_pane_buffer_awake(window_id, next_pid).await?;
-                    }
-                    self.reconcile_visibility_and_painting().await?;
-                } else if let Some(bid) = target_buf_id
-                    && let Some(buf) = self.buffers.get(&bid)
-                {
-                    let targets = self.engine.list_devtools_targets().await?;
-                    if let Some(dev_url) = targets
-                        .iter()
-                        .find(|t| t.buffer_id == bid && buf.accept_event(t.runtime_gen))
-                        .and_then(|t| t.devtools_frontend_url.clone())
-                    {
-                        let ctx = buf.context.clone();
-                        let dev_bid = self.create_buffer_record(ctx, dev_url);
-                        if let Some(dbuf) = self.buffers.get_mut(&dev_bid) {
-                            dbuf.is_devtools = true;
-                            dbuf.modes.clear();
-                            dbuf.base_modes.clear();
-                        }
-                        self.split_window_with_target(
-                            window_id,
-                            SplitAxis::Vertical,
-                            PaneTarget::WebBuffer(dev_bid),
-                        )
-                        .await?;
-                    } else {
-                        self.set_echo(window_id, "No DevTools target available");
-                    }
-                }
+                self.toggle_devtools(window_id, target_buf_id).await?;
             }
             "split-vertical" | "split-horizontal" => {
                 let axis = if command == "split-vertical" {
@@ -2233,6 +2173,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let Some(buf) = self.buffers.get_mut(&buffer_id) else {
             return Ok(());
         };
+        if buf.is_devtools { return Ok(()); }
         buf.url = url.to_string();
         buf.last_active_at = now;
         if let Some(rg) = buf.active_runtime {

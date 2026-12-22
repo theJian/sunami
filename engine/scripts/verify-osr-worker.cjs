@@ -8,5 +8,3 @@ app.on("browser-window-created", (_event, win) => {
 });
 
 require("../dist/main.js");
-
-app.commandLine.removeSwitch("remote-allow-origins");

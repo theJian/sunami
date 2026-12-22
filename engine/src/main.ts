@@ -7,8 +7,6 @@ import { RuntimeManager } from "./runtime-manager";
 app.commandLine.appendSwitch("disable-renderer-backgrounding");
 app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
-// The in-pane inspector connects to the loopback CDP server from this origin.
-app.commandLine.appendSwitch("remote-allow-origins", "devtools://devtools");
 
 function allocateLoopbackPort(): Promise<number> {
   return new Promise((resolve, reject) => {

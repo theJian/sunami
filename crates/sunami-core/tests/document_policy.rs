@@ -135,6 +135,19 @@ async fn devtools_requires_the_exact_profile_buffer_and_runtime() {
         .await
         .unwrap();
     let dev = app.buffers.values().find(|b| b.is_devtools).unwrap();
-    assert_eq!(dev.url, "devtools://devtools/work");
+    assert!(app.engine.calls().iter().any(|c| matches!(c,
+        sunami_core::engine::MockCall::CreateDevTools(spec)
+            if spec.target_id == work && spec.target_gen == RuntimeGen(1) && spec.buffer_id == dev.id
+    )));
+    assert!(dev.modes.is_empty());
     assert_eq!(dev.context, app.buffers[&work].context);
+    let (second, _) = attach(&mut app, "work", vec![url.into()]).await;
+    app.focus_buffer_in_window(second, work).await.unwrap();
+    let (_, msg, _, _) = app.run_named_command(Some(second), None, "toggle-devtools", &[]).await.unwrap();
+    assert!(msg.contains("already inspected"));
+    assert_eq!(app.windows[&second].pane_tree.root.leaf_count(), 1);
+    assert_eq!(app.windows[&wid].pane_tree.root.leaf_count(), 2);
+    app.run_named_command(Some(wid), None, "toggle-devtools", &[]).await.unwrap();
+    assert_eq!(app.windows[&wid].last_focused_web_buffer, Some(work));
+    assert_eq!(app.windows[&wid].pane_tree.root.leaf_count(), 1);
 }
