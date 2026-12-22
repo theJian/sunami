@@ -416,32 +416,19 @@ async function main() {
       "malformed devtools_frontend_url"
     );
 
-    const inspector = targetsRes.targets.find(t => t.buffer_id === 1);
+    assert.ok(targetsRes.targets.some(t => t.buffer_id === 1));
     const pane = { buffer_id: 8, runtime_gen: 1 };
-    await rpc({
-      type: "create_runtime", ...pane, partition: "persist:test_devtools",
-      url: inspector.devtools_frontend_url, viewport: { width_px: 800, height_px: 600, dpr: 2 },
-      user_agent: null, gpu_osr: true, max_fps: 60, blocker_enabled: false, no_script_enabled: false,
-    }, "open DevTools");
-    await waitFor(e => e.type === "load_state_changed" && e.buffer_id === pane.buffer_id && !e.loading, "DevTools ready");
-    // Exercise the inspector's renderer origin, which the engine's Node CDP client omits.
-    const title = await rpc({ type: "execute_script", ...pane, js: `
-      new Promise(resolve => {
-        const ws = new WebSocket("ws://" + new URLSearchParams(location.search).get("ws"));
-        ws.onopen = () => ws.send(JSON.stringify({
-          id: 1, method: "Runtime.evaluate", params: { expression: "document.title" }
-        }));
-        ws.onmessage = event => {
-          const reply = JSON.parse(event.data);
-          if (reply.id !== 1) return;
-          resolve(reply.result.result.value);
-          ws.close();
-        };
-        ws.onclose = () => resolve("Disconnected from " + location.origin);
-      })
-    ` }, "inspect page from DevTools");
-    assert.equal(title, "Sunami OSR Test", stderrBuf);
-    await rpc({ type: "destroy_runtime", ...pane }, "close DevTools");
+    await rpc({ type: "create_devtools", ...pane, target_id: 1, target_gen: 1,
+      viewport: { width_px: 800, height_px: 600, dpr: 2 }, gpu_osr: true, max_fps: 60,
+    }, "inspect dialog owner");
+    const page = { buffer_id: 1, runtime_gen: 1 };
+    await rpc({ type: "execute_script", ...page, js: "window.pageOnly = true" }, "apply page script");
+    await rpc({ type: "insert_css", ...page, css: ":root { --page-only: yes }" }, "apply page style");
+    const readMarkers = owner => rpc({ type: "execute_script", ...owner,
+      js: "[!!window.pageOnly, getComputedStyle(document.documentElement).getPropertyValue('--page-only').trim()]",
+    }, "check page isolation");
+    assert.deepEqual(await readMarkers(page), [true, "yes"]);
+    assert.deepEqual(await readMarkers(pane), [false, ""]);
 
     async function checkConfirm(buffer_id, message, accept) {
       const scriptId = reqId++;
@@ -454,7 +441,14 @@ async function main() {
       const result = await waitFor(e => e.type === "command_response" && e.req_id === scriptId, "dialog closed");
       assert.equal(result.payload, accept);
     }
+    const interactionStart = events.length;
     await checkConfirm(1, "Sunami?", true);
+    const promptResult = rpc({ type: "execute_script", buffer_id: 1, runtime_gen: 1,
+      js: "prompt('Inspector prompt')" }, "prompt result");
+    const prompt = await waitFor(e => e.type === "dialog_requested" && e.kind === "prompt", "prompt");
+    assert.equal(prompt.buffer_id, 1);
+    send({ type: "respond_dialog", req_id: prompt.req_id, accept: true, prompt_text: "Alice" });
+    assert.equal(await promptResult, "Alice");
 
     // File chooser upload via hint click on <input type="file">.
     const fileHints = await rpc(
@@ -479,6 +473,11 @@ async function main() {
       "check uploaded filename"
     );
     assert.equal(uploadedName, path.basename(tempUpload));
+    const interactions = events.slice(interactionStart);
+    assert.deepEqual(interactions.filter(e => e.type === "dialog_requested").map(e => e.kind), ["confirm", "prompt"]);
+    assert.equal(interactions.filter(e => e.type === "file_chooser_requested").length, 1);
+    assert.deepEqual(await readMarkers(pane), [false, ""]);
+    await rpc({ type: "destroy_runtime", ...pane }, "close DevTools");
     // Two views of the same URL must retain independent page and chooser ownership.
     await rpc({
       type: "create_runtime", buffer_id: 5, runtime_gen: 1, partition: "verify_duplicate",
