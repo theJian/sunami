@@ -407,6 +407,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
     pub async fn detach_window(&mut self, window_id: WindowId) -> Result<()> {
         self.leave_page(window_id).await;
         self.cancel_page_requests(Some(window_id), None, true).await;
+        self.close_inspector(window_id).await?;
         self.windows.remove(&window_id);
         self.viewport_owners.remove_window(window_id);
         self.reconcile_visibility_and_painting().await?;
@@ -731,6 +732,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
             return Ok(());
         }
         let now = Utc::now().timestamp();
+        if self.buffers[&buffer_id].is_devtools { return Ok(()); }
+        if self.focused_pair(window_id).is_some() {
+            self.close_inspector(window_id).await?;
+        }
         let (pane_id, prev_buf_id) = if let Some(win) = self.windows.get_mut(&window_id) {
             let leaf = win.pane_tree.focused_leaf_mut();
             let prev = match leaf.target {
@@ -1439,6 +1444,19 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let CommandTarget { window_id, buffer_id: target_buf_id } = target;
         let mut effects = vec![AppEffect::RenderWindow(window_id)];
 
+        if let Some(pair) = self.focused_pair(window_id)
+            && matches!(command, "close-pane" | "split-horizontal" | "split-vertical") {
+            let host_focused = target_buf_id == Some(pair.host);
+            self.close_inspector(window_id).await?;
+            if host_focused && command == "close-pane" {
+                self.reconcile_visibility_and_painting().await?;
+                return Ok(effects);
+            }
+        }
+        if command == "close-other-panes" {
+            self.close_inspector(window_id).await?;
+        }
+
         match command {
             "scroll-down" => self.scroll_step(target_buf_id, 0.0, 90.0).await?,
             "scroll-up" => self.scroll_step(target_buf_id, 0.0, -90.0).await?,
@@ -1480,27 +1498,27 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             "history-tree" => {
-                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::HistoryTree));
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::HistoryTree)).await?;
                 self.reconcile_visibility_and_painting().await?;
             }
             "list-buffers" => {
-                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Buffers));
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Buffers)).await?;
                 self.reconcile_visibility_and_painting().await?;
             }
             "describe-bindings" => {
-                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Bindings));
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Bindings)).await?;
                 self.reconcile_visibility_and_painting().await?;
             }
             "describe-command" | "help" => {
-                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Help));
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Help)).await?;
                 self.reconcile_visibility_and_painting().await?;
             }
             "list-downloads" => {
-                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Downloads));
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Downloads)).await?;
                 self.reconcile_visibility_and_painting().await?;
             }
             "messages" => {
-                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Messages));
+                self.set_pane_target(window_id, PaneTarget::InternalBuffer(InternalBufferKind::Messages)).await?;
                 self.reconcile_visibility_and_painting().await?;
             }
             "reload-current-buffer" | "reload-no-cache" => {
@@ -2224,6 +2242,11 @@ impl<E: EngineAdapter> BrowserApp<E> {
             return Ok(());
         };
         let context = buf.context.clone();
+        if buf.is_devtools {
+            self.retire_inspector(buffer_id, None).await?;
+            return self.reconcile_visibility_and_painting().await;
+        }
+        self.retire_inspector(buffer_id, None).await?;
         let final_owner = context.is_ephemeral() && self.buffers.values()
             .all(|other| other.id == buffer_id || other.context != context);
         self.suspend_buffer(buffer_id).await?;
@@ -2289,6 +2312,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
     }
 
     pub async fn suspend_buffer(&mut self, buffer_id: BufferId) -> Result<()> {
+        self.retire_inspector(buffer_id, None).await?;
         if let Some(rg) = self.buffers.get(&buffer_id).and_then(|b| b.active_runtime) {
             self.cancel_page_requests(None, Some((buffer_id, rg)), true).await;
         }
@@ -2350,6 +2374,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
     /// Processes an asynchronous event emitted by `sunami-engine`, enforcing `runtime_gen`.
     pub async fn handle_engine_event(&mut self, event: EngineEvent) -> Result<Vec<AppEffect>> {
         let mut effects = Vec::new();
+        if let EngineEvent::RuntimeDestroyed { buffer_id, runtime_gen }
+            | EngineEvent::RuntimeCrashed { buffer_id, runtime_gen, .. } = &event
+            && let Some(wid) = self.retire_inspector(*buffer_id, Some(*runtime_gen)).await? {
+            self.reconcile_visibility_and_painting().await?;
+            effects.push(AppEffect::RenderWindow(wid));
+        }
         match event {
             EngineEvent::FrameReady {
                 buffer_id,
@@ -2857,6 +2887,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
     pub async fn handle_engine_worker_exit(&mut self) -> Vec<AppEffect> {
         let mut effects = self.cancel_page_requests(None, None, false).await;
         self.engine_recovering = true;
+        for wid in self.windows.keys().copied().collect::<Vec<_>>() {
+            let _ = self.close_inspector(wid).await;
+        }
         for buf in self.buffers.values_mut() {
             if matches!(buf.context, StorageContext::Ssh { .. }) {
                 self.unrouted_partitions.insert(buf.context.partition_name());
@@ -3047,13 +3080,17 @@ impl<E: EngineAdapter> BrowserApp<E> {
             windows: self.windows.values().filter(|w| !w.default_context.is_ephemeral())
                 .filter_map(|w| Some(SavedWindow {
                     context: w.default_context.clone(),
-                    layout: SavedPane::from_node(&w.pane_tree.root, w.pane_tree.focused_pane)?,
+                    layout: SavedPane::from_node(&w.pane_tree.root, w.inspector
+                        .filter(|p| p.host_pane == w.pane_tree.focused_pane)
+                        .map_or(w.pane_tree.focused_pane, |p| p.page_pane))?
+                        .retained(&|id| self.buffers.get(&id).is_some_and(|b| !b.is_devtools && !b.context.is_ephemeral()))?,
                 })).chain(self.restored_windows.iter().cloned()).collect(),
             active_buffer_id: self
                 .windows
                 .values()
                 .next()
-                .and_then(|w| w.last_focused_web_buffer).or(self.restored_active),
+                .and_then(|w| w.last_focused_web_buffer.map(|id| w.inspector
+                    .filter(|p| p.host == id).map_or(id, |p| p.target))).or(self.restored_active),
         }
     }
 
@@ -3205,13 +3242,15 @@ impl<E: EngineAdapter> BrowserApp<E> {
         }
     }
 
-    fn set_pane_target(&mut self, window_id: WindowId, target: PaneTarget) {
+    async fn set_pane_target(&mut self, window_id: WindowId, target: PaneTarget) -> Result<()> {
+        if self.focused_pair(window_id).is_some() { self.close_inspector(window_id).await?; }
         if let Some(win) = self.windows.get_mut(&window_id) {
             let leaf = win.pane_tree.focused_leaf_mut();
             leaf.target = target;
             leaf.internal_scroll = 0;
             leaf.internal_selected = 0;
         }
+        Ok(())
     }
 
     fn move_internal_selection(&mut self, window_id: WindowId, delta: isize) {

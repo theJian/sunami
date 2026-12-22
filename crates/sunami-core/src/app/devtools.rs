@@ -90,8 +90,35 @@ impl<E: EngineAdapter> BrowserApp<E> {
         Ok(())
     }
 
+    pub(super) fn focused_pair(&self, wid: WindowId) -> Option<Pair> {
+        let win = self.windows.get(&wid)?;
+        win.inspector
+            .filter(|p| [p.page_pane, p.host_pane].contains(&win.pane_tree.focused_pane))
+    }
+
+    pub(super) async fn retire_inspector(
+        &mut self,
+        id: BufferId,
+        generation: Option<RuntimeGen>,
+    ) -> Result<Option<WindowId>> {
+        let owner = self.windows.iter().find_map(|(&wid, w)| {
+            let pair = w.inspector?;
+            let matches = (id == pair.target && generation.is_none_or(|g| g == pair.generation))
+                || (id == pair.host
+                    && generation.is_none_or(|g| self.buffers[&id].accept_event(g)));
+            matches.then_some(wid)
+        });
+        if let Some(wid) = owner {
+            self.close_inspector(wid).await?;
+        }
+        Ok(owner)
+    }
+
     pub(super) async fn close_inspector(&mut self, wid: WindowId) -> Result<()> {
-        let win = self.windows.get_mut(&wid).unwrap();
+        let Some(win) = self.windows.get_mut(&wid) else {
+            return Ok(());
+        };
+        let prior = win.pane_tree.focused_pane;
         let Some(pair) = win.inspector.take() else {
             return Ok(());
         };
@@ -99,7 +126,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
             win.pane_tree.focused_pane = pair.host_pane;
             win.pane_tree.close_focused();
         }
-        if win.pane_tree.root.find_leaf(pair.page_pane).is_some() {
+        if prior != pair.host_pane && prior != pair.page_pane {
+            win.pane_tree.focused_pane = prior;
+        } else if win.pane_tree.root.find_leaf(pair.page_pane).is_some() {
             win.pane_tree.focused_pane = pair.page_pane;
             win.record_buffer_focus(pair.target);
             self.viewport_owners
@@ -114,7 +143,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
             .remove(&pair.host)
             .and_then(|b| b.active_runtime)
         {
-            self.engine.destroy_runtime(pair.host, generation).await?;
+            if !self.engine_recovering {
+                self.engine.destroy_runtime(pair.host, generation).await?;
+            }
         }
         Ok(())
     }

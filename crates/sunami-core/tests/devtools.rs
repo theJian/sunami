@@ -1,0 +1,108 @@
+use std::sync::Arc;
+
+use sunami_core::{app::BrowserApp, engine::MockEngineAdapter, storage::SqliteStore};
+use sunami_proto::{BufferId, DevToolsTarget, EngineEvent, RuntimeGen, StorageContext, WindowId};
+
+type App = BrowserApp<MockEngineAdapter>;
+
+fn new_app(dir: &tempfile::TempDir) -> App {
+    App::new(
+        Arc::new(MockEngineAdapter::new()),
+        dir.path().into(),
+        dir.path().into(),
+        SqliteStore::open_in_memory().unwrap(),
+    )
+    .unwrap()
+}
+
+async fn attach(app: &mut App, name: &str, urls: Vec<String>) -> (WindowId, BufferId) {
+    let context = StorageContext::Profile { name: name.into() };
+    let (wid, _) = app
+        .attach_window(100, 30, 10, 20, 1.0, urls, context, None, true)
+        .await
+        .unwrap();
+    (wid, app.windows[&wid].last_focused_web_buffer.unwrap())
+}
+async fn fixture(dir: &tempfile::TempDir) -> (App, WindowId, BufferId) {
+    let mut app = new_app(dir);
+    let (wid, id) = attach(&mut app, "home", vec!["https://example.test/".into()]).await;
+    app.engine
+        .state
+        .lock()
+        .unwrap()
+        .devtools_targets
+        .push(DevToolsTarget {
+            buffer_id: id,
+            runtime_gen: RuntimeGen(1),
+            id: "target".into(),
+            title: String::new(),
+            url: String::new(),
+            web_socket_debugger_url: None,
+            devtools_frontend_url: None,
+        });
+    (app, wid, id)
+}
+
+async fn command(app: &mut App, wid: WindowId, name: &str) {
+    let (ok, msg, _, _) = app
+        .run_named_command(Some(wid), None, name, &[])
+        .await
+        .unwrap();
+    assert!(ok, "{msg}");
+}
+
+#[tokio::test]
+async fn nested_inspection_is_transient() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, wid, id) = fixture(&dir).await;
+    command(&mut app, wid, "split-vertical").await;
+    let before = serde_json::to_value(app.session_snapshot()).unwrap();
+    for _ in 0..3 {
+        command(&mut app, wid, "toggle-devtools").await;
+        assert_eq!(app.windows[&wid].pane_tree.root.leaf_count(), 3);
+        assert_eq!(
+            serde_json::to_value(app.session_snapshot()).unwrap(),
+            before
+        );
+        command(&mut app, wid, "close-pane").await;
+        assert_eq!(app.buffers.len(), 1);
+    }
+    command(&mut app, wid, "toggle-devtools").await;
+    for generation in [0, 1] {
+        app.handle_engine_event(EngineEvent::RuntimeDestroyed {
+            buffer_id: id,
+            runtime_gen: RuntimeGen(generation),
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.buffers.len(), if generation == 0 { 2 } else { 1 });
+    }
+    assert_eq!(app.windows[&wid].pane_tree.root.leaf_count(), 2);
+}
+
+#[tokio::test]
+async fn inspector_does_not_survive_its_owner() {
+    for action in ["detach", "worker", "delete", "crash"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, wid, id) = fixture(&dir).await;
+        command(&mut app, wid, "toggle-devtools").await;
+        match action {
+            "detach" => app.detach_window(wid).await.unwrap(),
+            "worker" => {
+                app.handle_engine_worker_exit().await;
+            }
+            "delete" => app.delete_buffer(id).await.unwrap(),
+            _ => {
+                app.handle_engine_event(EngineEvent::RuntimeCrashed {
+                    buffer_id: id,
+                    runtime_gen: RuntimeGen(1),
+                    reason: "gone".into(),
+                    exit_code: 1,
+                })
+                .await
+                .unwrap();
+            }
+        }
+        assert!(!app.buffers.values().any(|b| b.is_devtools), "{action}");
+    }
+}
