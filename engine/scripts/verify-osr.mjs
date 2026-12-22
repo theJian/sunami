@@ -416,6 +416,33 @@ async function main() {
       "malformed devtools_frontend_url"
     );
 
+    const inspector = targetsRes.targets.find(t => t.buffer_id === 1);
+    const pane = { buffer_id: 8, runtime_gen: 1 };
+    await rpc({
+      type: "create_runtime", ...pane, partition: "persist:test_devtools",
+      url: inspector.devtools_frontend_url, viewport: { width_px: 800, height_px: 600, dpr: 2 },
+      user_agent: null, gpu_osr: true, max_fps: 60, blocker_enabled: false, no_script_enabled: false,
+    }, "open DevTools");
+    await waitFor(e => e.type === "load_state_changed" && e.buffer_id === pane.buffer_id && !e.loading, "DevTools ready");
+    // Exercise the inspector's renderer origin, which the engine's Node CDP client omits.
+    const title = await rpc({ type: "execute_script", ...pane, js: `
+      new Promise(resolve => {
+        const ws = new WebSocket("ws://" + new URLSearchParams(location.search).get("ws"));
+        ws.onopen = () => ws.send(JSON.stringify({
+          id: 1, method: "Runtime.evaluate", params: { expression: "document.title" }
+        }));
+        ws.onmessage = event => {
+          const reply = JSON.parse(event.data);
+          if (reply.id !== 1) return;
+          resolve(reply.result.result.value);
+          ws.close();
+        };
+        ws.onclose = () => resolve("Disconnected from " + location.origin);
+      })
+    ` }, "inspect page from DevTools");
+    assert.equal(title, "Sunami OSR Test", stderrBuf);
+    await rpc({ type: "destroy_runtime", ...pane }, "close DevTools");
+
     async function checkConfirm(buffer_id, message, accept) {
       const scriptId = reqId++;
       send({ type: "execute_script", req_id: scriptId, buffer_id, runtime_gen: 1,
