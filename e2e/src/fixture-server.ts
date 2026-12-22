@@ -978,6 +978,17 @@ export function startFixtureServer(): FixtureServer {
       const { pathname } = parsedUrl;
       seenRequests.push(pathname);
       switch (pathname) {
+        case "/mouse-frame":
+          return html(`<!doctype html><title>MouseFrame</title>
+            <button style="width:120px;height:60px" onclick="document.title='ParentClicked'">Parent</button>
+            <iframe style="position:absolute;left:180px;top:80px;border:4px solid" width="300" height="80"
+              src="http://localhost:${parsedUrl.port}/frame-checkbox"></iframe>`);
+        case "/frame-checkbox":
+          return html(`<!doctype html><style>
+            body { background: #cc3333 }
+            input { margin: 16px; width: 28px; height: 28px }
+            body:has(:checked) { background: #22aa44 }
+          </style><input type="checkbox">`);
         case "/interactive":
           return html(INTERACTIVE_HTML);
         case "/mouse":

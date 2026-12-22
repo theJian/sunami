@@ -14,7 +14,10 @@ interface PendingRpc {
   reject: (err: Error) => void;
 }
 
+export type FrameMouse = (event: Electron.MouseInputEvent) => void;
+
 interface AttachedTargetSession {
+  frameSessions: Map<string, string>;
   targetId: string;
   sessionId: string;
   bufferId: number;
@@ -119,6 +122,40 @@ export class CdpBridge {
     return this.sessionByBuffer.has(bufferId);
   }
 
+  // Offscreen Electron delivers sendInputEvent to the main renderer even
+  // when a different renderer owns the iframe under the pointer.
+  frameMouseAt(bufferId: number, x: number, y: number): Promise<FrameMouse | undefined> | undefined {
+    const session = this.sessionByBuffer.get(bufferId);
+    const page = session && this.targetsBySession.get(session);
+    if (!page || !page.frameSessions.size) return;
+    return this.hitTestFrame(page, x, y);
+  }
+
+  private async hitTestFrame(page: AttachedTargetSession, x: number, y: number): Promise<FrameMouse | undefined> {
+    const { sessionId, frameSessions } = page;
+    const { backendNodeId } = await this.send("DOM.getNodeForLocation", { x, y }, sessionId) as { backendNodeId: number };
+    const { node } = await this.send("DOM.describeNode", { backendNodeId }, sessionId) as { node: { frameId?: string } };
+    const frameId = node.frameId;
+    const frame = frameId && frameSessions.get(frameId);
+    if (!frame) return;
+    const { model } = await this.send("DOM.getBoxModel", { backendNodeId }, sessionId) as { model: { content: number[] } };
+    const [left, top] = model.content;
+    return event => {
+      const mods = event.modifiers ?? [];
+      const modifiers = (mods.includes("alt") ? 1 : 0) | (mods.includes("control") ? 2 : 0)
+        | (mods.includes("meta") ? 4 : 0) | (mods.includes("shift") ? 8 : 0);
+      const buttons = (mods.includes("leftbuttondown") ? 1 : 0) | (mods.includes("rightbuttondown") ? 2 : 0)
+        | (mods.includes("middlebuttondown") ? 4 : 0);
+      void this.send("Input.dispatchMouseEvent", {
+        type: event.type === "mouseDown" ? "mousePressed" : event.type === "mouseUp" ? "mouseReleased" : "mouseMoved",
+        x: event.x - left, y: event.y - top, button: event.button ?? "none",
+        clickCount: event.clickCount, buttons, modifiers,
+      }, frame).catch(err => {
+        if (frameSessions.get(frameId) === frame) console.error("Frame input failed", err);
+      });
+    };
+  }
+
   async attachForBuffer(
     bufferId: number,
     runtimeGen: number,
@@ -145,10 +182,14 @@ export class CdpBridge {
       await this.send("Target.detachFromTarget", { sessionId }).catch(() => {});
       throw new Error("Runtime cancelled");
     }
-    const session: AttachedTargetSession = { targetId: target.id, sessionId, bufferId, runtimeGen };
+    const session: AttachedTargetSession = { targetId: target.id, sessionId, bufferId, runtimeGen, frameSessions: new Map() };
     this.targetsBySession.set(sessionId, session);
     this.sessionByBuffer.set(bufferId, sessionId);
 
+    await this.send("Target.setAutoAttach", {
+      autoAttach: true, waitForDebuggerOnStart: false, flatten: true,
+      filter: [{ type: "iframe" }, { exclude: true }],
+    }, sessionId);
     await this.send("Page.enable", {}, sessionId);
     await this.send("DOM.enable", {}, sessionId);
     await this.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
@@ -270,7 +311,14 @@ export class CdpBridge {
     if (!target) return;
     const params = (data.params ?? {}) as Record<string, unknown>;
 
-    if (method === "Page.javascriptDialogOpening") {
+    if (method === "Target.attachedToTarget") {
+      const info = params.targetInfo as { type: string; targetId: string };
+      if (info.type === "iframe") target.frameSessions.set(info.targetId, String(params.sessionId));
+    } else if (method === "Target.detachedFromTarget") {
+      for (const [id, child] of target.frameSessions) {
+        if (child === params.sessionId) target.frameSessions.delete(id);
+      }
+    } else if (method === "Page.javascriptDialogOpening") {
       const reqId = this.nextReqId++;
       this.openDialogSessions.set(reqId, sessionId);
       const rawKind = String(params.type ?? "alert");

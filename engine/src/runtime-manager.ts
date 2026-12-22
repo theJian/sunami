@@ -971,7 +971,7 @@ export class RuntimeManager {
       capturing: false,
       lastFullSize: null,
       patchesSinceFull: 0,
-      mouse: new PageMouse(win.webContents),
+      mouse: new PageMouse(win.webContents, (x, y) => this.cdp.frameMouseAt(req.buffer_id, x, y)),
       cssCounter: 0,
       cssKeys: new Map(),
       hintRects: new Map(),

@@ -1,4 +1,5 @@
 import type { WebContents } from "electron";
+import type { FrameMouse } from "./cdp";
 import type { MouseEvent } from "./protocol";
 
 type Button = NonNullable<Electron.MouseInputEvent["button"]>;
@@ -10,7 +11,24 @@ export class PageMouse {
   private click?: { button: Button; x: number; y: number; time: number; count: number };
   private pressed = new Map<Button, number>();
 
-  constructor(private readonly contents: WebContents) {}
+  private capture?: Promise<FrameMouse | undefined>;
+
+  constructor(
+    private readonly contents: WebContents,
+    private readonly frameAt: (x: number, y: number) => Promise<FrameMouse | undefined> | undefined,
+  ) {}
+
+  private dispatch(event: Electron.MouseInputEvent): void {
+    if (!this.capture) {
+      this.contents.sendInputEvent(event);
+      return;
+    }
+    void this.capture.then(frame => {
+      if (this.contents.isDestroyed()) return;
+      if (frame) frame(event);
+      else this.contents.sendInputEvent(event);
+    });
+  }
 
   send(event: MouseEvent, modifiers: NonNullable<Electron.InputEvent["modifiers"]>): void {
     const { x_px: x, y_px: y, kind, button } = event;
@@ -35,6 +53,8 @@ export class PageMouse {
     const primary = button === "left" || button === "middle" || button === "right" ? button : undefined;
     let clickCount = 0;
     if (primary && kind === "down") {
+      // Resolve once per gesture so a fast release cannot overtake the press.
+      if (!this.pressed.size) this.capture = this.frameAt(x, y)?.catch(() => undefined);
       const time = performance.now();
       clickCount = primary === "left" && this.click?.button === primary && time - this.click.time <= MULTI_CLICK_MS
         ? this.click.count % 3 + 1
@@ -46,12 +66,13 @@ export class PageMouse {
       this.pressed.delete(primary);
     }
     for (const held of this.pressed.keys()) modifiers.push(`${held}buttondown`);
-    this.contents.sendInputEvent({
+    this.dispatch({
       type: kind === "down" ? "mouseDown" : kind === "up" ? "mouseUp" : "mouseMove",
       x, y, button: primary, clickCount, modifiers,
       movementX: previous ? x - previous.x : 0,
       movementY: previous ? y - previous.y : 0,
     });
+    if (!this.pressed.size) this.capture = undefined;
   }
 
   refreshHover(): void {
@@ -62,8 +83,9 @@ export class PageMouse {
   leave(): void {
     // Release outside the page so losing capture cannot activate a link under the last position.
     for (const [button, clickCount] of this.pressed) {
-      this.contents.sendInputEvent({ type: "mouseUp", button, x: -1, y: -1, clickCount });
+      this.dispatch({ type: "mouseUp", button, x: -1, y: -1, clickCount });
     }
+    this.capture = undefined;
     this.pressed.clear();
     this.contents.sendInputEvent({ type: "mouseLeave", x: -1, y: -1 });
     this.position = undefined;

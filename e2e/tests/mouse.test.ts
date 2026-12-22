@@ -8,6 +8,18 @@ beforeAll(() => { fixtures = startFixtureServer(); });
 afterAll(() => { fixtures.close(); });
 
 describe("terminal mouse input", () => {
+  test("clicks toggle a cross-site checkbox and still reach the parent", async () => {
+    await withSunamiSession("mouse-frame", async session => {
+      const term = await session.open(fixtures.url("/mouse-frame"));
+      await term.waitForText("MouseFrame");
+      await term.waitForPixel(300, 120, [204, 51, 51], 20);
+      await term.mouseClick({ xPx: 222, yPx: 122 });
+      await term.waitForPixel(300, 120, [34, 170, 68], 20);
+      await term.mouseClick({ xPx: 50, yPx: 30 });
+      await term.waitForText("ParentClicked");
+    });
+  }, 30_000);
+
   test("Ghostty tracks links, text and blank space across prompts and buffer switches", async () => {
     await withSunamiSession("mouse-cursor", async session => {
       const term = await session.open([fixtures.url("/page-a"), fixtures.url("/mouse")], {
