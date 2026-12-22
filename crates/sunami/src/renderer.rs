@@ -549,7 +549,7 @@ impl TuiRenderer {
                     let lines = [
                         "Renderer crashed".to_string(),
                         msg.to_string(),
-                        "Press [r] to reload or [d] to close buffer".to_string(),
+                        "Press [r] to reload or [D] to close buffer".to_string(),
                     ];
                     render_centered_text(pane, &lines, "\x1b[38;5;203m", out);
                     return;

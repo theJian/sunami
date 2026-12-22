@@ -196,7 +196,7 @@ describe("sunami sounds and audible-tab protection E2E", () => {
 
         await term.type("[b");
         await term.waitForText(/audio:playing:\d+/);
-        await term.type("dy");
+        await term.type("Dy");
 
         await term.waitForText("PageBeta");
         await term.waitForText("[1/1]");

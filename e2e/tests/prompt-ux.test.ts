@@ -191,7 +191,7 @@ describe("advanced prompt UX and hybrid hints E2E", () => {
           await term.waitForTextGone("Open URL");
           await term.waitForText("[PRIVATE]");
           await term.waitForText("PageGamma");
-          await term.type("dy");
+          await term.type("Dy");
           await term.waitForTextGone("[PRIVATE]");
 
           // 7. M-o alt action 3: Copy URL (highlight matched Bookmark row, not RawInput).

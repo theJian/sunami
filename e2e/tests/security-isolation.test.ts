@@ -159,7 +159,7 @@ describe("browser security and storage isolation E2E", () => {
         await term.waitForText("[3/3]");
 
         // Closing the window.open child returns to parent context cleanly.
-        await term.type("dy");
+        await term.type("Dy");
         await term.waitForText("[1/2]");
         await term.type("]b");
         await term.waitForText("[2/2]");
@@ -181,7 +181,7 @@ describe("browser security and storage isolation E2E", () => {
 
         await term.type("[b");
         await term.waitForText("priv:secret42");
-        await term.type("dy");
+        await term.type("Dy");
         await term.waitForText("[1/2]");
         await term.type("]b");
         await term.waitForText("[2/2]");
@@ -191,7 +191,7 @@ describe("browser security and storage isolation E2E", () => {
         await term.waitForText("pchild:secret42:ck1", 10_000);
 
         // Close last buffer in that private context -> releases/wipes partition; next private starts fresh.
-        await term.type("dy");
+        await term.type("Dy");
         await term.waitForText("[1/1]");
         await term.waitForText("PageAlpha");
 

@@ -89,7 +89,7 @@ describe("single-page renderer crash isolation E2E", () => {
       const [renderer] = await waitForRendererPids(status.engine_pid, ids => ids.length === 1, "private page");
       process.kill(renderer, "SIGKILL");
       await term.waitForText("Renderer crashed");
-      await term.type("dy");
+      await term.type("Dy");
       await term.waitForTextGone("Renderer crashed");
       expect(await session.daemonStatus()).toMatchObject({
         engine_pid: status.engine_pid, engine_alive: true, buffers: 0, live_runtimes: 0,
@@ -98,7 +98,7 @@ describe("single-page renderer crash isolation E2E", () => {
   }, 25_000);
 
   test(
-    "killing Tab 1 renderer isolates Tab 2, supports [r] reload recovery, and [d] close",
+    "killing Tab 1 renderer isolates Tab 2, supports [r] reload recovery, and [D] close",
     async () => {
       await withSunamiSession("renderer-crash-isolation", async (session) => {
         const term = await session.open(fixtures.url("/page-a"), {
@@ -152,7 +152,7 @@ describe("single-page renderer crash isolation E2E", () => {
 
         process.kill(tab1RendererPid, "SIGKILL");
         await term.waitForText("Renderer crashed", 10_000);
-        await term.waitForText("Press [r] to reload or [d] to close buffer", 10_000);
+        await term.waitForText("Press [r] to reload or [D] to close buffer", 10_000);
 
         // Right pane (Tab 2) remains Live with intact green pixels and untouched PID.
         await term.waitForPixel(750, 240, [34, 136, 51], 20);
@@ -183,7 +183,7 @@ describe("single-page renderer crash isolation E2E", () => {
         // Crash reloaded Tab 1 again and confirm closing the crashed buffer.
         process.kill(reloadedTab1Pid, "SIGKILL");
         await term.waitForText("Renderer crashed", 10_000);
-        await term.type("dy");
+        await term.type("Dy");
         await term.waitForTextGone("Renderer crashed", 10_000);
         await term.waitForText("[1/1]");
         await term.waitForText("PageBeta");
