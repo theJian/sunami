@@ -1,3 +1,4 @@
+use std::time::{Duration, Instant};
 use sunami_proto::{KeyCode, KeyEvent, KeyEventKind, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,9 @@ pub struct InputParser {
     buf: Vec<u8>,
     in_paste: bool,
     paste_buf: Vec<u8>,
+    background_deadline: Option<Instant>,
+    background_dark: Option<bool>,
+    discarding_background: bool,
     mouse_pixels: bool,
     cell_size: (u16, u16),
 }
@@ -37,6 +41,9 @@ impl Default for InputParser {
             buf: Vec::new(),
             in_paste: false,
             paste_buf: Vec::new(),
+            background_deadline: None,
+            background_dark: None,
+            discarding_background: false,
             mouse_pixels: true,
             cell_size: (10, 20),
         }
@@ -62,6 +69,16 @@ impl InputParser {
 
     pub fn set_cell_size(&mut self, cell_w: u16, cell_h: u16) {
         self.cell_size = (cell_w.max(1), cell_h.max(1));
+    }
+
+    pub fn query_background(&mut self) -> &'static [u8] {
+        self.background_dark = None;
+        self.background_deadline = Some(Instant::now() + Duration::from_millis(250));
+        b"\x1b]11;?\x07"
+    }
+
+    pub fn take_background_dark(&mut self) -> Option<bool> {
+        self.background_dark.take()
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<ParsedTerminalInput> {
@@ -92,6 +109,31 @@ impl InputParser {
             }
 
             if self.buf.is_empty() {
+                break;
+            }
+
+            if self.discarding_background || self.buf.starts_with(b"\x1b]11;") {
+                const MAX_REPLY: usize = 64;
+                let end = self.buf.iter().enumerate().find_map(|(i, byte)| match byte {
+                    7 => Some((i, i + 1)),
+                    b'\\' if i > 0 && self.buf[i - 1] == 0x1b => Some((i - 1, i + 1)),
+                    _ => None,
+                });
+                if let Some((end, consumed)) = end {
+                    if self.background_deadline.take().is_some_and(|t| Instant::now() < t)
+                        && !self.discarding_background && end <= MAX_REPLY
+                    {
+                        self.background_dark = background_is_dark(&self.buf[5..end]);
+                    }
+                    self.discarding_background = false;
+                    self.buf.drain(..consumed);
+                    continue;
+                }
+                if self.buf.len() > MAX_REPLY {
+                    self.discarding_background = true;
+                    let keep = usize::from(self.buf.last() == Some(&0x1b));
+                    self.buf.drain(..self.buf.len() - keep);
+                }
                 break;
             }
 
@@ -216,12 +258,12 @@ impl InputParser {
 
     /// Returns whether a lone leading ESC byte is waiting to disambiguate.
     pub fn has_pending_escape(&self) -> bool {
-        self.buf == [0x1b]
+        !self.discarding_background && self.buf == [0x1b]
     }
 
     /// Flushes a lone `\x1b` sitting at the buffer head after an escape idle timeout.
     pub fn flush_pending_escape(&mut self) -> Option<ParsedTerminalInput> {
-        if self.buf == [0x1b] {
+        if self.has_pending_escape() {
             self.buf.clear();
             return Some(ParsedTerminalInput::Key(KeyEvent {
                 code: KeyCode::Escape,
@@ -714,5 +756,61 @@ fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
                 0 // Incomplete trailing sequence.
             }
         }
+    }
+}
+
+fn background_is_dark(payload: &[u8]) -> Option<bool> {
+    let mut channels = std::str::from_utf8(payload).ok()?.strip_prefix("rgb:")?.split('/');
+    let mut component = || {
+        let hex = channels.next()?;
+        if !(1..=4).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let value = u16::from_str_radix(hex, 16).ok()? as f64 / (16u32.pow(hex.len() as u32) - 1) as f64;
+        Some(if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) })
+    };
+    let luminance = 0.2126 * component()? + 0.7152 * component()? + 0.0722 * component()?;
+    let white_contrast = 1.05 / (luminance + 0.05);
+    let black_contrast = (luminance + 0.05) / 0.05;
+    channels.next().is_none().then_some(white_contrast > black_contrast)
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    #[test]
+    fn only_fresh_background_reports_are_used() {
+        let mut parser = InputParser::new();
+        for (rgb, expected) in [("0/00/0000", Some(true)), ("ffff/fff/ff", Some(false)),
+            ("zz/0/0", None), ("f/f/f/f", None)] {
+            assert_eq!(parser.query_background(), b"\x1b]11;?\x07");
+            let reply = format!("\x1b]11;rgb:{rgb}\x1b\\");
+            for byte in reply.bytes() {
+                assert!(parser.feed(&[byte]).is_empty());
+            }
+            assert_eq!(parser.take_background_dark(), expected);
+        }
+        parser.query_background();
+        let keys = parser.feed(b"a\x1b]11;rgb:00/00/00\x07b");
+        assert_eq!(keys, InputParser::new().feed(b"ab"));
+        assert_eq!(parser.take_background_dark(), Some(true));
+        parser.query_background();
+        parser.background_deadline = Some(Instant::now());
+        assert!(parser.feed(b"\x1b]11;rgb:00/00/00\x07").is_empty());
+        assert_eq!(parser.take_background_dark(), None);
+        parser.query_background();
+        assert_eq!(parser.feed(b"\x1b[200~\x1b]11;rgb:f/f/f\x07\x1b[201~"),
+            [ParsedTerminalInput::Paste("\x1b]11;rgb:f/f/f\x07".into())]);
+        assert_eq!(parser.take_background_dark(), None);
+    }
+
+    #[test]
+    fn oversized_background_cannot_emit_keys() {
+        let mut parser = InputParser::new();
+        let mut reply = b"\x1b]11;rgb:".to_vec();
+        reply.extend(vec![b'a'; 20_000]);
+        assert!(parser.feed(&reply).is_empty());
+        assert!(parser.feed(b"ignored\x07").is_empty());
     }
 }
