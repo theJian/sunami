@@ -360,6 +360,18 @@ pub async fn run_daemon_server<E: EngineAdapter + 'static>(
                         );
                     }
                 }
+                ClientRequest::TerminalBackground { host, dark } => {
+                    if let Some(wid) = clients.get(&conn_id).and_then(|c| c.window_id)
+                        && let Some(generation) = app.take_theme_probe(wid, host)
+                    {
+                        let engine = app.engine.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = engine.set_devtools_theme(host, generation, dark).await {
+                                tracing::warn!("DevTools theme update failed: {err}");
+                            }
+                        });
+                    }
+                }
                 ClientRequest::KeyInput(key) => {
                     if let Some(wid) = clients.get(&conn_id).and_then(|c| c.window_id) {
                         match app.handle_key_input(wid, key).await {
@@ -790,6 +802,11 @@ fn dispatch_effects<E: EngineAdapter + 'static>(
 
     for eff in effects {
         match eff {
+            AppEffect::QueryBackground { window_id, host } => {
+                if let Some(ch) = window_to_conn.get(&window_id).and_then(|id| clients.get(id)) {
+                    let _ = ch.tx.send(DaemonEvent::QueryBackground { host });
+                }
+            }
             AppEffect::QueryHints(query) => {
                 let engine = app.engine.clone();
                 let tx = msg_tx.clone();

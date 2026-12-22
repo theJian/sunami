@@ -2,6 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Pair {
+    probe_started: Option<std::time::Instant>,
     pub host: BufferId,
     pub target: BufferId,
     pub generation: RuntimeGen,
@@ -72,6 +73,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let host_pane = self.alloc_pane_id();
         let win = self.windows.get_mut(&wid).unwrap();
         win.inspector = Some(Pair {
+            probe_started: Some(std::time::Instant::now()),
             host,
             target,
             generation,
@@ -88,6 +90,17 @@ impl<E: EngineAdapter> BrowserApp<E> {
             self.reconcile_visibility_and_painting().await?;
         }
         Ok(())
+    }
+
+    /// Host IDs are unique per open, even when the same page is inspected twice.
+    pub fn take_theme_probe(&mut self, wid: WindowId, host: BufferId) -> Option<RuntimeGen> {
+        let pair = self.windows.get_mut(&wid)?.inspector.as_mut()?;
+        if pair.host != host
+            || pair.probe_started.take()?.elapsed() > std::time::Duration::from_millis(250)
+        {
+            return None;
+        }
+        self.buffers.get(&host)?.active_runtime
     }
 
     pub(super) fn focused_pair(&self, wid: WindowId) -> Option<Pair> {

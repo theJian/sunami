@@ -5,7 +5,7 @@ use crate::types::{
     PaneId, PixelRect, RuntimeGen, StorageContext, WindowId,
 };
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// Requests sent from a `sunami` TTY/CLI client to `sunamid`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +26,7 @@ pub enum ClientRequest {
         #[serde(default)]
         supports_patches: bool,
     },
+    TerminalBackground { host: BufferId, dark: bool },
     DetachWindow,
     ResizeWindow {
         cols: u16,
@@ -93,6 +94,7 @@ pub enum DaemonEvent {
         text: String,
         osc52: bool,
     },
+    QueryBackground { host: BufferId },
     SetMouseCapture {
         enabled: bool,
     },

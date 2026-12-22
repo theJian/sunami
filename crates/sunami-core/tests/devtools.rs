@@ -106,3 +106,28 @@ async fn inspector_does_not_survive_its_owner() {
         assert!(!app.buffers.values().any(|b| b.is_devtools), "{action}");
     }
 }
+
+#[tokio::test]
+async fn inspector_probe_is_per_open_and_per_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, wid, _) = fixture(&dir).await;
+    let (other, _) = attach(&mut app, "other", vec!["https://other.test/".into()]).await;
+    let mut old = BufferId(0);
+    for _ in 0..2 {
+        let (_, _, _, effects) = app
+            .run_named_command(Some(wid), None, "toggle-devtools", &[])
+            .await
+            .unwrap();
+        let host = app.buffers.values().find(|b| b.is_devtools).unwrap().id;
+        assert!(effects.iter().any(|effect| matches!(effect,
+            sunami_core::app::AppEffect::QueryBackground { window_id, host: token }
+                if *window_id == wid && *token == host)));
+        assert_eq!(app.take_theme_probe(other, host), None);
+        assert_eq!(app.take_theme_probe(wid, old), None);
+        assert_eq!(app.take_theme_probe(wid, host), Some(RuntimeGen(1)));
+        assert_eq!(app.take_theme_probe(wid, host), None);
+        command(&mut app, wid, "toggle-devtools").await;
+        assert_eq!(app.take_theme_probe(wid, host), None);
+        old = host;
+    }
+}

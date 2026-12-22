@@ -296,6 +296,7 @@ async fn run_interactive_tui(
     let mut parser =
         InputParser::with_capabilities(caps.mouse_pixels, (metrics.cell_w, metrics.cell_h));
     let mut renderer = TuiRenderer::with_cell_size(caps, (metrics.cell_w, metrics.cell_h));
+    let mut background_host = None;
     let mut esc_deadline: Option<tokio::time::Instant> = None;
 
     if !initial_pending.is_empty() {
@@ -344,6 +345,11 @@ async fn run_interactive_tui(
                 };
                 loop {
                     let mut events = parser.feed(&bytes);
+                    if let Some(dark) = parser.take_background_dark()
+                        && let Some(host) = background_host.take()
+                    {
+                        rpc_writer.send(&ClientRequest::TerminalBackground { host, dark }).await?;
+                    }
                     if events.len() > 1
                         && let Some(snapshot) = renderer.last_snapshot()
                         && snapshot.prompt.is_none()
@@ -430,6 +436,10 @@ async fn run_interactive_tui(
                                 let seq = encode_osc52_copy(&text, caps.wrapper);
                                 guard.write_frame(seq.as_bytes())?;
                             }
+                        }
+                        DaemonEvent::QueryBackground { host } => {
+                            background_host = Some(host);
+                            guard.write_frame(parser.query_background())?;
                         }
                         DaemonEvent::SetMouseCapture { enabled } => {
                             guard.set_mouse_capture(enabled)?;

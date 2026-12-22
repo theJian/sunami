@@ -95,6 +95,7 @@ struct ViewportState {
 /// Side effects returned from `BrowserApp` to the daemon server loop.
 #[derive(Debug, Clone)]
 pub enum AppEffect {
+    QueryBackground { window_id: WindowId, host: BufferId },
     QueryHints(HintQuery),
     RenderWindow(WindowId),
     BroadcastFrame {
@@ -1885,6 +1886,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
             }
             "toggle-devtools" => {
                 self.toggle_devtools(window_id, target_buf_id).await?;
+                if let Some(pair) = self.windows[&window_id].inspector {
+                    effects.push(AppEffect::QueryBackground { window_id, host: pair.host });
+                }
             }
             "split-vertical" | "split-horizontal" => {
                 let axis = if command == "split-vertical" {
