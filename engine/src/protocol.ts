@@ -90,6 +90,7 @@ export interface DevToolsRequest {
 
 export type EngineRequest =
   | DevToolsRequest
+  | { type: "set_devtools_theme"; req_id: number; buffer_id: number; runtime_gen: number; dark: boolean }
   | { type: "respond_document_policy"; req_id: number; policy: DocumentPolicy }
   | { type: "control_download"; req_id: number; action: DownloadAction }
   | {

@@ -1,7 +1,7 @@
 import { observeInspectorFocus } from "./inspector-focus";
 import type { DevToolsRequest } from "./protocol";
 import * as path from "node:path";
-import { BrowserWindow, ipcMain, screen, session, shell } from "electron";
+import { BrowserWindow, ipcMain, nativeTheme, screen, session, shell } from "electron";
 import type { Event, OffscreenSharedTexture, NativeImage } from "electron";
 
 import { PageMouse } from "./mouse";
@@ -270,6 +270,12 @@ export class RuntimeManager {
       case "respond_document_policy":
         this.pendingPolicies.get(req.req_id)?.(req.policy);
         break;
+      case "set_devtools_theme": {
+        const slot = this.getSlot(req.buffer_id, req.runtime_gen);
+        if (slot?.inspected) await this.applyInspectorTheme(slot, req.dark);
+        this.replyOk(req.req_id, {});
+        break;
+      }
       case "create_devtools":
       case "create_runtime": {
         try {
@@ -951,6 +957,18 @@ export class RuntimeManager {
     return { slot, windowOptions };
   }
 
+  private async applyInspectorTheme(slot: RuntimeSlot, dark?: boolean) {
+    const theme = (dark ?? nativeTheme.shouldUseDarkColors) ? "dark" : "default";
+    try {
+      await slot.win.webContents.executeJavaScript(`(async () => {
+        const common = await import("./core/common/common.js");
+        common.Settings.Settings.instance().moduleSetting("ui-theme").set(${JSON.stringify(theme)});
+      })()`);
+    } catch (error) {
+      process.stderr.write(`[sunami-engine] DevTools theme unavailable: ${error}\n`);
+    }
+  }
+
   private async createDevTools(req: DevToolsRequest) {
     const target = this.getSlot(req.target_id, req.target_gen);
     if (!target || target.inspected || this.runtimes.has(req.buffer_id)) {
@@ -989,6 +1007,7 @@ export class RuntimeManager {
       if (target.inspector !== slot || page.devToolsWebContents !== host) {
         throw new Error("DevTools attachment cancelled");
       }
+      await this.applyInspectorTheme(slot);
       this.focusSlot(slot);
       await observeInspectorFocus(host, is_editable => {
         if (target.inspector !== slot) return;

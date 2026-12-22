@@ -571,11 +571,27 @@ async function main() {
     await rpc(native, "attach native inspector");
     await assert.rejects(rpc({ ...native, buffer_id: 31 }, "duplicate"), /already/i);
     await inspectDOM("#second");
+    const media = "matchMedia('(prefers-color-scheme: dark)').matches";
+    const pageDark = await marker(5, media);
+    const inspectorDark = () => marker(30, "document.documentElement.classList.contains('theme-with-dark-background')");
+    const systemDark = await marker(30, media);
+    assert.equal(await inspectorDark(), systemDark);
+    const backgrounds = new Set();
+    for (const dark of [true, false, !systemDark]) {
+      await rpc({ type: "set_devtools_theme", buffer_id: 30, runtime_gen: 1, dark }, "set inspector theme");
+      assert.equal(await inspectorDark(), dark);
+      backgrounds.add(await marker(30, "getComputedStyle(document.body).backgroundColor"));
+      assert.equal(await marker(5, media), pageDark);
+    }
+    assert.equal(backgrounds.size, 2, "DevTools background must actually change");
     await waitFor(e => e.type === "frame_ready" && e.buffer_id === 30, "inspector paint");
     send({ type: "navigate", buffer_id: 5, runtime_gen: 1, url: `http://127.0.0.1:${httpPort}/plain` });
     await inspectDOM("h1");
     await rpc({ type: "destroy_runtime", buffer_id: 30, runtime_gen: 1 }, "close inspector");
     await rpc({ ...native, runtime_gen: 2 }, "reopen inspector");
+    await rpc({ type: "set_devtools_theme", buffer_id: 30, runtime_gen: 1, dark: !systemDark }, "stale theme");
+    assert.equal(await rpc({ type: "execute_script", buffer_id: 30, runtime_gen: 2,
+      js: "document.documentElement.classList.contains('theme-with-dark-background')" }, "system fallback"), systemDark);
     const openPrivate = async (buffer_id, block = false) => {
       const prior = events.length;
       await rpc({ type: "create_runtime", buffer_id, runtime_gen: 1, partition,
