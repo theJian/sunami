@@ -64,10 +64,17 @@ pub struct WindowState {
     pub ssh_disconnected: bool,
     pub ssh_host: Option<String>,
     pub last_focused_web_buffer: Option<BufferId>,
+    buffer_focus_history: Vec<BufferId>,
     pub supports_patches: bool,
 }
 
 impl WindowState {
+    fn record_buffer_focus(&mut self, id: BufferId) {
+        self.buffer_focus_history.retain(|&other| other != id);
+        self.buffer_focus_history.push(id);
+        self.last_focused_web_buffer = Some(id);
+    }
+
     fn compute_layout(&mut self) -> Vec<BorderCell> {
         let prompt_rows = self.prompt.as_ref().map_or(0, PromptSession::desired_rows);
         self.pane_tree
@@ -350,6 +357,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             ssh_disconnected: false,
             ssh_host,
             last_focused_web_buffer: Some(buf_id),
+            buffer_focus_history: vec![buf_id],
             supports_patches,
         };
         let prior_owners = self.viewport_owners.clone();
@@ -727,8 +735,9 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 _ => None,
             };
             leaf.target = PaneTarget::WebBuffer(buffer_id);
-            win.last_focused_web_buffer = Some(buffer_id);
-            (leaf.id, prev)
+            let pane_id = leaf.id;
+            win.record_buffer_focus(buffer_id);
+            (pane_id, prev)
         } else {
             return Ok(());
         };
@@ -1876,7 +1885,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                         let next_pid = w.pane_tree.focused_pane;
                         if let PaneTarget::WebBuffer(bid) = w.pane_tree.focused_leaf().target {
                             if let Some(win) = self.windows.get_mut(&window_id) {
-                                win.last_focused_web_buffer = Some(bid);
+                                win.record_buffer_focus(bid);
                             }
                             self.viewport_owners.set_owner(bid, window_id, next_pid);
                         }
@@ -1941,7 +1950,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     if let Some(w) = self.windows.get_mut(&window_id)
                         && let PaneTarget::WebBuffer(bid) = w.pane_tree.focused_leaf().target
                     {
-                        w.last_focused_web_buffer = Some(bid);
+                        w.record_buffer_focus(bid);
                         self.viewport_owners.set_owner(bid, window_id, pid);
                     }
                     self.ensure_pane_buffer_awake(window_id, pid).await?;
@@ -1960,7 +1969,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     let next_target = self.windows[&window_id].pane_tree.focused_leaf().target.clone();
                     if let PaneTarget::WebBuffer(bid) = next_target {
                         if let Some(w) = self.windows.get_mut(&window_id) {
-                            w.last_focused_web_buffer = Some(bid);
+                            w.record_buffer_focus(bid);
                         }
                         self.viewport_owners.set_owner(bid, window_id, next_pid);
                     }
@@ -1993,7 +2002,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     let next_target = self.windows[&window_id].pane_tree.focused_leaf().target.clone();
                     if let PaneTarget::WebBuffer(bid) = next_target {
                         if let Some(w) = self.windows.get_mut(&window_id) {
-                            w.last_focused_web_buffer = Some(bid);
+                            w.record_buffer_focus(bid);
                         }
                         self.viewport_owners.set_owner(bid, window_id, pid);
                     }
@@ -2211,7 +2220,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         win.compute_layout();
 
         if let PaneTarget::WebBuffer(bid) = target {
-            win.last_focused_web_buffer = Some(bid);
+            win.record_buffer_focus(bid);
             self.viewport_owners.set_owner(bid, window_id, new_pane_id);
         }
 
@@ -2298,9 +2307,18 @@ impl<E: EngineAdapter> BrowserApp<E> {
         // Reassign any panes that were showing the deleted buffer.
         let mut panes_to_wake = Vec::new();
         for (&wid, win) in &mut self.windows {
-            let replacement = self.buffers.values().find(|b| b.context == win.default_context).map(|b| b.id);
+            win.buffer_focus_history.retain(|&id| id != buffer_id);
+            let replacement = win.buffer_focus_history.iter().rev()
+                .filter_map(|id| self.buffers.get(id))
+                .chain(self.buffers.values())
+                .find(|b| b.context == win.default_context)
+                .map(|b| b.id);
             if win.last_focused_web_buffer == Some(buffer_id) {
-                win.last_focused_web_buffer = replacement;
+                if let Some(id) = replacement {
+                    win.record_buffer_focus(id);
+                } else {
+                    win.last_focused_web_buffer = None;
+                }
             }
             let leaf_ids: Vec<(PaneId, bool)> = win
                 .pane_tree

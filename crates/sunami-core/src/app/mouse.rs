@@ -368,7 +368,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         {
             win.pane_tree.focused_pane = pane_id;
             if let PaneTarget::WebBuffer(bid) = target {
-                win.last_focused_web_buffer = Some(bid);
+                win.record_buffer_focus(bid);
                 self.viewport_owners.set_owner(bid, window_id, pane_id);
                 self.ensure_pane_buffer_awake(window_id, pane_id).await?;
             }

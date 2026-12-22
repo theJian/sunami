@@ -662,6 +662,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_revisited_buffer_returns_to_most_recent_buffer() {
+        use crate::app::BrowserApp;
+        use crate::engine::MockEngineAdapter;
+        use crate::storage::SqliteStore;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = BrowserApp::new(Arc::new(MockEngineAdapter::new()), dir.path().into(),
+            dir.path().into(), SqliteStore::open_in_memory().unwrap()).unwrap();
+        let context = StorageContext::Profile { name: "work".into() };
+        let urls = ["https://a.test", "https://b.test", "https://c.test"].map(String::from);
+        let (wid, _) = app.attach_window(80, 24, 8, 16, 1.0, urls.to_vec(), context, None, true)
+            .await.unwrap();
+        let [a, b, c] = urls.map(|url| app.buffers.values().find(|buf| buf.url == url).unwrap().id);
+        for id in [b, c, b] {
+            app.focus_buffer_in_window(wid, id).await.unwrap();
+        }
+        for expected in [c, a] {
+            app.run_named_command(Some(wid), None, "delete-current-buffer", &[]).await.unwrap();
+            let win = &app.windows[&wid];
+            assert_eq!(win.pane_tree.focused_leaf().target, PaneTarget::WebBuffer(expected));
+            assert_eq!(win.last_focused_web_buffer, Some(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn automatic_buffer_selection_respects_each_window_context() {
         use std::sync::Arc;
         use crate::app::BrowserApp;
