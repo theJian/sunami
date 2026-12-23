@@ -131,3 +131,30 @@ async fn inspector_probe_is_per_open_and_per_window() {
         old = host;
     }
 }
+
+#[tokio::test]
+async fn bottom_geometry_survives_resize() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, wid, _) = fixture(&dir).await;
+    command(&mut app, wid, "toggle-devtools").await;
+    for (rows, page, inspector) in [
+        (52, 30, 20),
+        (53, 31, 20),
+        (3, 2, 0),
+        (4, 1, 1),
+        (52, 30, 20),
+    ] {
+        app.resize_window(wid, 100, rows, 10, 20, 1.0)
+            .await
+            .unwrap();
+        let panes = app.windows[&wid].pane_tree.root.leaves();
+        assert_eq!(
+            (panes[0].cell_rect.rows, panes[1].cell_rect.rows),
+            (page, inspector)
+        );
+    }
+    command(&mut app, wid, "toggle-devtools").await;
+    command(&mut app, wid, "split-horizontal").await;
+    let panes = app.windows[&wid].pane_tree.root.leaves();
+    assert_eq!((panes[0].cell_rect.rows, panes[1].cell_rect.rows), (25, 25));
+}

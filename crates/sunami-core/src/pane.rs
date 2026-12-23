@@ -25,7 +25,7 @@ pub enum PaneTarget {
     InternalBuffer(InternalBufferKind),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PaneState {
     pub id: PaneId,
     pub target: PaneTarget,
@@ -33,6 +33,7 @@ pub struct PaneState {
     pub pixel_rect: PixelRect,
     pub visible_rows: u16,
     pub crop_height_px: u32,
+    pub(crate) inspector_fraction: Option<f32>,
     pub internal_scroll: usize,
     pub internal_selected: usize,
 }
@@ -46,6 +47,7 @@ impl PaneState {
             pixel_rect: PixelRect::default(),
             visible_rows: 0,
             crop_height_px: 0,
+            inspector_fraction: None,
             internal_scroll: 0,
             internal_selected: 0,
         }
@@ -65,6 +67,16 @@ pub enum PaneNode {
 }
 
 impl PaneNode {
+    fn split_sizes(&self, usable: u16, first_ratio: f32) -> (u16, u16) {
+        let cells = |share: f32| (usable as f32 * share).round().clamp(1.0, (usable - 1) as f32) as u16;
+        if let Self::Leaf(leaf) = self && let Some(share) = leaf.inspector_fraction {
+            let inspector = cells(share);
+            return (usable - inspector, inspector);
+        }
+        let first = cells(first_ratio.clamp(0.1, 0.9));
+        (first, usable - first)
+    }
+
     pub fn split_leaf(
         &mut self,
         target_id: PaneId,
@@ -247,10 +259,7 @@ impl PaneNode {
                         return first_focused;
                     }
                     let usable = area.cols - 1;
-                    let first_cols = ((usable as f32) * ratio.clamp(0.1, 0.9))
-                        .round()
-                        .clamp(1.0, (usable - 1) as f32) as u16;
-                    let second_cols = usable - first_cols;
+                    let (first_cols, second_cols) = second.split_sizes(usable, *ratio);
                     let divider_col = area.col + first_cols;
 
                     let left_rect = CellRect {
@@ -312,10 +321,7 @@ impl PaneNode {
                         return first_focused;
                     }
                     let usable = area.rows - 1;
-                    let first_rows = ((usable as f32) * ratio.clamp(0.1, 0.9))
-                        .round()
-                        .clamp(1.0, (usable - 1) as f32) as u16;
-                    let second_rows = usable - first_rows;
+                    let (first_rows, second_rows) = second.split_sizes(usable, *ratio);
                     let divider_row = area.row + first_rows;
 
                     let top_rect = CellRect {

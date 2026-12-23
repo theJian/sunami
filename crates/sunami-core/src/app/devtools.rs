@@ -1,5 +1,7 @@
 use super::*;
 
+const DEFAULT_FRACTION: f32 = 0.4;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Pair {
     probe_started: Option<std::time::Instant>,
@@ -57,7 +59,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             target_gen: generation,
             viewport: ViewportSpec {
                 width_px: rect.width.max(320),
-                height_px: (rect.height / 2).max(240),
+                height_px: ((rect.height as f32 * DEFAULT_FRACTION).round() as u32).max(240),
                 dpr: win.dpr,
             },
             gpu_osr: self.config.general.gpu_osr,
@@ -82,6 +84,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         });
         win.pane_tree
             .split(SplitAxis::Vertical, host_pane, PaneTarget::WebBuffer(host));
+        win.pane_tree.focused_leaf_mut().inspector_fraction = Some(DEFAULT_FRACTION);
         win.compute_layout();
         self.viewport_owners.set_owner(host, wid, host_pane);
         if let Err(error) = self.reconcile_visibility_and_painting().await {
