@@ -1,8 +1,8 @@
 # Using DevTools in Sunami
 
-Focus a page and press `F12` or, in Normal mode, `g D`. The equivalent command is `toggle-devtools`. DevTools opens below that page and takes 40% of the available rows after the divider. Other panes keep their positions.
+Focus a page and press `F12` or, in Normal mode, `g D`. The equivalent command is `toggle-devtools`. DevTools opens below that page and takes 40% of the available rows. Other panes keep their positions.
 
-Click Console to type JavaScript. With automatic Insert mode enabled, press `Esc` to return to Normal mode before entering commands. From either the page or its inspector, use `:devtools-dock-right` or `:devtools-dock-bottom`. The active panel stays selected. Drag the divider with the primary mouse button to give DevTools 15–85% of the available width or height.
+Click Console to type JavaScript. With automatic Insert mode enabled, press `Esc` to return to Normal mode before entering commands. From either the page or its inspector, use `:devtools-dock-right` or `:devtools-dock-bottom`. The active panel stays selected. Drag the top or left edge of DevTools where it meets the page with the primary mouse button to give DevTools 15–85% of the available width or height.
 
 Each time DevTools opens, Sunami requests the terminal background color and selects a light or dark inspector theme. It falls back to system appearance when the terminal gives no usable reply within 250 ms. The inspected page keeps its own color preference.
 

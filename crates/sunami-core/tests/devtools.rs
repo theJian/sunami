@@ -138,11 +138,12 @@ async fn bottom_geometry_survives_resize() {
     let (mut app, wid, _) = fixture(&dir).await;
     command(&mut app, wid, "toggle-devtools").await;
     for (rows, page, inspector) in [
-        (52, 30, 20),
-        (53, 31, 20),
-        (3, 2, 0),
-        (4, 1, 1),
-        (52, 30, 20),
+        (52, 31, 20),
+        (53, 31, 21),
+        (2, 1, 0),
+        (3, 1, 1),
+        (4, 2, 1),
+        (52, 31, 20),
     ] {
         app.resize_window(wid, 100, rows, 10, 20, 1.0)
             .await
@@ -178,11 +179,11 @@ async fn redock_preserves_neighbor_and_runtime_ids() {
         command(&mut app, wid, "devtools-dock-right").await;
         let panes = app.windows[&wid].pane_tree.root.leaves();
         assert_eq!(panes[0].cell_rect, neighbor);
-        assert_eq!(panes[2].cell_rect.cols, 19);
+        assert_eq!(panes[2].cell_rect.cols, 20);
         command(&mut app, wid, "devtools-dock-bottom").await;
         assert_eq!(
             app.windows[&wid].pane_tree.root.leaves()[2].cell_rect.rows,
-            11
+            12
         );
         command(&mut app, wid, "focus-pane-up").await;
     }
@@ -219,8 +220,10 @@ async fn mouse(app: &mut App, wid: WindowId, kind: MouseEventKind, col: u32, row
 async fn capture_only_the_inspector_divider() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, wid, id) = fixture(&dir).await;
-    app.resize_window(wid, 101, 102, 10, 20, 1.0).await.unwrap();
+    app.resize_window(wid, 100, 101, 10, 20, 1.0).await.unwrap();
     command(&mut app, wid, "toggle-devtools").await;
+    let tree = &mut app.windows.get_mut(&wid).unwrap().pane_tree;
+    assert!(tree.compute_layout(100, 101, 10, 20, 0).is_empty());
     app.engine.clear_calls();
     mouse(&mut app, wid, Down, 10, 60).await;
     for (row, expected) in [(30, 70), (0, 85), (110, 15)] {
@@ -238,6 +241,8 @@ async fn capture_only_the_inspector_divider() {
             .any(|c| matches!(c, MockCall::SendInput { .. }))
     );
     command(&mut app, wid, "devtools-dock-right").await;
+    let tree = &mut app.windows.get_mut(&wid).unwrap().pane_tree;
+    assert!(tree.compute_layout(100, 101, 10, 20, 0).is_empty());
     mouse(&mut app, wid, Down, 85, 10).await;
     for (col, expected) in [(70, 30), (120, 15), (0, 85)] {
         mouse(&mut app, wid, Drag, col, 10).await;
@@ -275,7 +280,7 @@ async fn saved_dock_excludes_transient_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("devtools.json");
     let (mut app, wid, _) = fixture(&dir).await;
-    app.resize_window(wid, 101, 52, 10, 20, 1.0).await.unwrap();
+    app.resize_window(wid, 100, 51, 10, 20, 1.0).await.unwrap();
     command(&mut app, wid, "toggle-devtools").await;
     command(&mut app, wid, "devtools-dock-right").await;
     mouse(&mut app, wid, Down, 60, 4).await;
@@ -289,7 +294,7 @@ async fn saved_dock_excludes_transient_state() {
     mouse(&mut app, wid, Down, 70, 4).await;
     mouse(&mut app, wid, Drag, 20, 4).await;
     app.focus_window(wid, false).await.unwrap();
-    app.resize_window(wid, 51, 52, 10, 20, 1.0).await.unwrap();
+    app.resize_window(wid, 50, 51, 10, 20, 1.0).await.unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), saved);
     command(&mut app, wid, "toggle-devtools").await;
     command(&mut app, wid, "toggle-devtools").await;
@@ -305,7 +310,7 @@ async fn saved_dock_excludes_transient_state() {
         30
     );
     command(&mut app, wid, "devtools-dock-bottom").await;
-    assert_eq!(app.windows[&wid].pane_tree.focused_leaf().cell_rect.rows, 8);
+    assert_eq!(app.windows[&wid].pane_tree.focused_leaf().cell_rect.rows, 9);
 }
 
 #[tokio::test]
@@ -317,7 +322,7 @@ async fn invalid_preferences_are_nonfatal() {
         command(&mut app, wid, "toggle-devtools").await;
         assert_eq!(
             app.windows[&wid].pane_tree.focused_leaf().cell_rect.rows,
-            11
+            12
         );
         std::fs::create_dir(dir.path().join("devtools.json.tmp")).unwrap();
         command(&mut app, wid, "devtools-dock-right").await;

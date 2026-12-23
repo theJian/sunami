@@ -500,21 +500,21 @@ test("DevTools drag, redock and restart preserve only the preferred layout", asy
       await term.waitForText("btn:one");
       await term.press("F12");
       await layout(term, 101, 20, "bottom");
-      await term.mouse("down", { xPx: 100, yPx: 605 }, "left");
-      await term.mouse("move", { xPx: 100, yPx: 505 }, "left");
+      await term.mouse("down", { xPx: 100, yPx: 621 }, "left");
+      await term.mouse("move", { xPx: 100, yPx: 521 }, "left");
       await layout(term, 101, 25, "bottom");
-      await term.mouse("up", { xPx: 100, yPx: 505 }, "left");
+      await term.mouse("up", { xPx: 100, yPx: 521 }, "left");
       const dock = async (side: string) => {
         expect((await session.runCli(["cmd", "devtools-dock-" + side])).exitCode).toBe(0);
       };
       await dock("right");
       await layout(term, 50, 51, "right");
-      await term.mouse("down", { xPx: 505, yPx: 75 }, "left");
-      for (const [xPx, cols] of [[5, 85], [990, 15], [705, 30]]) {
+      await term.mouse("down", { xPx: 511, yPx: 75 }, "left");
+      for (const [xPx, cols] of [[5, 86], [990, 15], [715, 30]]) {
         await term.mouse("move", { xPx, yPx: 75 }, "left");
         await layout(term, cols, 51, "right");
       }
-      await term.mouse("up", { xPx: 705, yPx: 75 }, "left");
+      await term.mouse("up", { xPx: 715, yPx: 75 }, "left");
       await dock("bottom");
       await layout(term, 101, 15, "bottom");
       await dock("right");
@@ -530,7 +530,7 @@ test("DevTools drag, redock and restart preserve only the preferred layout", asy
       await term.waitForText("val:testing");
       await term.press("Escape");
       await term.press("F12");
-      await term.waitForTextGone("│");
+      await term.waitForPlacement(ps => ps.length === 1 && ps[0].gridCols === size.cols, "inspector closed");
       await term.press("F12");
       await layout(term, 30, 51, "right");
       await term.press("Escape");

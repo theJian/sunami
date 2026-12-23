@@ -67,6 +67,13 @@ pub enum PaneNode {
 }
 
 impl PaneNode {
+    fn divider_cells(&self) -> u16 {
+        match self {
+            Self::Leaf(leaf) if leaf.inspector_fraction.is_some() => 0,
+            _ => 1,
+        }
+    }
+
     fn split_sizes(&self, usable: u16, first_ratio: f32) -> (u16, u16) {
         let cells = |share: f32| (usable as f32 * share).round().clamp(1.0, (usable - 1) as f32) as u16;
         if let Self::Leaf(leaf) = self && let Some(share) = leaf.inspector_fraction {
@@ -248,7 +255,8 @@ impl PaneNode {
                 second,
             } => match axis {
                 SplitAxis::Horizontal => {
-                    if area.cols < 3 {
+                    let gap = second.divider_cells();
+                    if area.cols < 2 + gap {
                         let first_focused = first.layout(
                             area,
                             cell_w,
@@ -267,7 +275,7 @@ impl PaneNode {
                         );
                         return first_focused;
                     }
-                    let usable = area.cols - 1;
+                    let usable = area.cols - gap;
                     let (first_cols, second_cols) = second.split_sizes(usable, *ratio);
                     let divider_col = area.col + first_cols;
 
@@ -278,7 +286,7 @@ impl PaneNode {
                         rows: area.rows,
                     };
                     let right_rect = CellRect {
-                        col: divider_col + 1,
+                        col: divider_col + gap,
                         row: area.row,
                         cols: second_cols,
                         rows: area.rows,
@@ -301,6 +309,9 @@ impl PaneNode {
                         borders,
                     );
                     let active = f1 || f2;
+                    if gap == 0 {
+                        return active;
+                    }
                     for r in area.row..area.row + area.rows {
                         if r >= prompt_top_row {
                             continue;
@@ -310,7 +321,8 @@ impl PaneNode {
                     active
                 }
                 SplitAxis::Vertical => {
-                    if area.rows < 3 {
+                    let gap = second.divider_cells();
+                    if area.rows < 2 + gap {
                         let first_focused = first.layout(
                             area,
                             cell_w,
@@ -329,7 +341,7 @@ impl PaneNode {
                         );
                         return first_focused;
                     }
-                    let usable = area.rows - 1;
+                    let usable = area.rows - gap;
                     let (first_rows, second_rows) = second.split_sizes(usable, *ratio);
                     let divider_row = area.row + first_rows;
 
@@ -341,7 +353,7 @@ impl PaneNode {
                     };
                     let bot_rect = CellRect {
                         col: area.col,
-                        row: divider_row + 1,
+                        row: divider_row + gap,
                         cols: area.cols,
                         rows: second_rows,
                     };
@@ -363,7 +375,7 @@ impl PaneNode {
                         borders,
                     );
                     let active = f1 || f2;
-                    if divider_row < prompt_top_row {
+                    if gap > 0 && divider_row < prompt_top_row {
                         for c in area.col..area.col + area.cols {
                             insert_border_glyph(borders, c, divider_row, '─', active);
                         }

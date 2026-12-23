@@ -110,10 +110,15 @@ impl WindowState {
         let row = y / u32::from(self.cell_h.max(1));
         let right = host.col > page.col;
         if !self.pointer.resizing_inspector {
+            const RESIZE_EDGE_PX: u32 = 3;
             let on_divider = if right {
-                col == u32::from(host.col - 1) && (page.row..page.row + page.rows).contains(&(row as u16))
+                let edge = u32::from(host.col) * u32::from(self.cell_w);
+                (edge..edge + RESIZE_EDGE_PX).contains(&x)
+                    && (host.row..host.row + host.rows).contains(&(row as u16))
             } else {
-                row == u32::from(host.row - 1) && (page.col..page.col + page.cols).contains(&(col as u16))
+                let edge = u32::from(host.row) * u32::from(self.cell_h);
+                (edge..edge + RESIZE_EDGE_PX).contains(&y)
+                    && (host.col..host.col + host.cols).contains(&(col as u16))
             };
             if !on_divider { return None; }
         }
@@ -133,7 +138,7 @@ impl WindowState {
         buffers: &BTreeMap<BufferId, WebBuffer>,
     ) -> Option<(Page, PixelRect, MouseEvent)> {
         let (x_px, y_px) = self.pointer.position?;
-        if self.prompt.is_some() || self.pointer.resizing_inspector {
+        if self.prompt.is_some() || self.pointer.resizing_inspector || self.inspector_divider(x_px, y_px).is_some() {
             return None;
         }
         let pane = self.pane_tree.pane_at_pixel(x_px, y_px)?;
@@ -397,6 +402,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         // A drag belongs to its original page, even across a divider or over the status bar.
         let pane = match capture {
             Some(page) => win.pane_tree.root.find_leaf(page.pane),
+            None if mouse.kind == Move && win.inspector_divider(mouse.x_px, mouse.y_px).is_some() => None,
             None => hit,
         };
         let Some(pane) = pane else {
