@@ -19,6 +19,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             return Ok(());
         };
         let win = self.windows.get_mut(&wid).unwrap();
+        win.pointer.resizing_inspector = false;
         anyhow::ensure!(
             win.pane_tree
                 .root
@@ -154,6 +155,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let Some(pair) = win.inspector.take() else {
             return Ok(());
         };
+        win.pointer.resizing_inspector = false;
         if win.pane_tree.root.find_leaf(pair.host_pane).is_some() {
             win.pane_tree.focused_pane = pair.host_pane;
             win.pane_tree.close_focused();

@@ -73,6 +73,7 @@ struct Page {
 
 #[derive(Debug, Default)]
 pub(super) struct Pointer {
+    pub(super) resizing_inspector: bool,
     page: Option<Page>,
     pressed: Vec<MouseButton>,
     internal_row: Option<(PaneId, usize)>,
@@ -97,12 +98,41 @@ impl Pointer {
 }
 
 impl WindowState {
+    fn inspector_divider(&self, x: u32, y: u32) -> Option<(&'static str, f32)> {
+        let pair = self.inspector?;
+        let page = self.pane_tree.root.find_leaf(pair.page_pane)?.cell_rect;
+        let host = self.pane_tree.root.find_leaf(pair.host_pane)?.cell_rect;
+        if host.cols == 0 || host.rows == 0 {
+            return None;
+        }
+
+        let col = x / u32::from(self.cell_w.max(1));
+        let row = y / u32::from(self.cell_h.max(1));
+        let right = host.col > page.col;
+        if !self.pointer.resizing_inspector {
+            let on_divider = if right {
+                col == u32::from(host.col - 1) && (page.row..page.row + page.rows).contains(&(row as u16))
+            } else {
+                row == u32::from(host.row - 1) && (page.col..page.col + page.cols).contains(&(col as u16))
+            };
+            if !on_divider { return None; }
+        }
+
+        let (cursor, before, usable) = if right {
+            ("ew-resize", col.saturating_sub(page.col.into()), page.cols + host.cols)
+        } else {
+            ("ns-resize", row.saturating_sub(page.row.into()), page.rows + host.rows)
+        };
+        let fraction = u32::from(usable).saturating_sub(before) as f32 / f32::from(usable);
+        Some((cursor, fraction.clamp(0.15, 0.85)))
+    }
+
     fn hovered_page(
         &self,
         buffers: &BTreeMap<BufferId, WebBuffer>,
     ) -> Option<(Page, PixelRect, MouseEvent)> {
         let (x_px, y_px) = self.pointer.position?;
-        if self.prompt.is_some() {
+        if self.prompt.is_some() || self.pointer.resizing_inspector {
             return None;
         }
         let pane = self.pane_tree.pane_at_pixel(x_px, y_px)?;
@@ -127,6 +157,10 @@ impl WindowState {
     }
 
     fn ui_cursor(&self) -> &'static str {
+        if self.prompt.is_none() && let Some((x, y)) = self.pointer.position
+            && let Some((cursor, _)) = self.inspector_divider(x, y) {
+            return cursor;
+        }
         let (Some(prompt), Some((_, y))) = (&self.prompt, self.pointer.position) else {
             return "default";
         };
@@ -184,6 +218,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         if let Some(win) = self.windows.get_mut(&window_id) {
             let pointer = &mut win.pointer;
             pointer.dirty = true;
+            pointer.resizing_inspector = false;
             pointer.pressed.clear();
             pointer.internal_row = None;
             if let Some(page) = pointer.page.take() {
@@ -275,6 +310,32 @@ impl<E: EngineAdapter> BrowserApp<E> {
             MouseButton::WheelDown => SCROLL_ROWS,
             _ => 0,
         };
+        if win.pointer.resizing_inspector {
+            win.pointer.position = Some((mouse.x_px, mouse.y_px));
+            win.pointer.dirty = true;
+            if mouse.kind == Drag && mouse.button == MouseButton::Left
+                && let Some((_, fraction)) = win.inspector_divider(mouse.x_px, mouse.y_px)
+                && let Some(pair) = win.inspector
+                && let Some(host) = win.pane_tree.root.find_leaf_mut(pair.host_pane)
+            {
+                host.inspector_fraction = Some(fraction);
+                win.compute_layout();
+                effects.push(AppEffect::RenderWindow(window_id));
+                self.reconcile_visibility_and_painting().await?;
+            } else if matches!(mouse.kind, Up | Move | Down) {
+                win.pointer.resizing_inspector = false;
+            }
+            return Ok(effects);
+        }
+        if mouse.kind == Down && mouse.button == MouseButton::Left && win.pointer.pressed.is_empty()
+            && win.prompt.is_none() && win.inspector_divider(mouse.x_px, mouse.y_px).is_some()
+        {
+            self.leave_page(window_id).await;
+            let pointer = &mut self.windows.get_mut(&window_id).unwrap().pointer;
+            pointer.position = Some((mouse.x_px, mouse.y_px));
+            pointer.resizing_inspector = true;
+            return Ok(effects);
+        }
         let hit = win.pane_tree.pane_at_pixel(mouse.x_px, mouse.y_px);
         let capture = win.pointer.page.filter(|_| !win.pointer.pressed.is_empty());
         if !matches!(mouse.kind, Drag | Up) || capture.is_some() {

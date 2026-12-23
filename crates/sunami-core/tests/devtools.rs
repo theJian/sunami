@@ -193,3 +193,79 @@ async fn redock_preserves_neighbor_and_runtime_ids() {
             | sunami_core::engine::MockCall::DestroyRuntime { .. }
     )));
 }
+
+use sunami_core::engine::MockCall;
+use sunami_proto::MouseEventKind::{Down, Drag, Up};
+use sunami_proto::{MouseButton, MouseEvent, MouseEventKind};
+
+async fn mouse(app: &mut App, wid: WindowId, kind: MouseEventKind, col: u32, row: u32) {
+    app.handle_mouse_input(
+        wid,
+        MouseEvent {
+            kind,
+            button: MouseButton::Left,
+            x_px: col * 10 + 2,
+            y_px: row * 20 + 2,
+            modifiers: Default::default(),
+            delta_x: 0,
+            delta_y: 0,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn capture_only_the_inspector_divider() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, wid, id) = fixture(&dir).await;
+    app.resize_window(wid, 101, 102, 10, 20, 1.0).await.unwrap();
+    command(&mut app, wid, "toggle-devtools").await;
+    app.engine.clear_calls();
+    mouse(&mut app, wid, Down, 10, 60).await;
+    for (row, expected) in [(30, 70), (0, 85), (110, 15)] {
+        mouse(&mut app, wid, Drag, 10, row).await;
+        assert_eq!(
+            app.windows[&wid].pane_tree.root.leaves()[1].cell_rect.rows,
+            expected
+        );
+    }
+    mouse(&mut app, wid, Up, 10, 110).await;
+    assert!(
+        !app.engine
+            .calls()
+            .iter()
+            .any(|c| matches!(c, MockCall::SendInput { .. }))
+    );
+    command(&mut app, wid, "devtools-dock-right").await;
+    mouse(&mut app, wid, Down, 85, 10).await;
+    for (col, expected) in [(70, 30), (120, 15), (0, 85)] {
+        mouse(&mut app, wid, Drag, col, 10).await;
+        assert_eq!(
+            app.windows[&wid].pane_tree.root.leaves()[1].cell_rect.cols,
+            expected
+        );
+    }
+    app.focus_window(wid, false).await.unwrap();
+    app.focus_window(wid, true).await.unwrap();
+    mouse(&mut app, wid, Drag, 70, 10).await;
+    assert_eq!(
+        app.windows[&wid].pane_tree.root.leaves()[1].cell_rect.cols,
+        85
+    );
+    app.engine.clear_calls();
+    mouse(&mut app, wid, Down, 5, 10).await;
+    mouse(&mut app, wid, Drag, 90, 10).await;
+    assert_eq!(
+        app.engine
+            .calls()
+            .iter()
+            .filter(|c| matches!(c,MockCall::SendInput{buffer_id,..} if *buffer_id==id))
+            .count(),
+        2
+    );
+    assert_eq!(
+        app.windows[&wid].pane_tree.root.leaves()[1].cell_rect.cols,
+        85
+    );
+}
