@@ -1387,7 +1387,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             "history-forwards-all-query" | "history-all-query" | "follow-hint"
             | "follow-hint-new-buffer" | "copy-hint-url" | "jump-to-heading"
             | "copy-selection" | "copy-url" | "copy-title" | "set-bookmark"
-            | "toggle-devtools" => true,
+            | "toggle-devtools" | "devtools-dock-bottom" | "devtools-dock-right" => true,
             _ => false,
         };
         if buffer.active_runtime.is_none() && (command.starts_with("scroll-") || matches!(
@@ -1883,6 +1883,14 @@ impl<E: EngineAdapter> BrowserApp<E> {
                     ));
                     effects.push(AppEffect::SetMouseCapture { window_id, enabled });
                 }
+            }
+            "devtools-dock-bottom" | "devtools-dock-right" => {
+                let axis = if command == "devtools-dock-bottom" {
+                    SplitAxis::Vertical
+                } else {
+                    SplitAxis::Horizontal
+                };
+                self.dock_inspector(window_id, axis).await?;
             }
             "toggle-devtools" => {
                 self.toggle_devtools(window_id, target_buf_id).await?;

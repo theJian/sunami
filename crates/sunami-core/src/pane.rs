@@ -181,6 +181,15 @@ impl PaneNode {
         }
     }
 
+    pub(crate) fn set_pair_axis(&mut self, page: PaneId, host: PaneId, next: SplitAxis) -> bool {
+        let Self::Split { first, second, axis, .. } = self else { return false };
+        if matches!((&**first, &**second), (Self::Leaf(a), Self::Leaf(b)) if a.id == page && b.id == host) {
+            *axis = next;
+            return true;
+        }
+        first.set_pair_axis(page, host, next) || second.set_pair_axis(page, host, next)
+    }
+
     pub fn find_leaf_mut(&mut self, id: PaneId) -> Option<&mut PaneState> {
         match self {
             PaneNode::Leaf(l) if l.id == id => Some(l),

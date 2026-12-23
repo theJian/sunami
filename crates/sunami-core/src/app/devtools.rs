@@ -13,6 +13,22 @@ pub(super) struct Pair {
 }
 
 impl<E: EngineAdapter> BrowserApp<E> {
+    pub(super) async fn dock_inspector(&mut self, wid: WindowId, axis: SplitAxis) -> Result<()> {
+        let Some(pair) = self.focused_pair(wid) else {
+            self.set_echo(wid, "Focus DevTools or its inspected page first");
+            return Ok(());
+        };
+        let win = self.windows.get_mut(&wid).unwrap();
+        anyhow::ensure!(
+            win.pane_tree
+                .root
+                .set_pair_axis(pair.page_pane, pair.host_pane, axis),
+            "DevTools panes are no longer paired"
+        );
+        win.compute_layout();
+        self.reconcile_visibility_and_painting().await
+    }
+
     pub(super) async fn toggle_devtools(
         &mut self,
         wid: WindowId,

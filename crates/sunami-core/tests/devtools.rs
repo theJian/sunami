@@ -158,3 +158,38 @@ async fn bottom_geometry_survives_resize() {
     let panes = app.windows[&wid].pane_tree.root.leaves();
     assert_eq!((panes[0].cell_rect.rows, panes[1].cell_rect.rows), (25, 25));
 }
+
+#[tokio::test]
+async fn redock_preserves_neighbor_and_runtime_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, wid, _) = fixture(&dir).await;
+    command(&mut app, wid, "split-vertical").await;
+    command(&mut app, wid, "toggle-devtools").await;
+    let neighbor = app.windows[&wid].pane_tree.root.leaves()[0].cell_rect;
+    let ids = |app: &App| {
+        app.buffers
+            .iter()
+            .map(|(id, b)| (*id, b.active_runtime))
+            .collect::<Vec<_>>()
+    };
+    let before = ids(&app);
+    app.engine.clear_calls();
+    for _ in 0..2 {
+        command(&mut app, wid, "devtools-dock-right").await;
+        let panes = app.windows[&wid].pane_tree.root.leaves();
+        assert_eq!(panes[0].cell_rect, neighbor);
+        assert_eq!(panes[2].cell_rect.cols, 19);
+        command(&mut app, wid, "devtools-dock-bottom").await;
+        assert_eq!(
+            app.windows[&wid].pane_tree.root.leaves()[2].cell_rect.rows,
+            11
+        );
+        command(&mut app, wid, "focus-pane-up").await;
+    }
+    assert_eq!(ids(&app), before);
+    assert!(!app.engine.calls().iter().any(|call| matches!(
+        call,
+        sunami_core::engine::MockCall::CreateDevTools(_)
+            | sunami_core::engine::MockCall::DestroyRuntime { .. }
+    )));
+}
