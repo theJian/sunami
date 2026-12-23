@@ -468,3 +468,86 @@ describe("sunami commands, modes, internal buffers, and CLI E2E", () => {
     30_000,
   );
 });
+
+test("DevTools drag, redock and restart preserve only the preferred layout", async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sunami-devtools-"));
+  const size = { cols: 101, rows: 52 };
+  const layout = (term: TerminalHarness, cols: number, rows: number, side: "bottom" | "right") =>
+    term.waitForPlacement(ps => ps.some(p => p.z === 0 && p.gridCols === cols && p.gridRows === rows &&
+      (side === "bottom" ? p.viewportRow > 0 : p.viewportCol > 0)), `${side} inspector ${cols}x${rows}`);
+  try {
+    await withSunamiSession("devtools-drag", async session => {
+      const term = await session.open(fixtures.url("/forms"), size);
+      await term.waitForText("Forms");
+      await term.mouseClick({ xPx: 90, yPx: 95 });
+      await term.waitForText("btn:one");
+      await term.press("F12");
+      await layout(term, 101, 20, "bottom");
+      await term.mouse("down", { xPx: 100, yPx: 605 }, "left");
+      await term.mouse("move", { xPx: 100, yPx: 505 }, "left");
+      await layout(term, 101, 25, "bottom");
+      await term.mouse("up", { xPx: 100, yPx: 505 }, "left");
+      const dock = async (side: string) => {
+        expect((await session.runCli(["cmd", "devtools-dock-" + side])).exitCode).toBe(0);
+      };
+      await dock("right");
+      await layout(term, 50, 51, "right");
+      await term.mouse("down", { xPx: 505, yPx: 75 }, "left");
+      for (const [xPx, cols] of [[5, 85], [990, 15], [705, 30]]) {
+        await term.mouse("move", { xPx, yPx: 75 }, "left");
+        await layout(term, cols, 51, "right");
+      }
+      await term.mouse("up", { xPx: 705, yPx: 75 }, "left");
+      await dock("bottom");
+      await layout(term, 101, 15, "bottom");
+      await dock("right");
+      await layout(term, 30, 51, "right");
+      await term.resize(81, 41);
+      await layout(term, 24, 40, "right");
+      await term.resize(size.cols, size.rows);
+      await layout(term, 30, 51, "right");
+      await term.waitForPixel(450, 200, [34, 170, 68], 15);
+      await term.mouseClick({ xPx: 90, yPx: 45 });
+      await term.waitForText("[INSERT] btn:one");
+      await term.type("testing");
+      await term.waitForText("val:testing");
+      await term.press("Escape");
+      await term.press("F12");
+      await term.waitForTextGone("│");
+      await term.press("F12");
+      await layout(term, 30, 51, "right");
+      await term.press("Escape");
+      await quitCleanly(term, () => session.waitForDaemonExit());
+    }, { dataDir });
+
+    for (const corrupt of [false, true]) {
+      if (corrupt) fs.writeFileSync(path.join(dataDir, "devtools.json"), "invalid");
+      await withSunamiSession("devtools-restore", async session => {
+        const term = await session.open([], size);
+        await term.waitForText("Forms");
+        expect((await session.daemonStatus()).buffers).toBe(1);
+        await term.press("F12");
+        if (corrupt) await layout(term, 101, 20, "bottom");
+        else await layout(term, 30, 51, "right");
+        await term.press("F12");
+        await term.waitForText("Forms");
+        if (corrupt) {
+          await runPromptCommand(term, "split-vertical");
+          await term.waitForText("│");
+          await term.press("F12");
+          await layout(term, 50, 20, "bottom");
+          expect((await session.runCli(["cmd", "devtools-dock-right"])).exitCode).toBe(0);
+          await term.waitForPlacement(ps =>
+            ps.some(p => p.z === 0 && p.viewportCol === 0 && p.gridCols === 50 && p.gridRows === 51) &&
+            ps.some(p => p.z === 0 && p.viewportCol === 81 && p.gridCols === 20),
+            "unrelated pane unchanged after redock");
+          await term.press("F12");
+          await term.waitForText("Forms");
+        }
+        await quitCleanly(term, () => session.waitForDaemonExit());
+      }, { dataDir });
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}, 60_000);
