@@ -269,3 +269,68 @@ async fn capture_only_the_inspector_divider() {
         85
     );
 }
+
+#[tokio::test]
+async fn saved_dock_excludes_transient_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devtools.json");
+    let (mut app, wid, _) = fixture(&dir).await;
+    app.resize_window(wid, 101, 52, 10, 20, 1.0).await.unwrap();
+    command(&mut app, wid, "toggle-devtools").await;
+    command(&mut app, wid, "devtools-dock-right").await;
+    mouse(&mut app, wid, Down, 60, 4).await;
+    mouse(&mut app, wid, Drag, 70, 4).await;
+    mouse(&mut app, wid, Up, 70, 4).await;
+    let saved = std::fs::read(&path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&saved).unwrap(),
+        serde_json::json!({"side":"right","fraction":0.3})
+    );
+    mouse(&mut app, wid, Down, 70, 4).await;
+    mouse(&mut app, wid, Drag, 20, 4).await;
+    app.focus_window(wid, false).await.unwrap();
+    app.resize_window(wid, 51, 52, 10, 20, 1.0).await.unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    command(&mut app, wid, "toggle-devtools").await;
+    command(&mut app, wid, "toggle-devtools").await;
+    assert_eq!(
+        app.windows[&wid].pane_tree.focused_leaf().cell_rect.cols,
+        15
+    );
+    drop(app);
+    let (mut app, wid, _) = fixture(&dir).await;
+    command(&mut app, wid, "toggle-devtools").await;
+    assert_eq!(
+        app.windows[&wid].pane_tree.focused_leaf().cell_rect.cols,
+        30
+    );
+    command(&mut app, wid, "devtools-dock-bottom").await;
+    assert_eq!(app.windows[&wid].pane_tree.focused_leaf().cell_rect.rows, 8);
+}
+
+#[tokio::test]
+async fn invalid_preferences_are_nonfatal() {
+    for invalid in ["broken", r#"{"side":"right","fraction":1.1}"#] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("devtools.json"), invalid).unwrap();
+        let (mut app, wid, _) = fixture(&dir).await;
+        command(&mut app, wid, "toggle-devtools").await;
+        assert_eq!(
+            app.windows[&wid].pane_tree.focused_leaf().cell_rect.rows,
+            11
+        );
+        std::fs::create_dir(dir.path().join("devtools.json.tmp")).unwrap();
+        command(&mut app, wid, "devtools-dock-right").await;
+        assert!(
+            app.windows[&wid]
+                .echo_message
+                .as_ref()
+                .unwrap()
+                .contains("save")
+        );
+        assert_eq!(
+            app.windows[&wid].pane_tree.focused_leaf().cell_rect.cols,
+            40
+        );
+    }
+}

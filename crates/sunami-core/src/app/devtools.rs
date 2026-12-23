@@ -1,10 +1,57 @@
 use super::*;
 
-const DEFAULT_FRACTION: f32 = 0.4;
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
+
+pub(super) const FRACTIONS: std::ops::RangeInclusive<f32> = 0.15..=0.85;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Side {
+    Bottom,
+    Right,
+}
+
+impl Side {
+    fn axis(self) -> SplitAxis {
+        match self {
+            Self::Bottom => SplitAxis::Vertical,
+            Self::Right => SplitAxis::Horizontal,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(super) struct Layout {
+    side: Side,
+    fraction: f32,
+}
+
+impl Layout {
+    pub(super) fn load(dir: &Path) -> Self {
+        fs::read(dir.join("devtools.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|layout| FRACTIONS.contains(&layout.fraction))
+            .unwrap_or(Self {
+                side: Side::Bottom,
+                fraction: 0.4,
+            })
+    }
+
+    fn save(self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join("devtools.json.tmp");
+        fs::write(&tmp, serde_json::to_vec(&self)?)?;
+        fs::rename(tmp, dir.join("devtools.json"))?;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Pair {
     probe_started: Option<std::time::Instant>,
+    side: Side,
     pub host: BufferId,
     pub target: BufferId,
     pub generation: RuntimeGen,
@@ -13,7 +60,27 @@ pub(super) struct Pair {
 }
 
 impl<E: EngineAdapter> BrowserApp<E> {
-    pub(super) async fn dock_inspector(&mut self, wid: WindowId, axis: SplitAxis) -> Result<()> {
+    pub(super) fn save_inspector_layout(&mut self, wid: WindowId) {
+        let win = &self.windows[&wid];
+        let Some(pair) = win.inspector else { return };
+        let Some(fraction) = win
+            .pane_tree
+            .root
+            .find_leaf(pair.host_pane)
+            .and_then(|p| p.inspector_fraction)
+        else {
+            return;
+        };
+        self.inspector_layout = Layout {
+            side: pair.side,
+            fraction,
+        };
+        if let Err(err) = self.inspector_layout.save(&self.data_dir) {
+            self.set_echo(wid, format!("Cannot save DevTools layout: {err}"));
+        }
+    }
+
+    pub(super) async fn dock_inspector(&mut self, wid: WindowId, side: Side) -> Result<()> {
         let Some(pair) = self.focused_pair(wid) else {
             self.set_echo(wid, "Focus DevTools or its inspected page first");
             return Ok(());
@@ -23,10 +90,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
         anyhow::ensure!(
             win.pane_tree
                 .root
-                .set_pair_axis(pair.page_pane, pair.host_pane, axis),
+                .set_pair_axis(pair.page_pane, pair.host_pane, side.axis()),
             "DevTools panes are no longer paired"
         );
+        win.inspector = Some(Pair { side, ..pair });
         win.compute_layout();
+        self.save_inspector_layout(wid);
         self.reconcile_visibility_and_painting().await
     }
 
@@ -69,14 +138,19 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let win = &self.windows[&wid];
         let page_pane = win.pane_tree.focused_pane;
         let rect = win.pane_tree.focused_leaf().pixel_rect;
+        let Layout { side, fraction } = self.inspector_layout;
+        let (width, height) = match side {
+            Side::Bottom => (rect.width, (rect.height as f32 * fraction).round() as u32),
+            Side::Right => ((rect.width as f32 * fraction).round() as u32, rect.height),
+        };
         let request = sunami_proto::InspectorSpec {
             buffer_id: host,
             runtime_gen,
             target_id: target,
             target_gen: generation,
             viewport: ViewportSpec {
-                width_px: rect.width.max(320),
-                height_px: ((rect.height as f32 * DEFAULT_FRACTION).round() as u32).max(240),
+                width_px: width.max(320),
+                height_px: height.max(240),
                 dpr: win.dpr,
             },
             gpu_osr: self.config.general.gpu_osr,
@@ -92,6 +166,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
         let host_pane = self.alloc_pane_id();
         let win = self.windows.get_mut(&wid).unwrap();
         win.inspector = Some(Pair {
+            side,
             probe_started: Some(std::time::Instant::now()),
             host,
             target,
@@ -100,8 +175,8 @@ impl<E: EngineAdapter> BrowserApp<E> {
             host_pane,
         });
         win.pane_tree
-            .split(SplitAxis::Vertical, host_pane, PaneTarget::WebBuffer(host));
-        win.pane_tree.focused_leaf_mut().inspector_fraction = Some(DEFAULT_FRACTION);
+            .split(side.axis(), host_pane, PaneTarget::WebBuffer(host));
+        win.pane_tree.focused_leaf_mut().inspector_fraction = Some(fraction);
         win.compute_layout();
         self.viewport_owners.set_owner(host, wid, host_pane);
         if let Err(error) = self.reconcile_visibility_and_painting().await {

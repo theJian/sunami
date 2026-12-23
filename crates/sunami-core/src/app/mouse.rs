@@ -124,7 +124,8 @@ impl WindowState {
             ("ns-resize", row.saturating_sub(page.row.into()), page.rows + host.rows)
         };
         let fraction = u32::from(usable).saturating_sub(before) as f32 / f32::from(usable);
-        Some((cursor, fraction.clamp(0.15, 0.85)))
+        let bounds = super::devtools::FRACTIONS;
+        Some((cursor, fraction.clamp(*bounds.start(), *bounds.end())))
     }
 
     fn hovered_page(
@@ -324,6 +325,10 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 self.reconcile_visibility_and_painting().await?;
             } else if matches!(mouse.kind, Up | Move | Down) {
                 win.pointer.resizing_inspector = false;
+                if mouse.kind == Up && mouse.button == MouseButton::Left {
+                    self.save_inspector_layout(window_id);
+                    effects.push(AppEffect::RenderWindow(window_id));
+                }
             }
             return Ok(effects);
         }

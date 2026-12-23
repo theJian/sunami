@@ -143,6 +143,7 @@ pub struct BrowserApp<E: EngineAdapter> {
     pub keymaps: KeymapManager,
     pub buffers: BTreeMap<BufferId, WebBuffer>,
     pub windows: BTreeMap<WindowId, WindowState>,
+    inspector_layout: devtools::Layout,
     pub viewport_owners: ViewportOwnershipMap,
     applied_viewports: BTreeMap<BufferId, ViewportState>,
     pub closed_stack: Vec<ClosedBufferRecord>,
@@ -189,6 +190,7 @@ impl<E: EngineAdapter> BrowserApp<E> {
             engine,
             engine_display_scale: 1.0,
             config_dir,
+            inspector_layout: devtools::Layout::load(&data_dir),
             data_dir,
             config: bundle.config,
             document_rules,
@@ -1885,12 +1887,12 @@ impl<E: EngineAdapter> BrowserApp<E> {
                 }
             }
             "devtools-dock-bottom" | "devtools-dock-right" => {
-                let axis = if command == "devtools-dock-bottom" {
-                    SplitAxis::Vertical
+                let side = if command == "devtools-dock-bottom" {
+                    devtools::Side::Bottom
                 } else {
-                    SplitAxis::Horizontal
+                    devtools::Side::Right
                 };
-                self.dock_inspector(window_id, axis).await?;
+                self.dock_inspector(window_id, side).await?;
             }
             "toggle-devtools" => {
                 self.toggle_devtools(window_id, target_buf_id).await?;
