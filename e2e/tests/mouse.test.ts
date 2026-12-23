@@ -8,6 +8,23 @@ beforeAll(() => { fixtures = startFixtureServer(); });
 afterAll(() => { fixtures.close(); });
 
 describe("terminal mouse input", () => {
+  test("a cross-site popup repaints after scrolling", async () => {
+    await withSunamiSession("popup-scroll", async session => {
+      const term = await session.open(fixtures.url("/scroll-link"));
+      await term.waitForText("ScrollLink");
+      await term.waitForPixel(400, 200, [255, 255, 255], 20);
+      await term.mouseClick({ xPx: 40, yPx: 30 });
+      await term.waitForText("scroll:0");
+      await term.waitForPixel(400, 400, [230, 50, 30], 20);
+      await term.type("jjjj");
+      await term.waitForText("scroll:360");
+      await term.waitForPixel(400, 400, [30, 150, 230], 20);
+      await term.mouseWheel("up", 6, { xPx: 400, yPx: 400 });
+      await term.waitForText("scroll:120");
+      await term.waitForPixel(400, 400, [230, 50, 30], 20);
+    });
+  }, 30_000);
+
   test("clicks toggle a cross-site checkbox and still reach the parent", async () => {
     await withSunamiSession("mouse-frame", async session => {
       const term = await session.open(fixtures.url("/mouse-frame"));

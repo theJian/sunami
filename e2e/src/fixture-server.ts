@@ -1000,6 +1000,10 @@ export function startFixtureServer(): FixtureServer {
           return html(INTERACTIVE_HTML);
         case "/mouse":
           return html(MOUSE_HTML);
+        case "/scroll-link":
+          return html(`<!doctype html><title>ScrollLink</title>
+            <a style="display:block;height:80px" target="_blank" rel="noopener noreferrer"
+               href="http://localhost:${parsedUrl.port}/scroll">Scroll</a>`);
         case "/scroll":
           return html(SCROLL_HTML);
         case "/page-a":

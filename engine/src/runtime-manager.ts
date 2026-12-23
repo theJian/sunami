@@ -62,6 +62,7 @@ interface RuntimeSlot {
   framesInFlight: Set<number>;
   paintDeferred: boolean;
   capturing: boolean;
+  capturePending: boolean;
   lastFullSize: { width: number; height: number } | null;
   patchesSinceFull: number;
   mouse: PageMouse;
@@ -898,6 +899,7 @@ export class RuntimeManager {
       framesInFlight: new Set(),
       paintDeferred: false,
       capturing: false,
+      capturePending: false,
       lastFullSize: null,
       patchesSinceFull: 0,
       mouse: new PageMouse(win.webContents, (x, y) => this.cdp.frameMouseAt(req.buffer_id, x, y)),
@@ -922,6 +924,12 @@ export class RuntimeManager {
       (event: Event & { texture?: OffscreenSharedTexture }, dirtyRect, image: NativeImage) => {
         try {
           if (!slot.painting || !this.canCopyFrame(slot)) return;
+          // Adopted popups can report damage without a texture or bitmap.
+          // Capture the compositor output without invalidating it again.
+          if (adopted && !event.texture && image.isEmpty()) {
+            this.capturePopupFrame(slot);
+            return;
+          }
           let frame = null;
           if (slot.gpuOsr && event.texture) {
             frame = copySharedTextureToShm(
@@ -1367,14 +1375,25 @@ export class RuntimeManager {
     return false;
   }
 
-  private async refreshFrame(slot: RuntimeSlot): Promise<void> {
+  private capturePopupFrame(slot: RuntimeSlot): void {
+    // Coalesce damage during capture, including the last update of a scroll.
+    if (slot.capturing) {
+      slot.capturePending = true;
+      return;
+    }
+    void this.refreshFrame(slot, false).catch(err => {
+      if (!slot.win.isDestroyed()) process.stderr.write(`[sunami-engine] popup capture error: ${err}\n`);
+    });
+  }
+
+  private async refreshFrame(slot: RuntimeSlot, invalidate = true): Promise<void> {
     slot.wholeSurfaceNext = true;
     if (!this.canCopyFrame(slot) || slot.capturing) return;
     slot.paintDeferred = false;
     slot.capturing = true;
     try {
       const contents = slot.win.webContents;
-      contents.invalidate();
+      if (invalidate) contents.invalidate();
       // A static page may have no new compositor paint after invalidation.
       const image = await contents.capturePage();
       if (slot.wholeSurfaceNext && slot.painting && this.getSlot(slot.bufferId, slot.runtimeGen) === slot
@@ -1385,6 +1404,10 @@ export class RuntimeManager {
       }
     } finally {
       slot.capturing = false;
+      if (slot.capturePending) {
+        slot.capturePending = false;
+        if (slot.painting && this.getSlot(slot.bufferId, slot.runtimeGen) === slot) this.capturePopupFrame(slot);
+      }
     }
   }
 
