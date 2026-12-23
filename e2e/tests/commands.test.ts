@@ -88,6 +88,23 @@ describe("sunami commands, modes, internal buffers, and CLI E2E", () => {
   );
 
   test(
+    "repeated j presses accumulate on pages with smooth scrolling",
+    async () => {
+      await withSunamiSession("commands-smooth-scroll", async (session) => {
+        const term = await session.open(fixtures.url("/smooth-scroll"), { profile: "ghostty" });
+        await term.waitForText("pos:0,0", 15_000);
+
+        const steps = 10;
+        await term.type("j".repeat(steps));
+        await term.waitForText(`pos:0,${steps * 90}`);
+
+        await quitCleanly(term, () => session.waitForDaemonExit());
+      });
+    },
+    30_000,
+  );
+
+  test(
     "find-in-page (/, n, N, Esc), jump-to-heading (gh), and zoom (+, -, =)",
     async () => {
       await withSunamiSession("commands-find-heading-zoom", async (session) => {

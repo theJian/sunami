@@ -263,7 +263,8 @@ function queryHints(chars: string): HintRecord[] {
 
 // executeJavaScript waits for the page to finish loading. Scroll as soon as it has layout.
 ipcRenderer.on("sunami:scroll-by", (_ev, dx: number, dy: number) => {
-  window.scrollBy(dx, dy);
+  // Page-defined smooth scrolling can restart on each key repeat and lose most of the distance.
+  window.scrollBy({ left: dx, top: dy, behavior: "instant" });
 });
 
 ipcRenderer.on("sunami:scroll-to-y", (_ev, y: number) => {

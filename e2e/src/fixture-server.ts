@@ -1018,6 +1018,8 @@ export function startFixtureServer(): FixtureServer {
           return html(PAGE_PREFIX_SUB_HTML);
         case "/long-page":
           return html(LONG_PAGE_HTML);
+        case "/smooth-scroll":
+          return html(LONG_PAGE_HTML.replace("<html>", '<html style="scroll-behavior: smooth">'));
         case "/loading-page":
           return html(LONG_PAGE_HTML.replace("</body>", '<img src="/pending-image"></body>'));
         case "/pending-image":
