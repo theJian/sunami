@@ -985,6 +985,21 @@ export function startFixtureServer(): FixtureServer {
       const { pathname } = parsedUrl;
       seenRequests.push(pathname);
       switch (pathname) {
+        case "/mouse-select-frame":
+          return html(`<!doctype html><title>MouseSelectFrame</title>
+            <iframe style="position:absolute;left:100px;top:60px;border:none" width="350" height="240"
+              src="http://localhost:${parsedUrl.port}/mouse-select"></iframe>`);
+        case "/mouse-select":
+          return html(`<!doctype html><title>MouseSelect</title>
+            <style>
+              body { background: #cc3333 }
+              select { width: 160px; height: 40px }
+              option { height: 40px }
+              option[value=dog] { background: #3366cc }
+            </style>
+            <select onchange="if (this.value === 'dog') document.body.style.background = '#22aa44'">
+              <option>Choose a pet</option><option value="dog">Dog</option>
+            </select>`);
         case "/mouse-frame":
           return html(`<!doctype html><title>MouseFrame</title>
             <button style="width:120px;height:60px" onclick="document.title='ParentClicked'">Parent</button>

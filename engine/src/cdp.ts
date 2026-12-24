@@ -16,6 +16,22 @@ interface PendingRpc {
 
 export type FrameMouse = (event: Electron.MouseInputEvent) => void;
 
+// Native macOS menus aren't painted into the offscreen surface. Let Chromium
+// render dropdowns in the document's top layer, leaving list boxes alone.
+const SELECT_PICKER = {
+  worldName: "sunami-select",
+  runImmediately: true,
+  source: `(() => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(\`
+      select:not([multiple]):is(:not([size]), [size="0"], [size="1"]) {
+        &, &::picker(select) { appearance: base-select !important }
+      }
+    \`);
+    document.adoptedStyleSheets.push(sheet);
+  })()`,
+};
+
 interface AttachedTargetSession {
   frameSessions: Map<string, string>;
   targetId: string;
@@ -191,6 +207,7 @@ export class CdpBridge {
       filter: [{ type: "iframe" }, { exclude: true }],
     }, sessionId);
     await this.send("Page.enable", {}, sessionId);
+    await this.send("Page.addScriptToEvaluateOnNewDocument", SELECT_PICKER, sessionId);
     await this.send("DOM.enable", {}, sessionId);
     await this.send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
     await this.send("Page.setInterceptFileChooserDialog", { enabled: true }, sessionId);
@@ -313,7 +330,13 @@ export class CdpBridge {
 
     if (method === "Target.attachedToTarget") {
       const info = params.targetInfo as { type: string; targetId: string };
-      if (info.type === "iframe") target.frameSessions.set(info.targetId, String(params.sessionId));
+      if (info.type === "iframe") {
+        const child = String(params.sessionId);
+        target.frameSessions.set(info.targetId, child);
+        void this.send("Page.addScriptToEvaluateOnNewDocument", SELECT_PICKER, child).catch(err => {
+          if (target.frameSessions.get(info.targetId) === child) console.error("Frame picker failed", err);
+        });
+      }
     } else if (method === "Target.detachedFromTarget") {
       for (const [id, child] of target.frameSessions) {
         if (child === params.sessionId) target.frameSessions.delete(id);

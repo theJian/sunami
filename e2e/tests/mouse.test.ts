@@ -8,6 +8,19 @@ beforeAll(() => { fixtures = startFixtureServer(); });
 afterAll(() => { fixtures.close(); });
 
 describe("terminal mouse input", () => {
+  for (const [page, x, y] of [["mouse-select", 0, 0], ["mouse-select-frame", 100, 60]] as const) {
+    test(`clicking a select opens its picker and chooses an option on ${page}`, async () => {
+      await withSunamiSession(page, async session => {
+        const term = await session.open(fixtures.url("/" + page));
+        await term.waitForPixel(x + 250, y + 100, [204, 51, 51], 20);
+        await term.mouseClick({ xPx: x + 80, yPx: y + 30 });
+        await term.waitForPixel(x + 130, y + 110, [51, 102, 204], 20);
+        await term.mouseClick({ xPx: x + 80, yPx: y + 110 });
+        await term.waitForPixel(x + 250, y + 100, [34, 170, 68], 20);
+      });
+    }, 30_000);
+  }
+
   test("a cross-site popup repaints after scrolling", async () => {
     await withSunamiSession("popup-scroll", async session => {
       const term = await session.open(fixtures.url("/scroll-link"));
